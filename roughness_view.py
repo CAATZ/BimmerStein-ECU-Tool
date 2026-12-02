@@ -1,5 +1,6 @@
 """Compact native Qt roughness display; acquisition stays with the DS2 owner."""
 
+import gui_language as ui_language
 from bisect import bisect_left
 import math
 
@@ -16,7 +17,7 @@ class _RoughnessChart(QWidget):
         super().__init__(view)
         self.view = view
         self.setMinimumHeight(max(190, self.fontMetrics().lineSpacing() * 12))
-        self.setAccessibleName("Cylinder roughness chart")
+        ui_language.bind(self, "accessibleName", "Cylinder roughness chart")
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -31,9 +32,11 @@ class _RoughnessChart(QWidget):
         view = self.view
         metrics = self.fontMetrics()
         line = metrics.lineSpacing()
-        left = metrics.horizontalAdvance("Cylinder 6") + 18
-        current_width = metrics.horizontalAdvance("History only") + 16
-        count_width = metrics.horizontalAdvance("3 (collecting)") + 14
+        left = metrics.horizontalAdvance(ui_language.tr("Cylinder {0}", 6)) + 18
+        current_width = max(metrics.horizontalAdvance(ui_language.tr(text))
+                            for text in ("Current", "History only")) + 16
+        count_width = max(metrics.horizontalAdvance(ui_language.tr("Samples")),
+                          metrics.horizontalAdvance(ui_language.tr("{0} (collecting)", 3))) + 14
         chart = QRectF(left, line + 12,
                        max(1, self.width() - left - current_width - count_width - 12),
                        max(1, self.height() - line * 2 - 24))
@@ -41,9 +44,9 @@ class _RoughnessChart(QWidget):
         count_x = current_x + current_width
         painter.setPen(QColor("#aaaaaa"))
         painter.drawText(QRectF(left, 2, chart.width(), line), Qt.AlignLeft,
-                         "Last 30 s of samples · Signed roughness / unitless")
-        painter.drawText(QRectF(current_x, 2, current_width, line), Qt.AlignCenter, "Current")
-        painter.drawText(QRectF(count_x, 2, count_width, line), Qt.AlignCenter, "Samples")
+                         ui_language.tr("Last 30 s of samples · Signed roughness / unitless"))
+        painter.drawText(QRectF(current_x, 2, current_width, line), Qt.AlignCenter, ui_language.tr("Current"))
+        painter.drawText(QRectF(count_x, 2, count_width, line), Qt.AlignCenter, ui_language.tr("Samples"))
         for fraction in (0, .25, .5, .75, 1):
             x = chart.left() + fraction * chart.width()
             painter.setPen(QPen(QColor("#777777" if fraction == .5 else "#333333"),
@@ -66,9 +69,9 @@ class _RoughnessChart(QWidget):
             current = view.current_values[index]
             painter.setPen(color)
             painter.drawText(QRectF(4, y - line / 2, left - 12, line),
-                             Qt.AlignRight | Qt.AlignVCenter, f"Cylinder {index + 1}")
-            current_text = str(current) if current is not None else "History only" if summary.count else "—"
-            count_text = f"{summary.count} (collecting)" if 0 < summary.count < 4 else str(summary.count)
+                             Qt.AlignRight | Qt.AlignVCenter, ui_language.tr("Cylinder {0}", index + 1))
+            current_text = str(current) if current is not None else ui_language.tr("History only") if summary.count else "—"
+            count_text = ui_language.tr("{0} (collecting)", summary.count) if 0 < summary.count < 4 else str(summary.count)
             painter.drawText(QRectF(current_x, y - line / 2, current_width, line),
                              Qt.AlignCenter, current_text)
             painter.drawText(QRectF(count_x, y - line / 2, count_width, line),
@@ -93,7 +96,7 @@ class _RoughnessChart(QWidget):
             elif not summary.count:
                 painter.setPen(QColor("#888888"))
                 painter.drawText(QRectF(chart.left(), y - line / 2, chart.width(), line),
-                                 Qt.AlignCenter, "No samples")
+                                 Qt.AlignCenter, ui_language.tr("No samples"))
             if current is not None:
                 x = x_at(current)
                 diamond = QPainterPath(QPointF(x, y - 4))
@@ -114,7 +117,7 @@ class _RoughnessChart(QWidget):
                        max(1, self.height() - line * 2 - 20))
         painter.setPen(QColor("#aaaaaa"))
         painter.drawText(QRectF(left, 2, chart.width(), line), Qt.AlignLeft,
-                         "Signed roughness / unitless")
+                         ui_language.tr("Signed roughness / unitless"))
         for fraction in (0, .5, 1):
             y = chart.bottom() - fraction * chart.height()
             painter.setPen(QPen(QColor("#777777" if fraction == .5 else "#444444"),
@@ -154,7 +157,7 @@ class _RoughnessChart(QWidget):
                              Qt.AlignRight, f"{end:g} s")
         if not view.times:
             painter.setPen(QColor("#aaaaaa"))
-            painter.drawText(chart, Qt.AlignCenter, "No samples yet")
+            painter.drawText(chart, Qt.AlignCenter, ui_language.tr("No samples yet"))
 
 
 class RoughnessView(QWidget):
@@ -174,9 +177,9 @@ class RoughnessView(QWidget):
         self.chart = _RoughnessChart(self)
         layout.addWidget(self.chart, 1)
         self.footer = QStackedWidget()
-        legend = QLabel(
+        legend = ui_language.caption(QLabel(
             "Box: Q1–Q3 · line: median · whiskers: actual samples within 1.5×IQR\n"
-            "Dots: outliers · white diamond: current value · fewer than 4 samples: collecting")
+            "Dots: outliers · white diamond: current value · fewer than 4 samples: collecting"))
         legend.setStyleSheet("color:#aaaaaa;")
         self.footer.addWidget(legend)
         values_page = QWidget()
@@ -185,9 +188,9 @@ class RoughnessView(QWidget):
         self._labels.setVerticalSpacing(2)
         self.value_labels = []
         for index, color in enumerate(COLORS):
-            name = QLabel(f"Cylinder {index + 1}")
+            name = ui_language.bind(QLabel(""), "text", 'Cylinder {0}', index + 1)
             value = QLabel("—")
-            value.setAccessibleName(f"Cylinder {index + 1} roughness")
+            ui_language.bind(value, "accessibleName", 'Cylinder {0} roughness', index + 1)
             for row, label in enumerate((name, value)):
                 label.setAlignment(Qt.AlignCenter)
                 label.setStyleSheet(f"color:{color};")
@@ -212,14 +215,20 @@ class RoughnessView(QWidget):
         self._labels.setContentsMargins(left, 0, right, 0)
         for label, value in zip(self.value_labels, self.current_values):
             label.setText("—" if value is None else str(value))
+        self.refresh_language()
+
+    def refresh_language(self):
         descriptions = []
         for index, (value, summary) in enumerate(zip(self.current_values, self.box_summaries)):
-            current = str(value) if value is not None else "unavailable; history only" if summary.count else "unavailable"
-            middle = f"{summary.median:g}" if summary.median is not None else "unavailable"
-            descriptions.append(
-                f"Cylinder {index + 1}: current {current}; median {middle}; "
-                f"{summary.count} valid samples" + ("; collecting" if summary.count < 4 else ""))
-        self.chart.setAccessibleDescription("Signed roughness, unitless. " + ". ".join(descriptions))
+            current = str(value) if value is not None else ui_language.tr(
+                "unavailable; history only" if summary.count else "unavailable")
+            middle = f"{summary.median:g}" if summary.median is not None else ui_language.tr("unavailable")
+            description = ui_language.tr("Cylinder {0}: current {1}; median {2}; {3} valid samples",
+                                         index + 1, current, middle, summary.count)
+            if summary.count < 4:
+                description += ui_language.tr("; collecting")
+            descriptions.append(description)
+        self.chart.setAccessibleDescription(ui_language.tr("Signed roughness, unitless.") + " " + ". ".join(descriptions))
         self.chart.update()
 
     def set_mode(self, mode):

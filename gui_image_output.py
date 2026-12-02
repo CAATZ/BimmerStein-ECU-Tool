@@ -1,5 +1,8 @@
 """Windows actions for a finished patch or ECU configuration image."""
 
+from operator_text import OperatorText
+import gui_language as ui_language
+from datetime import datetime
 from pathlib import Path
 
 from PyQt5.QtCore import QEvent, QIODevice, QSaveFile, Qt
@@ -11,6 +14,11 @@ from PyQt5.QtWidgets import (
 
 from backup_manager import BackupIndexError
 from gui_controls import ElidedLabel, fit_window_to_screen
+
+
+def timestamped_bin_name(stem):
+    stamp = datetime.now().isoformat(timespec="milliseconds", sep="_").replace(":", "-").replace(".", "-")
+    return f"{stem}_{stamp}.bin"
 
 
 def write_bin(path, image):
@@ -53,7 +61,7 @@ class SavedImageActions(QWidget):
         self._row = QBoxLayout(QBoxLayout.LeftToRight, self)
         self._row.setContentsMargins(0, 0, 0, 0)
         info = QHBoxLayout()
-        self._saved = QLabel("Saved")
+        self._saved = ui_language.caption(QLabel("Saved"))
         self._saved.setStyleSheet("color:#9ece6a;")
         info.addWidget(self._saved)
         self.label = ElidedLabel(elide=Qt.ElideMiddle)
@@ -63,9 +71,9 @@ class SavedImageActions(QWidget):
         self._row.addLayout(info, 1)
         self._buttons = QHBoxLayout()
         self._buttons.setAlignment(Qt.AlignLeft)
-        self.review = QPushButton("Flash…")
-        self.review.setToolTip("Review this saved image before writing it to the ECU.")
-        self.export = QPushButton("Export BIN…")
+        self.review = ui_language.caption(QPushButton("Flash…"))
+        ui_language.bind(self.review, "toolTip", "Review this saved image before writing it to the ECU.")
+        self.export = ui_language.caption(QPushButton("Export BIN…"))
         self._buttons.addWidget(self.review)
         self._buttons.addWidget(self.export)
         self._row.addLayout(self._buttons)
@@ -101,8 +109,8 @@ class SavedImageActions(QWidget):
         self.label.setToolTip(location)
         self.label.setVisible(entry is None)
         self.reveal.setText(self._name.replace("&", "&&"))
-        self.reveal.setToolTip(f"Show in Bins\n{location}")
-        self.reveal.setAccessibleName(f"Show {self._name} in Bins")
+        ui_language.bind(self.reveal, "toolTip", 'Show in Bins\n{0}', location)
+        ui_language.bind(self.reveal, "accessibleName", 'Show {0} in Bins', self._name)
         self.reveal.setVisible(entry is not None)
         self._fit_row()
         self.set_pending(False)
@@ -127,15 +135,15 @@ class SavedImageActions(QWidget):
 class EditedImageOutputMixin:
     def _save_edited_bin(self, image, suggested_name, folder, *, source, notes="",
                          before_output=None, **metadata):
-        name = suggested_name
+        name = timestamped_bin_name(Path(suggested_name).stem)
         while True:
             name, ok = QInputDialog.getText(
-                self, "Save to Bins", f"Filename in Bins/{folder}", text=name)
+                self, ui_language.tr("Save to Bins"), ui_language.tr('Filename in Bins/{0}', folder), text=name)
             if not ok:
                 return None
             name = name.strip()
             if not name or Path(name).name != name or name.lower() in (".", "..", ".bin"):
-                QMessageBox.warning(self, "Save to Bins", "Enter a filename for this BIN.")
+                QMessageBox.warning(self, ui_language.tr("Save to Bins"), ui_language.tr("Enter a filename for this BIN."))
                 continue
             if not name.lower().endswith(".bin"):
                 name += ".bin"
@@ -145,18 +153,19 @@ class EditedImageOutputMixin:
                 entry = self._backup_mgr.add_data(bytes(image), name, notes=notes, source=source,
                                                   folder=folder, **metadata)
             except (OSError, ValueError, BackupIndexError) as exc:
-                QMessageBox.warning(self, "Save to Bins", str(exc))
+                QMessageBox.warning(self, ui_language.tr("Save to Bins"), ui_language.operator_message(exc))
                 return None
             self._on_backup_refresh()
             return entry
 
-    def _export_edited_bin(self, image, filename, *, before_output=None, parent=None):
+    def _export_edited_bin(self, image, filename, *, temporary=False, before_output=None, parent=None):
         parent = parent or self
         settings = self._live_settings()
         folder = Path(settings.value("bins/export_directory", "", type=str))
+        name = timestamped_bin_name(Path(filename).stem) if temporary else Path(filename).name
         destination, _ = QFileDialog.getSaveFileName(
-            parent, "Export BIN", str(folder / Path(filename).name),
-            "Binary files (*.bin);;All files (*)")
+            parent, ui_language.tr("Export BIN"), str(folder / name),
+            ui_language.file_filters("Binary files (*.bin);;All files (*)"))
         if not destination:
             return False
         try:
@@ -167,17 +176,17 @@ class EditedImageOutputMixin:
                 before_output()
             write_bin(path, image)
         except (OSError, ValueError, BackupIndexError) as exc:
-            QMessageBox.warning(parent, "Export BIN", str(exc))
+            QMessageBox.warning(parent, ui_language.tr("Export BIN"), ui_language.operator_message(exc))
             return False
         settings.setValue("bins/export_directory", str(path.parent))
-        self._log(f"Exported BIN to {path}", "ok")
+        self._log(OperatorText('Exported BIN to {0}', path), "ok")
         return True
 
     def _confirm_edited_write(self, title, text, image, filename, *, warning=False):
         """Offer export inside the live writer's existing Yes/No confirmation."""
         image = bytes(image)
         dialog = QDialog(self)
-        dialog.setWindowTitle(title)
+        dialog.setWindowTitle(ui_language.tr(title))
         layout = QVBoxLayout(dialog)
         body = QHBoxLayout()
         icon = QLabel()
@@ -185,7 +194,7 @@ class EditedImageOutputMixin:
         size = self.style().pixelMetric(QStyle.PM_MessageBoxIconSize)
         icon.setPixmap(self.style().standardIcon(kind).pixmap(size, size))
         body.addWidget(icon, 0, Qt.AlignTop)
-        message = QLabel(text)
+        message = QLabel(ui_language.operator_message(text))
         message.setTextFormat(Qt.PlainText)
         message.setWordWrap(True)
         message.setAlignment(Qt.AlignLeft | Qt.AlignTop)
@@ -197,7 +206,7 @@ class EditedImageOutputMixin:
         layout.addLayout(body, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.Yes | QDialogButtonBox.No)
         export = buttons.addButton("Export BIN…", QDialogButtonBox.ActionRole)
-        export.clicked.connect(lambda: self._export_edited_bin(image, filename, parent=dialog))
+        export.clicked.connect(lambda: self._export_edited_bin(image, filename, temporary=True, parent=dialog))
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
@@ -236,7 +245,8 @@ class EditedImageOutputMixin:
         proceed.setAutoDefault(False)
 
         def export_copy():
-            if self._export_edited_bin(image, filename, before_output=before_output, parent=dialog):
+            if self._export_edited_bin(image, filename, temporary=temporary,
+                                       before_output=before_output, parent=dialog):
                 reason = flash_reason()
                 hint.setText("BIN exported. " + (reason or "Continue when ready."))
                 proceed.setEnabled(reason is None)
@@ -251,7 +261,7 @@ class EditedImageOutputMixin:
                 if before_output is not None:
                     before_output()
             except (OSError, ValueError, BackupIndexError) as exc:
-                QMessageBox.warning(dialog, "Review flash", str(exc))
+                QMessageBox.warning(dialog, ui_language.tr("Review flash"), ui_language.operator_message(exc))
                 return
             dialog.accept()
 
@@ -277,4 +287,4 @@ class EditedImageOutputMixin:
                 self.backup_table.scrollToItem(self.backup_table.item(row, 1))
                 self.backup_table.setFocus()
                 return
-        QMessageBox.information(self, "Show in Bins", "The saved entry has been moved or removed.")
+        QMessageBox.information(self, ui_language.tr("Show in Bins"), ui_language.tr("The saved entry has been moved or removed."))

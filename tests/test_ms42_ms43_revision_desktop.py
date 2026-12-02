@@ -210,6 +210,8 @@ def test_completed_flash_followup_failure_refreshes_revision_without_claiming_a_
     assert window.lbl_status.text() == "Previous connection status"
     assert window.lbl_observed_rate.text() == previous_rate and ecu.baud_uncertain is uncertain
     assert ecu.write_state is state and state.completed and ecu._pending_image is None
+    window._set_all_buttons_enabled(True)
+    assert window.btn_native_recovery.isHidden()
     assert window.btn_virginize.isEnabled() == (target == "430069" and not uncertain)
 
 
@@ -219,9 +221,52 @@ def test_followup_error_without_committed_state_does_not_infer_a_revision(window
     error = ProgrammingCompletedError(RuntimeError("unknown completion"), SimpleNamespace(completed=False))
     warnings = []
     monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[1:]))
-    window._ms42_ms43_full_write_failed(error, ecu, info)
+    window._ms42_ms43_flash_failed(error, ecu, info)
     assert window._ecu_cal_id == "430069" and window._last_full_read == b"old full image"
     assert warnings == [("Programming Completed — Follow-up Failed", str(error))]
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_tune_programmed_before_followup_failure_has_no_recovery_action(
+        window, worker_runner, prompts, monkeypatch, retry):
+    ecu = prepare(window)
+    tune = images.extract_calibration(revision_image("MS43", "430069"))
+    state = SimpleNamespace(operation="tune", destructive_started=True, completed=False)
+    ecu.write_state = state
+    error = ProgrammingCompletedError(RuntimeError("link lost after finalization"), state)
+
+    def committed(*args, **kwargs):
+        state.completed = True
+        raise error
+
+    ecu.write_tune = ecu.retry_write = committed
+    monkeypatch.setattr(QMessageBox, "warning", lambda *_: QMessageBox.Ok)
+    monkeypatch.setattr(QMessageBox, "critical", lambda *_: pytest.fail("Committed tune treated as incomplete"))
+    if retry:
+        window._ms42_ms43_retry()
+    else:
+        window._ms42_ms43_write(tune, "tune.bin", "tune")
+    assert worker_runner.results == [(False, error)]
+    window._set_all_buttons_enabled(True)
+    assert window.btn_native_recovery.isHidden()
+    assert not window._ms42_ms43_interrupted()
+
+
+def test_confirmed_flash_with_failed_baud_restore_allows_disconnect(window, worker_runner, prompts, monkeypatch):
+    ecu = prepare(window)
+    tune = images.extract_calibration(revision_image("MS43", "430069"))
+    error = RuntimeError("Programming completed, but restoring 9600 baud failed")
+    error.programming_completed = True  # transfer() reports a new completed write without an error.state.
+    def failed_cleanup(*args, **kwargs):
+        ecu.last_write = SimpleNamespace(operation="tune", completed=True)
+        raise error
+    ecu.write_tune = failed_cleanup
+    monkeypatch.setattr(QMessageBox, "warning", lambda *_: QMessageBox.Ok)
+    window._ms42_ms43_write(tune, "tune.bin", "tune")
+    assert worker_runner.results == [(False, error)]
+    window._set_all_buttons_enabled(True)
+    assert window.btn_native_recovery.isHidden()
+    assert window.btn_connect.isEnabled()
 
 
 def test_completion_cannot_replace_a_different_current_connection(window):

@@ -10,10 +10,81 @@ from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QDialog, QFileDialog, QInputDialog, QLabel, QMessageBox, QPushButton
 
 import ms42_ms43_image as images
+import gui_language
 from external_patch_library import ExternalPatchLibrary
 from gui_xdf_patches import FieldDialog
 from tests.test_ms42_ms43_desktop import connect, window, worker_runner  # noqa: F401
 from tests.test_ms42_ms43_image import synthetic_image
+
+
+@pytest.mark.parametrize("language,decimal", [("es-MX", "."), ("fr-FR", ",")])
+def test_xdf_scalar_and_table_keep_canonical_numeric_drafts(window, language, decimal):
+    previous = gui_language.language()
+    try:
+        gui_language.apply_language(language)
+        fields = [dict(id="scalar", title="Threshold", kind="scalar", rows=1, columns=1, values=[[65.25]]),
+                  dict(id="table", title="Curve", kind="table", rows=1, columns=2, values=[[2.5, 3.0]],
+                       axes={"y": dict(values=["version 1.2"], read_only=True)})]
+        dialog = FieldDialog(fields, {}, window)
+        scalar = dialog.editors["scalar"]
+        assert scalar.text() == "65" + decimal + "25"
+        grid = dialog.grids["table"]
+        assert grid.item(0, 0).text() == "version 1.2"
+        assert grid.item(0, 1).text() == "2" + decimal + "5"
+        scalar.setText("66" + decimal + "50")
+        grid.item(0, 1).setText("1" + decimal + "25")
+        assert dialog.edits == {("scalar", "z", 0, 0): "66.50", ("table", "z", 0, 0): "1.25"}
+        scalar.setText("65" + decimal + "250")
+        assert ("scalar", "z", 0, 0) not in dialog.edits
+    finally:
+        gui_language.apply_language(previous)
+
+
+def test_xdf_declared_precision_does_not_rewrite_untouched_cells_or_drafts(window):
+    field = dict(id="map", title="Injection time", kind="table", rows=1, columns=2,
+                 values=[[7.408800198449999, 125.0081099999999]], decimals=3,
+                 axes={"x": dict(values=[2.452, 4.852], decimals=1, read_only=False)})
+    dialog = FieldDialog([field], {}, window)
+    grid = dialog.grids["map"]
+    assert [grid.item(1, i).text() for i in (0, 1)] == ["7.409", "125.008"]
+    assert [grid.item(0, i).text() for i in (0, 1)] == ["2.5", "4.9"]
+    assert not dialog.edits
+    grid.item(1, 0).setText("8.1234567")
+    draft = FieldDialog([field], dialog.edits, window)
+    assert draft.grids["map"].item(1, 0).text() == "8.1234567"
+    grid.item(1, 0).setText("7.4090")
+    assert not dialog.edits
+
+
+def test_enlarged_french_patch_titles_remain_visible_when_resized(window, tmp_path):
+    from tests.test_ms42_ms43_xdf_patches import fixture
+
+    previous = gui_language.language()
+    try:
+        gui_language.apply_language("fr-FR")
+        window.setFont(QFont("Segoe UI", 12))
+        panel = window._external_patches
+        panel.setFont(window.font())
+        source = images.correct_checksums(synthetic_image("MS42"), "MS42")[0]
+        title = "[PATCH] Fuel injection time compensation"
+        path = fixture(tmp_path, [(title, [(0x48111, source[0x48111:0x48112], b"\x08")])])
+        panel.library = ExternalPatchLibrary(tmp_path / "library")
+        panel.library.import_file(path)
+        base = tmp_path / "source.bin"
+        base.write_bytes(source)
+        assert window._load_patch_base_path(str(base))
+        assert "Base chargée : source.bin" in window.patches_log.toPlainText()
+        window.tabs.setCurrentIndex(window._patch_tab_index)
+        window.show()
+        for width, stacked in ((980, True), (1800, False), (980, True)):
+            window.resize(width, 740)
+            QApplication.processEvents()
+            box = panel.checkboxes["0x1"]
+            button = panel.configure_buttons["0x1"]
+            assert box.text() == title and box.width() >= box.sizeHint().width()
+            assert (box.geometry().bottom() < button.geometry().top()) == stacked
+    finally:
+        gui_language.apply_language(previous)
 
 
 def test_table_editor_preserves_read_only_rows(window):

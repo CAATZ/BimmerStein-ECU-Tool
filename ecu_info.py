@@ -8,6 +8,19 @@ no Qt / hardware dependency, so these are unit-testable with plain bytes.
 
 from datetime import date as calendar_date
 
+LOW_BATTERY_WARNING_V = 12.0
+
+
+def prewrite_voltage_notice(family, voltage):
+    label = "Battery voltage (after main relay)" if family == "MS43" else "Battery voltage"
+    if voltage is None:
+        return f"{label}: unavailable — confirm stable battery support. Programming remains available."
+    if voltage < LOW_BATTERY_WARNING_V:
+        return (f"{label}: {voltage:.2f} V — LOW\n"
+                "Use a stable battery support supply. This warning does not block programming.")
+    return f"{label}: {voltage:.2f} V"
+
+
 # Flash-driver signature @ SA1 driver entry (DS2 0x023C = file 0x423C).
 # Byte-identical location across MS41.0/.1/.2/.3; identifies the flash DRIVER
 # family compiled into the firmware (AMD vs Intel command set), not the
@@ -152,7 +165,7 @@ def decode_bank_marker(raw: bytes) -> str:
 def decode_flash_chip(sig: bytes) -> str:
     """Map an 8-byte SA1 driver signature to a chip family label. Never
     guesses: an unrecognized signature (or no response) reports itself as
-    unknown, including the raw bytes so a human can investigate."""
+    unknown, including the raw bytes for inspection."""
     if sig in (_DRV_SIG_AMD, _DRV_SIG_AMD_LEGACY):
         return "AMD driver — 29F200 / 29F400"
     if sig == _DRV_SIG_INTEL:
@@ -405,7 +418,7 @@ def decode_full_isn_text(block: bytes, isn4_live: str) -> str:
 
 def format_new_fields(fw_raw: bytes, isn_block: bytes, isn4_live: str,
                        chip_sig: bytes, trans_raw: bytes, ident_raw=b"") -> dict:
-    """Assemble shared human-readable ECU Info values from live DS2 bytes."""
+    """Assemble formatted ECU Info values from live DS2 bytes."""
     serial = _serial_from_isn_block(isn_block)
     if not serial:
         serial = decode_identification(ident_raw)["dme_production_serial"] or ""

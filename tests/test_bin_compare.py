@@ -48,15 +48,18 @@ def test_compare_reports_catalog_replacement_without_rewriting_baseline(tmp_path
 
 
 def test_compare_full_to_tune_uses_ds2_calibration_addresses(tmp_path):
-    full = bytes([0xFF]) * MS41ECU.FULL_ROM_SIZE
+    full = bytearray([0xFF]) * MS41ECU.FULL_ROM_SIZE
+    full[0x1400E:0x14016] = b"41011110"
     tune = bytearray(MS41ECU.tune_from_full(full))
     tune[0x123] = 0
+    full[0x20000] = 0
     first = _entry(tmp_path / "full.bin", full)
     second = _entry(tmp_path / "tune.bin", bytes(tune))
 
     report = bin_compare.compare_entries(first, second)
 
     assert "full ROM reduced to its tune region" in report
+    assert "Calibration-only comparison. Boot and program regions are excluded." in report
     assert "Changed bytes: 1 of 24,576" in report
     assert "0x10123" in report
 

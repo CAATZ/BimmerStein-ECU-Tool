@@ -65,8 +65,9 @@ class _NoResidentReply(DS2Timeout):
 
 
 class ResidentRejected(DS2Error):
-    def __init__(self, command, status, *, baud=None, parity=None):
+    def __init__(self, command, status, *, baud=None, parity=None, response=b""):
         self.command, self.status = command, status
+        self.response = bytes(response)
         detail = " (flash manufacturer check failed)" if status == 0xD0 else ""
         if baud is not None:
             detail += f" ({baud} baud, parity {parity or 'unknown'})"
@@ -183,11 +184,23 @@ class ResidentReader:
         self._entry_protocol = None
         self.transport.send_no_response(0x53, b"\xFC")
         self._host_format(9600, "N")
-        time.sleep(0.1)
+        time.sleep(0.25 if ecu.family == "MS43" else 0.1)
         # No execution ACK exists. Retry only this harmless startup probe;
         # an early request can arrive before the resident UART is initialized.
         for attempt in range(3):
             try:
+                identity = self._exchange(0x02, count=12)
+                break
+            except ResidentRejected as error:
+                if not (ecu.family == "MS43" and attempt == 0 and error.command == 0x02
+                        and error.response == b"\x03\x01\xB4\xB6"
+                        and self.transport.baud == 9600 and self.transport._ser.parity == "N"):
+                    raise
+                if log_fn:
+                    send_to_sink(log_fn, "MS43 RAM handoff: receive error (B4); retrying identification once.",
+                                 "warning")
+                time.sleep(0.1)
+                # Any failure on this one retry is terminal, including no reply.
                 identity = self._exchange(0x02, count=12)
                 break
             except _NoResidentReply:
@@ -362,7 +375,7 @@ class ResidentReader:
                 context["status"] = reply[2]
             if reply[2] != 0xA0:
                 raise ResidentRejected(command, reply[2], baud=link.baud,
-                                       parity=getattr(link._ser, "parity", "unknown"))
+                                       parity=getattr(link._ser, "parity", "unknown"), response=reply)
             if len(reply) != count + 4:
                 raise DS2Error("Unexpected resident-service response size")
             link._check_operation()
@@ -401,6 +414,7 @@ class ResidentWriter(ResidentReader):
 
     def __init__(self, ecu, identity=None):
         super().__init__(ecu, identity)
+        self.prewrite_backup = None
         self.program_command = 0x74 if ecu.family == "MS42" else 0x7A
         self.commands = (*self.commands, 0x73, self.program_command)
         self.active = False
@@ -541,6 +555,16 @@ class ResidentWriter(ResidentReader):
                     self.ecu.rate_confirmed = False
                 raise
             self.active = True
+        if self.prewrite_backup is not None:
+            state.phase = "raw full backup"
+            original = self._read(0x80000, self.ecu.FULL_SIZE, progress_cb)
+            try:
+                self.prewrite_backup(original, "raw-ram")
+            except Exception:
+                self.active = False
+                self.finish(log_fn)
+                raise
+            self.prewrite_backup = None
         image = self._prepare_image(image, regions, journal, state, log_fn, progress_cb)
         state.phase = "preserve identity"
         if self.metadata is None:

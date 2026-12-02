@@ -302,10 +302,10 @@ def verify(gate):
     reference = gate._cut_reference("MS41.3")
     patch = gate.PATCHES["alphan_failsafe"]
     assert patch["version"] == "V4"
-    for with_v20 in (False, True):
+    for with_ignition_and_launch in (False, True):
         ids = ["alphan_failsafe"]
-        if with_v20:
-            ids += ["ignition_cut_v20", "launch_control_v20"]
+        if with_ignition_and_launch:
+            ids += ["ignition_cut_v21", "launch_control_v20"]
         image = gate._build_from(gate.STOCK_413_PATH, ids, marker=None)
         for rail, period in ((0, 15625), (1023, 8333)):
             _fault_cycle(gate, reference, image, rail, period)
@@ -317,7 +317,7 @@ def verify(gate):
         _digital_during_sd_return(gate, image)
         _modes(gate, reference, image)
         _dual_fault(gate, image, range(256))
-        if not with_v20:
+        if not with_ignition_and_launch:
             # Reproduce the high modeled-load recovery failure on the tuned
             # curve from the V3 audit, using an actual failed/restored input.
             cells = {offset: 48 for offset in (0x1005D, 0x1005E, 0x1006D, 0x1006E)}

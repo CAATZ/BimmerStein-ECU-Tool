@@ -1,5 +1,6 @@
 """Offline EEPROM presentation. Byte meaning and mutations belong to eeprom_ram."""
 
+import gui_language as ui_language
 from pathlib import Path
 import hashlib
 import math
@@ -142,20 +143,30 @@ def _fill(table, rows, mono_columns=()):
 
 class EepromComparisonDialog(QDialog):
     def __init__(self, parent, before, after, variant=None, *, title='EEPROM comparison',
-                 before_label='Original', after_label='Draft', warning='', apply=False):
+                 before_label='Original', after_label='Draft', warning='', apply=False, storage_comparison=None):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
         fit_window_to_screen(self, 940, 620)
         layout = QVBoxLayout(self)
-        rows = comparison_rows(before, after, variant)
+        if storage_comparison is None:
+            rows = comparison_rows(before, after, variant)
+            layout_name = variant if len(before) == 512 else None
+        else:
+            layout_name = storage_comparison["layout"]
+            rows = []
+            for change in storage_comparison["changes"]:
+                offset = f"0x{change['offset']:04X}"
+                if change["before_offset"] != change["offset"]:
+                    offset = f"0x{change['before_offset']:04X} → {offset}"
+                rows.append((change["group"], change["label"], change["before"], change["after"], offset,
+                             "Physical byte" if change["group"] == "Raw byte" else layout_name))
         note = QLabel(f'{before_label} → {after_label}\n'
                       f'{sum(a != b for a, b in zip(before, after))} changed bytes. '
-                      + (f'Decoded layout: {variant}.' if variant and len(before) == 512 else 'Raw comparison only; the layouts are not proven compatible.'))
+                      + (f'Decoded layout: {layout_name}.' if layout_name else 'Raw comparison only; the layouts are not proven compatible.'))
         note.setWordWrap(True)
         layout.addWidget(note)
-        hashes = QLabel(f'A SHA-256: {hashlib.sha256(before).hexdigest()}\n'
-                        f'B SHA-256: {hashlib.sha256(after).hexdigest()}')
+        hashes = ui_language.bind(QLabel(""), "text", 'A SHA-256: {0}\nB SHA-256: {1}', hashlib.sha256(before).hexdigest(), hashlib.sha256(after).hexdigest())
         hashes.setTextInteractionFlags(Qt.TextSelectableByMouse)
         hashes.setWordWrap(True)
         layout.addWidget(hashes)
@@ -173,7 +184,7 @@ class EepromComparisonDialog(QDialog):
         layout.addWidget(self.table)
         buttons = QDialogButtonBox(QDialogButtonBox.Cancel | QDialogButtonBox.Apply if apply else QDialogButtonBox.Close)
         if apply:
-            buttons.button(QDialogButtonBox.Apply).setText('Apply to loaded image')
+            ui_language.bind(buttons.button(QDialogButtonBox.Apply), "text", 'Apply to loaded image')
             buttons.button(QDialogButtonBox.Apply).clicked.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -195,7 +206,7 @@ class EepromEditorDialog(QDialog):
         self._selected_id = None
         self._rom_context = None
         self.setModal(True)
-        self.setWindowTitle('EEPROM Manager')
+        ui_language.bind(self, "windowTitle", 'EEPROM Manager')
         self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
         self.setFont(QFont('Segoe UI', 10))
         area = QApplication.primaryScreen().availableGeometry()
@@ -205,15 +216,15 @@ class EepromEditorDialog(QDialog):
         self.layout_label = QLabel()
         top.addWidget(self.layout_label)
         top.addStretch()
-        self.undo_button = QPushButton('Undo')
+        self.undo_button = ui_language.caption(QPushButton('Undo'))
         self.undo_button.setShortcut('Ctrl+Z')
         self.undo_button.clicked.connect(self._undo_edit)
-        self.redo_button = QPushButton('Redo')
+        self.redo_button = ui_language.caption(QPushButton('Redo'))
         self.redo_button.setShortcut('Ctrl+Y')
         self.redo_button.clicked.connect(self._redo_edit)
-        self.compare_button = QPushButton('Compare file…')
+        self.compare_button = ui_language.caption(QPushButton('Compare file…'))
         self.compare_button.clicked.connect(self._compare_file)
-        self.info_button = QPushButton('Image information…')
+        self.info_button = ui_language.caption(QPushButton('Image information…'))
         self.info_button.clicked.connect(self._image_information)
         for button in (self.undo_button, self.redo_button, self.compare_button, self.info_button):
             top.addWidget(button)
@@ -234,11 +245,11 @@ class EepromEditorDialog(QDialog):
         self.category = QComboBox()
         self.category.currentIndexChanged.connect(self._filter_fields)
         self.search = QLineEdit()
-        self.search.setPlaceholderText('Search names, values, offsets or descriptions')
+        ui_language.bind(self.search, "placeholderText", 'Search names, values, offsets or descriptions')
         self.search.textChanged.connect(self._filter_fields)
-        self.edited_only = QCheckBox('Edited only')
-        self.invalid_only = QCheckBox('Invalid record only')
-        self.advanced = QCheckBox('Allow advanced edits')
+        self.edited_only = ui_language.caption(QCheckBox('Edited only'))
+        self.invalid_only = ui_language.caption(QCheckBox('Invalid record only'))
+        self.advanced = ui_language.caption(QCheckBox('Allow advanced edits'))
         self.advanced.toggled.connect(self._toggle_advanced)
         for check in (self.edited_only, self.invalid_only):
             check.toggled.connect(self._filter_fields)
@@ -255,11 +266,11 @@ class EepromEditorDialog(QDialog):
         self.decoded_table.setColumnWidth(3, 80)
         self.decoded_table.itemSelectionChanged.connect(self._select_field)
         decoded_layout.addWidget(self.decoded_table)
-        self.tabs.addTab(decoded_page, 'Decoded')
+        ui_language.tab(self.tabs, decoded_page, 'Decoded')
 
         knock_page = QWidget()
         knock_layout = QVBoxLayout(knock_page)
-        self.axes_note = QLabel('Rows 1–16 / columns 1–4. Attach the matching BIN to display exact definition-backed axes.')
+        self.axes_note = ui_language.caption(QLabel('Rows 1–16 / columns 1–4. Attach the matching BIN to display exact definition-backed axes.'))
         self.axes_note.setWordWrap(True)
         knock_layout.addWidget(self.axes_note)
         self.knock_table = QTableWidget(16, 4)
@@ -269,19 +280,19 @@ class EepromEditorDialog(QDialog):
         self.knock_table.itemSelectionChanged.connect(self._select_knock)
         knock_layout.addWidget(self.knock_table)
         axis_buttons = QHBoxLayout()
-        attach = QPushButton('Attach matching BIN…')
+        attach = ui_language.caption(QPushButton('Attach matching BIN…'))
         attach.clicked.connect(self._attach_rom)
-        clear = QPushButton('Use row / column indices')
+        clear = ui_language.caption(QPushButton('Use row / column indices'))
         clear.clicked.connect(self._clear_rom)
         axis_buttons.addWidget(attach)
         axis_buttons.addWidget(clear)
         axis_buttons.addStretch()
         knock_layout.addLayout(axis_buttons)
-        self.tabs.addTab(knock_page, 'Learned knock')
+        ui_language.tab(self.tabs, knock_page, 'Learned knock')
 
         raw_page = QWidget()
         raw_layout = QVBoxLayout(raw_page)
-        self.expert = QCheckBox('Enable raw byte editing')
+        self.expert = ui_language.caption(QCheckBox('Enable raw byte editing'))
         self.expert.toggled.connect(self._set_editable)
         raw_layout.addWidget(self.expert)
         self.hex_table = _table(['Offset'] + [f'{index:X}' for index in range(16)] + ['ASCII'])
@@ -293,7 +304,7 @@ class EepromEditorDialog(QDialog):
             self.hex_table.setColumnWidth(column, 43)
         self.hex_table.itemChanged.connect(self._byte_changed)
         raw_layout.addWidget(self.hex_table)
-        self.tabs.addTab(raw_page, 'Hex')
+        ui_language.tab(self.tabs, raw_page, 'Hex')
 
         records_page = QWidget()
         records_layout = QVBoxLayout(records_page)
@@ -306,10 +317,10 @@ class EepromEditorDialog(QDialog):
         self.fields.setColumnWidth(4, 330)
         records_layout.addWidget(self.fields)
         record_buttons = QHBoxLayout()
-        self.update_checks_button = QPushButton('Update Checks for Edited Records')
-        self.update_checks_button.setToolTip('Update checks only for changed payloads. Unrelated invalid records stay untouched.')
+        self.update_checks_button = ui_language.caption(QPushButton('Update Checks for Edited Records'))
+        ui_language.bind(self.update_checks_button, "toolTip", 'Update checks only for changed payloads. Unrelated invalid records stay untouched.')
         self.update_checks_button.clicked.connect(self._update_changed_checks)
-        self.repair_checks_button = QPushButton('Repair selected invalid checks…')
+        self.repair_checks_button = ui_language.caption(QPushButton('Repair selected invalid checks…'))
         self.repair_checks_button.clicked.connect(self._repair_selected_checks)
         self.fields.itemSelectionChanged.connect(self._update_repair_button)
         self.fields.itemSelectionChanged.connect(self._show_record)
@@ -317,7 +328,7 @@ class EepromEditorDialog(QDialog):
         record_buttons.addWidget(self.repair_checks_button)
         record_buttons.addStretch()
         records_layout.addLayout(record_buttons)
-        self.tabs.addTab(records_page, 'Record checks')
+        ui_language.tab(self.tabs, records_page, 'Record checks')
 
         self.field_details = QTextBrowser()
         self.field_details.setOpenExternalLinks(False)
@@ -327,13 +338,13 @@ class EepromEditorDialog(QDialog):
         self.edit_controls = QWidget()
         edit_row = QHBoxLayout(self.edit_controls)
         edit_row.setContentsMargins(0, 0, 0, 0)
-        self.value_label = QLabel('Select a decoded field')
+        self.value_label = ui_language.caption(QLabel('Select a decoded field'))
         self.value_label.setMinimumWidth(160)
         self.value_editor = QLineEdit()
         self.value_editor.setFont(QFont('Courier New', 10))
         self.value_editor.returnPressed.connect(self._apply_field)
         self.choice_editor = QComboBox()
-        self.edit_button = QPushButton('Apply field edit')
+        self.edit_button = ui_language.caption(QPushButton('Apply field edit'))
         self.edit_button.clicked.connect(self._apply_field)
         edit_row.addWidget(self.value_label)
         edit_row.addWidget(self.value_editor, 1)
@@ -343,18 +354,18 @@ class EepromEditorDialog(QDialog):
         self.tabs.currentChanged.connect(self._tab_changed)
 
         shortcut = QHBoxLayout()
-        shortcut.addWidget(QLabel('Transmission:'))
+        shortcut.addWidget(ui_language.caption(QLabel('Transmission:')))
         self.transmission = QComboBox()
         self.transmission.addItem('Automatic transmission', 'at')
         self.transmission.addItem('Manual transmission', 'mt')
         shortcut.addWidget(self.transmission)
-        transmission_button = QPushButton('Apply')
+        transmission_button = ui_language.caption(QPushButton('Apply'))
         transmission_button.clicked.connect(self._apply_transmission)
         shortcut.addWidget(transmission_button)
         shortcut.addStretch()
-        self.review_button = QPushButton('Review & apply…')
+        self.review_button = ui_language.caption(QPushButton('Review & apply…'))
         self.review_button.clicked.connect(self._review_changes)
-        close = QPushButton('Close')
+        close = ui_language.caption(QPushButton('Close'))
         close.clicked.connect(self.reject)
         shortcut.addWidget(self.review_button)
         shortcut.addWidget(close)
@@ -373,8 +384,8 @@ class EepromEditorDialog(QDialog):
         self.advanced.blockSignals(False)
         self._rom_context = None
         self._selected_id = None
-        self.source.setText(f'Source: {source}')
-        self.layout_label.setText(f'EEPROM layout: {variant}')
+        ui_language.bind(self.source, "text", 'Source: {0}', source)
+        ui_language.bind(self.layout_label, "text", 'EEPROM layout: {0}', variant)
         self._render_image()
 
     def image(self):
@@ -468,7 +479,7 @@ class EepromEditorDialog(QDialog):
             image = self.image()
             self._inspection = inspection = eeprom_ram.inspect_image(image, self._variant)
         except (ValueError, eeprom_ram.EepromError) as error:
-            self.summary.setText(f'Invalid edited image: {error}')
+            ui_language.bind(self.summary, "text", 'Invalid edited image: {0}', error)
             return
         changed = set(eeprom_ram.changed_offsets(self._baseline, image))
         self._updating = True
@@ -479,8 +490,7 @@ class EepromEditorDialog(QDialog):
         rows = inspection['fields']
         checked = sum(row['checked'] for row in rows)
         valid = sum(row.get('check_ok') is True for row in rows if row['checked'])
-        self.summary.setText(f"SHA-256: {inspection['sha256']}\nChecked records: {valid}/{checked} valid"
-                             f"  |  Changed bytes: {len(changed)}  |  {len(inspection['warnings'])} warnings")
+        ui_language.bind(self.summary, "text", 'SHA-256: {0}\nChecked records: {1}/{2} valid  |  Changed bytes: {3}  |  {4} warnings', inspection['sha256'], valid, checked, len(changed), len(inspection['warnings']))
         self.summary.setToolTip('\n'.join(inspection['warnings']))
         _fill(self.fields, [(f"0x{row['offset']:03X}", row['length'],
                             'Valid' if row.get('check_ok') else 'Invalid' if row['checked'] else 'None',
@@ -557,7 +567,7 @@ class EepromEditorDialog(QDialog):
         self.choice_editor.clear()
         self.value_editor.clear()
         if field is None:
-            self.value_label.setText('Select a decoded field')
+            ui_language.bind(self.value_label, "text", 'Select a decoded field')
             self.field_details.setPlainText('\n'.join(self._inspection['warnings']) if self._inspection else '')
             return
         self.value_label.setText(field['label'])
@@ -585,9 +595,9 @@ class EepromEditorDialog(QDialog):
 
     def _toggle_advanced(self, enabled):
         if enabled and QMessageBox.warning(
-                self, 'Allow Advanced EEPROM Edits?',
-                'Unlock understood learned values, counters, program references and boot state. '
-                'Incorrect values can affect ECU operation. This changes only the draft file.',
+                self, ui_language.tr('Allow Advanced EEPROM Edits?'),
+                ui_language.tr('Unlock understood learned values, counters, program references and boot state. '
+                'Incorrect values can affect ECU operation. This changes only the draft file.'),
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             self.advanced.blockSignals(True)
             self.advanced.setChecked(False)
@@ -606,19 +616,19 @@ class EepromEditorDialog(QDialog):
                                                allow_advanced=self.advanced.isChecked())
             self._set_edited_image(image)
         except (ValueError, eeprom_ram.EepromError) as error:
-            QMessageBox.critical(self, 'EEPROM Edit Rejected', str(error))
+            QMessageBox.critical(self, ui_language.tr('EEPROM Edit Rejected'), ui_language.tr(str(error)))
 
     def _apply_transmission(self):
         try:
             self._set_edited_image(eeprom_ram.set_transmission_mode(self.image(), self.transmission.currentData(), self._variant))
         except (ValueError, eeprom_ram.EepromError) as error:
-            QMessageBox.critical(self, 'Transmission Edit Failed', str(error))
+            QMessageBox.critical(self, ui_language.tr('Transmission Edit Failed'), ui_language.tr(str(error)))
 
     def _update_changed_checks(self):
         try:
             self._set_edited_image(eeprom_ram.update_checks_for_changed_records(self._baseline, self.image(), self._variant))
         except (ValueError, eeprom_ram.EepromError) as error:
-            QMessageBox.critical(self, 'Check Update Failed', str(error))
+            QMessageBox.critical(self, ui_language.tr('Check Update Failed'), ui_language.tr(str(error)))
 
     def _selected_invalid_records(self):
         if self._inspection is None:
@@ -647,15 +657,14 @@ class EepromEditorDialog(QDialog):
         if not records:
             return
         names = '\n'.join(f"0x{row['offset']:03X} — {row['label']}" for row in records)
-        if QMessageBox.warning(self, 'Repair Selected Record Checks?',
-                               f'{names}\n\nOnly these check words change. Repair does not validate their payloads; '
-                               'it can make stale data active in the ECU. Undo restores the previous draft.',
+        if QMessageBox.warning(self, ui_language.tr('Repair Selected Record Checks?'),
+                               ui_language.tr('{0}\n\nOnly these check words change. Repair does not validate their payloads; it can make stale data active in the ECU. Undo restores the previous draft.', names),
                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         try:
             self._set_edited_image(eeprom_ram.repair_record_checks(self.image(), self._variant, [row['offset'] for row in records]))
         except (ValueError, eeprom_ram.EepromError) as error:
-            QMessageBox.critical(self, 'Check Repair Rejected', str(error))
+            QMessageBox.critical(self, ui_language.tr('Check Repair Rejected'), ui_language.tr(str(error)))
 
     def _render_knock(self):
         fields = {field['id']: field for field in self._decoded}
@@ -692,7 +701,7 @@ class EepromEditorDialog(QDialog):
 
     def _attach_rom(self):
         from definition_registry import DefinitionRegistry
-        path, _ = QFileDialog.getOpenFileName(self, 'Attach the BIN belonging to this EEPROM', '', 'BIN images (*.bin);;All files (*)')
+        path, _ = QFileDialog.getOpenFileName(self, ui_language.tr('Attach the BIN belonging to this EEPROM'), '', ui_language.file_filters('BIN images (*.bin);;All files (*)'))
         if not path:
             return
         try:
@@ -700,7 +709,7 @@ class EepromEditorDialog(QDialog):
                 image = stream.read(256 * 1024 + 1)
             context = load_knock_axes(image, self._variant, DefinitionRegistry().active_paths())
         except (OSError, ValueError, RuntimeError) as error:
-            QMessageBox.warning(self, 'ROM Context Unavailable', str(error))
+            QMessageBox.warning(self, ui_language.tr('ROM Context Unavailable'), ui_language.tr(str(error)))
             return
         self._rom_context = dict(context, filename=Path(path).name)
         self._render_knock()
@@ -710,7 +719,7 @@ class EepromEditorDialog(QDialog):
         self._render_knock()
 
     def _compare_file(self):
-        path, _ = QFileDialog.getOpenFileName(self, 'Compare EEPROM file with draft', '', 'EEPROM images (*.bin);;All files (*)')
+        path, _ = QFileDialog.getOpenFileName(self, ui_language.tr('Compare EEPROM file with draft'), '', ui_language.file_filters('EEPROM images (*.bin);;All files (*)'))
         if not path:
             return
         try:
@@ -724,21 +733,21 @@ class EepromEditorDialog(QDialog):
                                             before_label=Path(path).name, after_label='Current draft', warning=warning)
             dialog.exec_()
         except (OSError, ValueError, eeprom_ram.EepromError) as error:
-            QMessageBox.critical(self, 'EEPROM Comparison Failed', str(error))
+            QMessageBox.critical(self, ui_language.tr('EEPROM Comparison Failed'), ui_language.tr(str(error)))
 
     def _image_information(self):
         if self._inspection:
-            QMessageBox.information(self, 'EEPROM Image Information',
-                                    self.summary.text() + '\n\n' + '\n\n'.join(self._inspection['warnings'])
+            QMessageBox.information(self, ui_language.tr('EEPROM Image Information'),
+                                    ui_language.tr(self.summary.text() + '\n\n' + '\n\n'.join(self._inspection['warnings'])
                                     + '\n\nDecoded values describe stored EEPROM bytes. They are not live ECU readings. '
-                                    'Edits change only this draft; save and hardware writes are separate actions.')
+                                    'Edits change only this draft; save and hardware writes are separate actions.'))
 
     def _review_changes(self):
         try:
             image = self.image()
             eeprom_ram.build_write_plan(self._baseline, image, self._variant)
         except (ValueError, eeprom_ram.EepromError) as error:
-            QMessageBox.critical(self, 'Invalid EEPROM Edit', str(error))
+            QMessageBox.critical(self, ui_language.tr('Invalid EEPROM Edit'), ui_language.tr(str(error)))
             return
         review = EepromComparisonDialog(self, self._baseline, image, self._variant,
                                         title='Review EEPROM Edits', apply=True,
@@ -752,7 +761,7 @@ class EepromEditorDialog(QDialog):
             image = self.image()
             eeprom_ram.build_write_plan(self._baseline, image, self._variant)
         except (ValueError, eeprom_ram.EepromError) as error:
-            QMessageBox.critical(self, 'Invalid EEPROM Edit', str(error))
+            QMessageBox.critical(self, ui_language.tr('Invalid EEPROM Edit'), ui_language.tr(str(error)))
             return
         modified = self.owner._eeprom_modified or image != self._baseline
         self.owner._show_eeprom_image(image, self.source.text().removeprefix('Source: '),
@@ -770,8 +779,8 @@ class EepromEditorDialog(QDialog):
             buttons = QMessageBox.Discard | QMessageBox.Cancel
             if not invalid:
                 buttons |= QMessageBox.Save
-            choice = QMessageBox.question(self, 'Unapplied EEPROM Edits',
-                                          'Review and apply the draft to the loaded image, discard it, or keep editing.',
+            choice = QMessageBox.question(self, ui_language.tr('Unapplied EEPROM Edits'),
+                                          ui_language.tr('Review and apply the draft to the loaded image, discard it, or keep editing.'),
                                           buttons, QMessageBox.Cancel)
             if choice == QMessageBox.Save:
                 self._review_changes()

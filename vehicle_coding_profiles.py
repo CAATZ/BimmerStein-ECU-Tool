@@ -1,4 +1,4 @@
-"""Embedded, human-readable vehicle coding profiles.
+"""Embedded vehicle coding profiles.
 
 The generated payload contains only reviewed coding fields and exact value
 encodings. It has no runtime dependency on external diagnostic databases.

@@ -276,6 +276,100 @@ def test_imported_content_and_program_variant_have_distinct_favorites(desktop, t
     assert window.live_view.selected_channels() == ["Engine RPM"]
 
 
+def _capture_selected(window, tmp_path, qtbot, monkeypatch):
+    window.cb_live_mode.setCurrentIndex(window.cb_live_mode.findData("ds2"))
+    window.spin_interval.setValue(100)
+    monkeypatch.setattr(gui, "LOG_DIR", str(tmp_path))
+    monkeypatch.setattr(gui.QMessageBox, "warning", lambda *args: pytest.fail(args[-1]))
+    window.chk_live_log.setChecked(True)
+    window.btn_live_start.click()
+    try:
+        assert window._poller is not None
+        qtbot.waitUntil(lambda: window._poller.csv_rows > 0)
+    finally:
+        window._on_live_stop()
+
+
+def test_same_hardware_software_change_refreshes_catalog_and_favorites(desktop, tmp_path, qtbot, monkeypatch):
+    from copy import deepcopy
+    from xml.etree import ElementTree
+
+    from ms42_ms43 import MS42MS43ECU
+    from tests.test_ms42_ms43 import Link, reply
+    from tests.test_ms42_ms43_desktop import connect
+    from tests.test_ms42_ms43_live import imported_definition
+
+    create, settings, registry = desktop
+    window = create()
+    connect(window, "MS43")
+    path = imported_definition(tmp_path)
+    xml = ElementTree.parse(path)
+    params = xml.find(".//ecuparams")
+    second = deepcopy(params[0])
+    second.set("id", "SECOND")
+    second.set("name", "Second")
+    second.find("ecu").set("id", "430064")
+    params.append(second)
+    xml.write(path, encoding="utf-8")
+    registry.import_file(path)
+    window._refresh_logger_definition()
+    assert window._live_selected_ids == ["TEST"]
+    original = window._live_channel_context
+    window.live_view.set_selected_channels([])
+    assert settings.value(original, type=list) == []
+
+    ecu = MS42MS43ECU(Link(lambda *_: reply(bytes.fromhex("FE FF"))), "MS43")
+    window._ds2 = ecu
+
+    def switch(software):
+        window._ms42_ms43_written_revision(
+            ecu, {"family": "MS43", "hardware_id": window._ecu_id, "software_id": software})
+
+    switch("430064")
+    assert window._live_channel_context != original
+    assert window._live_catalog == (("SECOND", "Second", "u"),)
+    assert window.live_view.selected_channels() == ["Second"]
+    _capture_selected(window, tmp_path, qtbot, monkeypatch)
+    assert window.live_view.series["Second"]["values"][-1] == -1
+    switch("430069")
+    assert window._live_channel_context == original
+    assert window._live_selected_ids == [] and not window.btn_live_start.isEnabled()
+
+
+@pytest.mark.parametrize("ecu_id,variant,measurement", [
+    ("SHINDE1", "MS41.3", "BS_PROFILE_CUSTOM"),
+    ("1429861", "MS41.0", "BS_PROFILE_WIDEBAND_MODE"),
+])
+def test_imported_profile_named_measurement_can_start_alone(
+        desktop, tmp_path, qtbot, monkeypatch, ecu_id, variant, measurement):
+    from tests.test_live_roughness_channels import MemoryDS2
+    from tests.test_logger_definition import _minimal_xml
+
+    create, _settings, registry = desktop
+    window = create(ecu_id, variant)
+    window._ds2 = MemoryDS2()
+    window._ds2.memory[0xE8D0] = 17
+    path = tmp_path / "custom.xml"
+    path.write_text(_minimal_xml(ecu_ids=ecu_id).replace('id="TEST"', f'id="{measurement}"'),
+                    encoding="utf-8")
+    registry.import_file(path)
+    window._refresh_logger_definition()
+
+    if ecu_id == "SHINDE1":
+        window.live_view.set_selected_channels(["Wideband Mode"])
+        assert not window.btn_live_start.isEnabled()
+        with monkeypatch.context() as patch:
+            errors = []
+            patch.setattr(gui.QMessageBox, "warning", lambda *args: errors.append(args[-1]))
+            window._on_live_start()
+            assert errors == ["Select at least one measurement channel."]
+
+    window.live_view.set_selected_channels(["Test"])
+    assert window.btn_live_start.isEnabled()
+    _capture_selected(window, tmp_path, qtbot, monkeypatch)
+    assert window.live_view.series["Test"]["values"][-1] == 17
+
+
 def test_unknown_ecu_has_no_guessed_channels(desktop):
     create, _settings, _registry = desktop
     window = create("UNKNOWN", "MS41.0")

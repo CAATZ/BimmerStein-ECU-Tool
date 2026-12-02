@@ -27,8 +27,12 @@ from typing import Optional, Dict, Tuple, List
 
 from logger_definition import (
     LoggerDefinition,
+    LoggerDefinitionError,
     LoggerParameter,
+    MS413_PROFILE_STATUS_IDS as _PROFILE_STATUS_IDS,
     bundled_logger_definition_path,
+    capture_channel_id,
+    capture_parameters,
     load_logger_definition,
 )
 from cut_runtime import (cut_state_address, detect_cut_runtime, detect_launch_runtime,
@@ -126,12 +130,6 @@ PROFILE_DISPLAY_NAMES = frozenset(name for name, _unit in _PROFILE_DISPLAY_ROWS)
 _PROFILE_STATUS_NAMES = frozenset({
     "Wideband Mode", "Wideband Input Source", "Narrowband Emulation", "AlphaN Failsafe Revision",
 })
-_PROFILE_STATUS_IDS = {
-    "BS_PROFILE_WIDEBAND_MODE": "Wideband Mode",
-    "BS_PROFILE_WIDEBAND_INPUT_SOURCE": "Wideband Input Source",
-    "BS_PROFILE_NARROWBAND_EMULATION": "Narrowband Emulation",
-    "BS_PROFILE_ALPHAN_REVISION": "AlphaN Failsafe Revision",
-}
 
 # Non-gauge presentation kinds remain code-owned for runtime probes and raw
 # diagnostic values; every dial range comes from the selected definition.
@@ -179,11 +177,12 @@ _LIVE_RAW_CHANNELS = frozenset({
 }) | frozenset((f"Cylinder {index + 1} Roughness", "raw") for index in range(6))
 
 
-def live_display_spec(name: str, unit: str, definition_path=None) -> dict:
+def live_display_spec(name: str, unit: str, definition_path=None, *, definition=None, channel_id=None) -> dict:
     """Return evidence-bounded viewer metadata for an exact live-data channel."""
     key = (name, unit)
-    for parameter in _load_definition(definition_path).parameters:
-        if (parameter.name, parameter.unit) != key:
+    for parameter in (definition or _load_definition(definition_path)).parameters:
+        matches = parameter.id == channel_id if channel_id else parameter.name == name
+        if not matches or parameter.unit != unit:
             continue
         minimum, maximum, step = (
             parameter.gauge_min, parameter.gauge_max, parameter.gauge_step)
@@ -264,10 +263,13 @@ def _load_definition(definition_path=None) -> LoggerDefinition:
 def _definition_parameters_for(definition, ecu_id):
     # Logger conversions belong to a parameter, not an ECU mapping. Separate
     # exact-ID XML parameters keep its units correct; retain app selection IDs.
-    aliases = {"BS_CUT_LAUNCH_MIN_TPS_MS410": "BS_CUT_LAUNCH_MIN_TPS",
-               "BS_CUT_LAUNCH_TPS_MS410": "BS_CUT_LAUNCH_TPS"} if ecu_id == "1429861" else {}
-    return tuple(replace(param, id=aliases.get(param.id, param.id))
-                 for param in definition.parameters_for(ecu_id))
+    # MS41 reads only absolute RAM, not ADC selectors or predefined group offsets.
+    status_ids = _PROFILE_STATUS_IDS if ecu_id == "SHINDE1" else {}
+    return capture_parameters(
+        (replace(param, id=capture_channel_id(ecu_id, param.id)) for param in definition.parameters_for(ecu_id)
+         if param.address >= 0x20 and not param.groupsize),
+        reserved_names=status_ids.values(),
+    )
 
 
 def logger_ecu_id(ecu_id, program_variant):
@@ -288,10 +290,6 @@ def telegram_params_for(ecu_id, profile: str = PROFILE_STANDARD,
     definition = definition or _load_definition(definition_path)
     params = []
     for param in _definition_parameters_for(definition, str(ecu_id or "")):
-        # The format also permits ADC selectors and predefined group offsets;
-        # this owner only issues absolute DS2 memory reads for those channels.
-        if param.address < 0x20 or param.groupsize:
-            continue
         if param.id.startswith("BS_STD_") and profile != PROFILE_STANDARD:
             continue
         if param.id.startswith("BS_WB_") and profile != PROFILE_WIDEBAND:
@@ -322,7 +320,11 @@ def telegram_params_for(ecu_id, profile: str = PROFILE_STANDARD,
 
 def live_data_supported(ecu_id, definition_path=None) -> bool:
     """Whether the selected definition has at least one exact-ID live channel."""
-    return bool(telegram_params_for(ecu_id, definition_path=definition_path))
+    try:
+        return bool(telegram_params_for(ecu_id, definition_path=definition_path))
+    except LoggerDefinitionError:
+        # A broken external logger file disables logging on this identity.
+        return False
 
 
 def selection_catalog(ecu_id, definition_path=None):
@@ -332,8 +334,7 @@ def selection_catalog(ecu_id, definition_path=None):
     can accompany selected measurements; metadata alone does not start polling.
     """
     rows = [(p.id, p.name, p.unit)
-            for p in _definition_parameters_for(_load_definition(definition_path), str(ecu_id or ""))
-            if p.address >= 0x20 and not p.groupsize]
+            for p in _definition_parameters_for(_load_definition(definition_path), str(ecu_id or ""))]
     if str(ecu_id) == "SHINDE1":
         rows.extend((key, name, "") for key, name in _PROFILE_STATUS_IDS.items())
     return tuple(rows)
@@ -1216,7 +1217,7 @@ class LiveDataPoller:
             self._sample_started = time.monotonic()
         # Fixed schema regardless of polling mode so any CSV can be opened in MLV:
         #   Time     — elapsed seconds (float); MLV uses this as the primary time axis
-        #   Datetime — human-readable full timestamp for post-processing reference
+        #   Datetime — full timestamp
         #   then all standard params + telegram-only extras in display order
         param_cols = ([name for name, _unit in self.resolved_rows()] if self._selected_ids is not None
                       else self._log_columns or [name for name, _unit in self.resolved_rows()])

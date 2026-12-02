@@ -4,6 +4,7 @@ from . import verify_fixed_ipw as fuel
 from . import verify_knock_guard as knock
 from .v20_launch import LAYOUT
 from .verify_v20_diagnostics import fault_memory
+from .verify_v20_knock import enable_cc6
 from .verify_v20_recovery import verify_released_fuel
 
 
@@ -23,12 +24,22 @@ def _calibrate(gate, family, image, values):
 
 def _charge(gate, family, emu, image, rpm):
     """Publish the new speed with stock period conversion, then service genuine CC6."""
+    from .v21_cc6 import RPM_PUBLISH
+
     variant = gate._bound_variant(image)
     mirror = gate._NATIVE_FUEL_LAYOUTS[variant][5]
-    write = bytes.fromhex("f3fa1efff7fa") + mirror.to_bytes(2, "little")
+    site = RPM_PUBLISH[family]
+    offset = site ^ 0x4000
+    assert image[offset-4:offset] == bytes.fromhex("f3fa1eff")
+    store = image[offset:offset+4]
+    if store != bytes.fromhex("f7fa") + mirror.to_bytes(2, "little"):
+        suffix = "" if family == "MS41.3" else "_ms41" + family[-1]
+        descriptor = gate.PATCHES["ignition_cut_v21" + suffix]
+        hook = next(e for e in descriptor["edits"] if e["off"] == offset)
+        assert store == bytes.fromhex(hook["data"]) and store[0] == 0xFA
     calc = bytes.fromhex("f2f574fae60780c3e606c901")
-    assert image.count(write) == image.count(calc) == 1
-    start, end = (image.index(calc) ^ 0x4000), ((image.index(write) + 8) ^ 0x4000)
+    assert image.count(calc) == 1
+    start, end = image.index(calc) ^ 0x4000, site + 4
     assert 0 < end - start < 68
     emu.write(0xFD02, emu.read(0xFD02) & ~8)
     emu.write(0xFA74, 30000000 // (rpm * 32))
@@ -296,6 +307,7 @@ def verify(gate, family, image):
             e = gate._emu(candidate, dpp0=4)
             e.interrupts.enabled = True
             e.write_byte(0xD801, 0xA0)
+            enable_cc6(e, family)
             e.write_byte(0xE8D0, 192)
             e.write_byte(0xE8E5, load)
             e.write_byte(rpm, 135)

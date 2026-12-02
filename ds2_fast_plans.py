@@ -289,6 +289,19 @@ def file_image_to_ds2_layout(image: bytes) -> bytes:
     return swap_adjacent_rom_blocks(image)
 
 
+def legacy_full_write_mismatches(target_file: bytes, readback_file: bytes):
+    """Yield (DS2 address, expected, read) for the two program windows and full tune sector."""
+    expected = file_image_to_ds2_layout(target_file)
+    actual = file_image_to_ds2_layout(readback_file)
+    for start, end in ((PROGRAM_LOW_START, PROGRAM_LOW_END),
+                       (TUNE_START, TUNE_SECTOR_END),
+                       (PROGRAM_HIGH_START, PROGRAM_HIGH_END)):
+        if expected[start:end] != actual[start:end]:
+            for address in range(start, end):
+                if expected[address] != actual[address]:
+                    yield address, expected[address], actual[address]
+
+
 def _does_not_cross_rom_block(request: FlashRequest) -> bool:
     if not request.is_program:
         return True

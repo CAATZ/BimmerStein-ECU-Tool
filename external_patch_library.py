@@ -7,6 +7,7 @@ from collections import Counter
 from pathlib import Path
 import re
 import tempfile
+import time
 
 from app_paths import user_data_path
 from backup_manager import _lock_file
@@ -76,11 +77,17 @@ class ExternalPatchLibrary:
                 (staged / "list.xdf").write_bytes(raw)
                 patches.load_catalog(staged / "list.xdf")
                 (staged / "name.json").write_text(json.dumps(filename), encoding="utf-8")
-                try:
-                    staged.rename(destination)
-                except OSError:
-                    if not destination.is_dir():
-                        raise
+                for attempt in range(4):
+                    try:
+                        staged.rename(destination)
+                        break
+                    except OSError as error:
+                        if destination.is_dir():  # Another import published the same content.
+                            break
+                        if attempt == 3 or getattr(error, "winerror", None) not in (5, 32):
+                            raise
+                        # A Windows scanner can briefly hold a freshly written catalog file.
+                        time.sleep(0.05 * 2 ** attempt)
         self.catalog(digest)
         return digest
 

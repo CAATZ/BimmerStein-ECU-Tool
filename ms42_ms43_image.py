@@ -244,6 +244,19 @@ def _monitor(data, profile, group, context):
     return store, value & 0xFFFFFFFF, 4
 
 
+def ms43_tune_read_context(tune, program_software, fetch):
+    """Read the monitor reference for this tune from its identified live program."""
+    identity = image_identity(tune, "MS43")
+    if not identity["partial"] or identity["software_id"] != program_software:
+        raise ValueError("Calibration software does not match the identified MS43 program")
+    context = fetch(MS43_MONITOR_CONTEXT_ADDRESS, MS43_MONITOR_CONTEXT_SIZE)
+    if context is None or len(context) != MS43_MONITOR_CONTEXT_SIZE:
+        raise ValueError("Incomplete MS43 monitor reference (expected 40 bytes)")
+    # A readable block can still contain unusable range descriptors.
+    _monitor(tune, PROFILES["MS43"], "cal", context)
+    return bytes(context)
+
+
 def _calculators(data, profile, context):
     if len(data) == FULL_SIZE:
         yield "boot", "Boot CRC16", lambda: _boot(data)
@@ -251,8 +264,8 @@ def _calculators(data, profile, context):
             yield "program", "Program monitor", lambda: _monitor(data, profile, "program", context)
         yield "program", "Program CRC16", lambda: _descriptor_crc(data, profile, "program")
     if profile.name == "MS43":
-        yield "cal", "Calibration monitor", lambda: _monitor(data, profile, "cal", context)
-    yield "cal", "Calibration CRC16", lambda: _descriptor_crc(data, profile, "cal")
+        yield "cal_monitor", "Calibration monitor", lambda: _monitor(data, profile, "cal", context)
+    yield "cal_crc16", "Calibration CRC16", lambda: _descriptor_crc(data, profile, "cal")
 
 
 def correct_checksums(data, family, context=None):
@@ -269,8 +282,9 @@ def correct_checksums(data, family, context=None):
 
 
 def checksum_status(data, family=None, context=None):
-    """Return boot/program/cal validity; None means unavailable, never success."""
-    status = {"boot": None, "program": None, "cal": None, "details": []}
+    """Report section validity and individual calibration checks. None means unverified."""
+    status = {"boot": None, "program": None, "cal": None,
+              "cal_crc16": None, "cal_monitor": None, "details": []}
     try:
         profile = _profile(data, family)
     except ValueError as exc:
@@ -278,7 +292,7 @@ def checksum_status(data, family=None, context=None):
         return status
     status["family"] = profile.name
     results = {group: [] for group in ("boot", "program", "cal")}
-    for group, label, calculate in _calculators(data, profile, context):
+    for check, label, calculate in _calculators(data, profile, context):
         try:
             store, value, size = calculate()
             valid = int.from_bytes(_span(data, store, size), "little") == value
@@ -286,8 +300,33 @@ def checksum_status(data, family=None, context=None):
         except ValueError as exc:
             valid = None
             status["details"].append(f"{label}: unavailable ({exc})")
-        results[group].append(valid)
+        if check in ("cal_crc16", "cal_monitor"):
+            status[check] = valid
+            results["cal"].append(valid)
+        else:
+            results[check].append(valid)
     for group, values in results.items():
         if values:
             status[group] = False if False in values else None if None in values else True
     return status
+
+
+def calibration_read_summary(status):
+    """Describe the calibration checks on a captured MS43 image."""
+    verdict = {True: "valid", False: "mismatch", None: "unverified"}
+    return (f"Calibration CRC16 {verdict[status['cal_crc16']]}. "
+            f"Monitor checksum {verdict[status['cal_monitor']]}.")
+
+
+def full_write_checksum_warning(status):
+    """Describe failed or unavailable checks on an uncorrected full write."""
+    problems = []
+    for key, label in (("boot", "Boot"), ("program", "Program"), ("cal", "Calibration")):
+        if status[key] is False:
+            problems.append(f"{label} checksum does not match.")
+        elif status[key] is None:
+            problems.append(f"{label} checksum could not be verified.")
+    if not problems:
+        return None
+    return " ".join(["Checksum correction is off.", *problems,
+                     "Writing an image with an invalid checksum can prevent the ECU from starting."])

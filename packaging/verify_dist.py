@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import struct
 import xml.etree.ElementTree as ET
@@ -197,44 +198,57 @@ def _pyinstaller_msvc_runtime_sources() -> dict[Path, tuple[Path, str]]:
     }
 
 
+def _msvc_redist_directories() -> list[Path]:
+    """Find architecture-specific VC143 CRTs in registered VS installations."""
+    program_files_x86 = os.environ.get("ProgramFiles(x86)") or os.environ.get("ProgramFiles")
+    if not program_files_x86:
+        raise RuntimeError("ProgramFiles(x86) is unavailable for Nuitka runtime verification")
+    vs_root = Path(program_files_x86) / "Microsoft Visual Studio"
+    installs = {vs_root / "2022/BuildTools"}
+    locator = vs_root / "Installer/vswhere.exe"
+    if locator.is_file():
+        output = subprocess.check_output(
+            [str(locator), "-products", "*", "-property", "installationPath", "-utf8"],
+            encoding="utf-8-sig",
+        )
+        installs.update(Path(line) for line in output.splitlines() if line.strip())
+    directories = (
+        path for install in sorted(installs)
+        for path in (install / "VC/Redist/MSVC").glob(f"*/{HOST_ARCHITECTURE}/Microsoft.VC143.CRT")
+        if re.fullmatch(r"\d+(?:\.\d+)+", path.parents[1].name) and path.is_dir()
+    )
+    return sorted(directories,
+                  key=lambda path: tuple(map(int, path.parents[1].name.split("."))),
+                  reverse=True)
+
+
 def _nuitka_msvc_runtime_sources(
-        content: Path) -> dict[Path, tuple[Path, str]]:
-    """Resolve the unchanged CPython/MSVC redistributables selected by Nuitka."""
-    python_root = Path(sys.base_prefix)
-    sources: dict[Path, tuple[Path, str]] = {
-        relative: (python_root / relative, "CPython 3.14.6")
+        content: Path, *, staging: bool = False) -> dict[Path, tuple[Path, str]]:
+    """Use one installed Microsoft CRT for the C++ libraries in a public package."""
+    if sys.version_info[:3] != (3, 14, 6):
+        raise RuntimeError("The public MSVC profile requires CPython 3.14.6 to match its runtime notices")
+    sources = {
+        relative: (Path(sys.base_prefix) / relative, "CPython 3.14.6")
         for relative in NUITKA_MSVC_RUNTIME_FILES[:2]
         if HOST_ARCHITECTURE == "x64" or relative.name != "VCRUNTIME140_1.dll"
     }
-    program_files_x86 = os.environ.get("ProgramFiles(x86)")
-    if not program_files_x86:
-        raise RuntimeError("ProgramFiles(x86) is unavailable for Nuitka runtime verification")
-    redist_root = (
-        Path(program_files_x86)
-        / "Microsoft Visual Studio" / "2022" / "BuildTools" / "VC" / "Redist" / "MSVC"
-    )
-    for relative in NUITKA_MSVC_RUNTIME_FILES[2:]:
-        packaged = content / relative
-        if not packaged.is_file():
-            raise RuntimeError(f"packaged VC++ runtime file is missing: {relative.as_posix()}")
-        packaged_digest = hashlib.sha256(packaged.read_bytes()).hexdigest()
-        candidates = sorted(
-            redist_root.glob(f"*/{HOST_ARCHITECTURE}/Microsoft.VC143.CRT/{relative.name}"),
-            reverse=True,
-        )
-        source = next(
-            (
-                candidate for candidate in candidates
-                if hashlib.sha256(candidate.read_bytes()).hexdigest() == packaged_digest
-            ),
-            None,
-        )
-        if source is None:
-            raise RuntimeError(
-                "packaged VC++ runtime file does not match an installed MSVC "
-                f"redistributable: {relative.as_posix()}"
-            )
-        sources[relative] = (source, f"MSVC {source.parents[2].name} redistributable")
+    cpp_files = set(NUITKA_MSVC_RUNTIME_FILES[2:])
+    for item in content.iterdir():
+        if re.fullmatch(r"(?:msvcp140(?:_\w+)?|concrt140|vccorlib140|vcruntime140_threads)\.dll",
+                        item.name, re.IGNORECASE):
+            cpp_files.add(Path(item.name[:-4].upper() + ".dll"))
+    for directory in _msvc_redist_directories():
+        if not all((directory / name).is_file() for name in cpp_files):
+            continue
+        if staging or all((content / name).is_file() and
+                          (directory / name).read_bytes() == (content / name).read_bytes()
+                          for name in cpp_files):
+            origin = f"MSVC {directory.parents[1].name} redistributable"
+            sources.update((name, (directory / name, origin)) for name in sorted(cpp_files))
+            break
+    else:
+        names = ", ".join(sorted(p.name for p in cpp_files))
+        raise RuntimeError(f"No matching installed {HOST_ARCHITECTURE} MSVC redistributable for {names}")
     return sources
 
 
@@ -401,6 +415,16 @@ def verify_distribution(
             content / "PyQt5" / "Qt5" / "bin" / "Qt5Core.dll",
         )
     else:
+        for tag in ("es-MX", "fr-FR"):
+            language_dir = app_dir / "languages" / tag
+            required += (
+                content / "assets" / "i18n" / (tag + ".json"),
+                content / "assets" / "i18n" / "qt" / ("qtbase_" + tag[:2] + ".qm"),
+                language_dir / f"BimmerStein-ECU-Tool-User-Manual-{tag}.pdf",
+                *(language_dir / name for name in (
+                    "README.md", "RELEASE_NOTES.md", "THIRD_PARTY_NOTICES.md", "MS41_EEPROM.md", "MS42_MS43.md"
+                )),
+            )
         required += (
             content / "qt5core.dll",
             content / "PyQt5" / "qt-plugins" / "platforms" / "qwindows.dll",

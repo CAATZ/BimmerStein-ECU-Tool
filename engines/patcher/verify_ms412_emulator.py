@@ -20,7 +20,7 @@ _GROUP_NAMES = (
     "cal-guard", "loader-doors", "intel-flash", "amd-flash", "top-ds2",
     "st9030-proxy",
     "features-ms410", "features-ms411", "features-ms412", "features-ms413",
-    "launch-retard", "limiter-v20",
+    "launch-retard", "limiter-v20", "limiter-v21", "limiter-v22", "limiter-v23",
 )
 
 
@@ -163,6 +163,9 @@ _CC6_IGNITION_HOOKS = {
     "1406464": 0x3D92A,
     "SS1v2": 0x3D92A,
 }
+_FAMILY_BY_VARIANT = {
+    "1429861": "MS41.0", "1437806": "MS41.1", "1406464": "MS41.2", "SS1v2": "MS41.3",
+}
 _ASC0_RX_HANDLERS = {
     "1429861": 0x2FD10,
     "1437806": 0x3EB0C,
@@ -225,8 +228,9 @@ def _build(ids):
 
 def _build_from(stock_path, ids, *, marker="B"):
     stock = stock_path.read_bytes()
-    # Older hardware/caller fixtures exercise the V19 byte layout explicitly.
-    historical = any(pid.startswith(("ignition_cut_v19", "launch_control_v19")) for pid in ids)
+    # Historical groups deliberately compare these exact retired implementations.
+    historical = any(pid.startswith(("ignition_cut_v19", "launch_control_v19", "ignition_cut_v20",
+                                    "ignition_cut_v21", "ignition_cut_v22")) for pid in ids)
     image, _log = patch_ms41.build(stock, ids, marker=marker, allow_deprecated=historical)
     status = checksum.checksum_status(image)
     assert status["boot"] and status["program"] and status["cal"], status
@@ -2598,6 +2602,15 @@ def _native_fuel_fixture(case_image, values, *, native_soft=0xCB,
     image, _ = checksum.correct_checksums(image)
     image = _bind_image(image, variant)
     emu = _emu(image, dpp0=4)
+    vector = image[0x6158:0x615C]
+    entry_cc6 = vector[1] << 16 | int.from_bytes(vector[2:], "little")
+    if entry_cc6 != _CC6_IGNITION_HOOKS[variant] - 0x28:
+        # These function-level running-engine fixtures skip native startup.
+        # Establish the installed CC6 configuration before the first fuel or
+        # speed task. Subsequent coil interrupts retain the actual latch.
+        from . import v21_cc6, verify_v20_knock
+        assert vector[0] == 0xFA and v21_cc6.BASE <= entry_cc6 < v21_cc6.BASE + 0x400
+        verify_v20_knock.enable_cc6(emu, _FAMILY_BY_VARIANT[variant])
     emu.write_byte(_CUT_STATE_ADDR, 0xA0)
     emu.write_byte(0xE8D0, 0xC0)
     emu.write(delta, 0)
@@ -3011,7 +3024,7 @@ def _service_foreground_watchdog(emu, variant):
 
 
 def _verify_cc6_interrupt_entry(emu, variant):
-    """Enter and return through the exact stock CC6 vector and ISR."""
+    """Enter the real CC6 vector and witness its selected coil transaction and RETI."""
     service = _WATCHDOG_LAYOUTS[variant][4]
     emu.reg.sp = 0xFC00
     emu.cpu.psw.unpack(0x0800)
@@ -3033,10 +3046,29 @@ def _verify_cc6_interrupt_entry(emu, variant):
         stop_at=(service + 4,),
         max_steps=1000,
     )
+    original = _CC6_IGNITION_HOOKS[variant]
+    def code(pc, size):
+        return bytes(emu.mem.read_code_byte((pc + i) & 0xFFFF, (pc + i) >> 16)
+                     for i in range(size))
+    vector = code(0x2158, 4)
+    entry = vector[1] << 16 | int.from_bytes(vector[2:], "little")
+    assert vector[0] == 0xFA and entry in visited
+    if entry == original - 0x28:
+        executed = original in visited
+    else:
+        from . import v21_cc6, v20_launch
+        family = _FAMILY_BY_VARIANT[variant]
+        assert v21_cc6.BASE <= entry < v21_cc6.BASE + 0x400
+        masks = (code(original - 12, 4), code(original - 4, 4))
+        helpers = (v20_launch.LAYOUT[family][0], v21_cc6.full_charge_helper(family))
+        actions = (bytes.fromhex("65f204ff"), *(b"\xda" + v20_launch._jump(h)[1:] for h in helpers))
+        sites = [pc for pc in visited if v21_cc6.BASE <= pc < v21_cc6.BASE + 0x400
+                 and code(pc, 4) in actions and code(pc - 4, 4) in masks]
+        executed = len(sites) == 1
     assert (
         res.final_pc == service + 4
         and res.exit_reason == "stop_at"
-        and _CC6_IGNITION_HOOKS[variant] in visited
+        and executed
         and (
             emu.reg.sp, emu.reg.cp, tuple(emu.reg.dpp)
         ) == architectural
@@ -5075,14 +5107,16 @@ ADMISSION_REGISTRY = {
     "door_magic": "loader-doors",
     "door_magic_ms410": "loader-doors",
     "door_magic_ms411": "loader-doors",
-    "ignition_cut_v20": "limiter-v20",
-    "ignition_cut_v20_ms410": "limiter-v20",
-    "ignition_cut_v20_ms411": "limiter-v20",
-    "ignition_cut_v20_ms412": "limiter-v20",
-    "launch_control_v20": "limiter-v20",
-    "launch_control_v20_ms410": "limiter-v20",
-    "launch_control_v20_ms411": "limiter-v20",
-    "launch_control_v20_ms412": "limiter-v20",
+    "ignition_cut_v21": "limiter-v21",
+    "ignition_cut_v21_ms410": "limiter-v21",
+    "ignition_cut_v21_ms411": "limiter-v21",
+    "ignition_cut_v21_ms412": "limiter-v21",
+    **{"ignition_cut_v22" + suffix: "limiter-v22" for suffix in ("", "_ms410", "_ms411", "_ms412")},
+    **{"ignition_cut_v23" + suffix: "limiter-v23" for suffix in ("", "_ms410", "_ms411", "_ms412")},
+    "launch_control_v20": "limiter-v21",
+    "launch_control_v20_ms410": "limiter-v21",
+    "launch_control_v20_ms411": "limiter-v21",
+    "launch_control_v20_ms412": "limiter-v21",
     "softbsl_loader": "loader-doors",
     "vanos_minrpm_v2_ms411": "features-ms411",
     "vanos_minrpm_v3_ms410": "features-ms410",
@@ -5136,6 +5170,8 @@ def _admission_fingerprint():
         ROOT / "engines" / "patcher" / "verify_v20_knock.py",
         ROOT / "engines" / "patcher" / "verify_v20_recovery.py",
         ROOT / "engines" / "patcher" / "verify_launch_v20.py",
+        ROOT / "engines" / "patcher" / "verify_v21_timing.py",
+        ROOT / "engines" / "patcher" / "verify_v23_battery.py",
     ):
         add(path.relative_to(ROOT).as_posix(), path)
     for path in sorted(
@@ -5146,6 +5182,7 @@ def _admission_fingerprint():
                     "ignition_cut_v16_ms41*.*", "launch_control_v16_ms41*.*",
                     "ignition_cut_v1[89]_ms41*.*", "launch_control_v1[89]_ms41*.*",
                     "ignition_cut_v20_ms41*.*", "launch_control_v20_ms41*.*",
+                    "ignition_cut_v21_ms41*.*",
                     "ignition_cut_v12_ms413_*.*", "ignition_cut_v13_ms413_*.*"):
         for path in sorted((ROOT / "engines" / "patcher").glob(pattern)):
             if path.suffix in (".asm", ".hex"):
@@ -5864,7 +5901,7 @@ def _group_launch_retard():
         print(f"[PASS] {versions[variant]} absolute launch angle/state/native event and observation recovery")
 
 
-def _group_limiter_v20():
+def _group_limiter(ignition_revision):
     from engines.patcher import verify_v20_diagnostics, verify_v20_knock
     from engines.patcher import verify_v20_recovery, verify_launch_v20
 
@@ -5872,7 +5909,8 @@ def _group_limiter_v20():
     for path, variant in _REFERENCE_VARIANTS.items():
         family = PATCHES[_FULL_STACK_PATCH_IDS[variant][-2]]["target"]
         suffix = "" if family == "MS41.3" else "_ms41" + family[-1]
-        cut, launch = (prefix + "_v20" + suffix for prefix in ("ignition_cut", "launch_control"))
+        cut = f"ignition_cut_v{ignition_revision}{suffix}"
+        launch = "launch_control_v20" + suffix
         for ids in ((cut,), (cut, launch)):
             image = _build_from(path, ids, marker=None)
             for suite in (verify_v20_diagnostics, verify_v20_knock, verify_v20_recovery):
@@ -5884,7 +5922,53 @@ def _group_limiter_v20():
             else:
                 verify_launch_v20.verify_standalone(gate, family, image)
             _collect_executed_opcodes()
+            if ignition_revision == 21:
+                from engines.patcher import verify_v21_timing
+                stock = _bind_image(path.read_bytes(), variant)
+                previous = _build_from(path, ["ignition_cut_v20" + suffix, *ids[1:]], marker=None)
+                verify_v21_timing.verify(gate, family, image, previous, stock)
+                _collect_executed_opcodes()
+                if len(ids) == 2:
+                    verify_fixed_ipw(gate, family, image)
+                    _collect_executed_opcodes()
             print(f"[PASS] {family} {' + '.join(ids)} native limiter and fault controls", flush=True)
+
+
+def _group_limiter_v22():
+    from engines.patcher import verify_fixed_ipw as fuel, verify_launch_v20, verify_v21_timing
+
+    gate = sys.modules[__name__]
+    for path, variant in _REFERENCE_VARIANTS.items():
+        family = PATCHES[_FULL_STACK_PATCH_IDS[variant][-2]]["target"]
+        suffix = "" if family == "MS41.3" else "_ms41" + family[-1]
+        cut = "ignition_cut_v22" + suffix
+        image = _build_from(path, [cut], marker=None)
+        previous = _build_from(path, ["ignition_cut_v20" + suffix], marker=None)
+        verify_v21_timing.verify(gate, family, image, previous, _bind_image(path.read_bytes(), variant))
+        layout = dict(fuel.LAYOUTS[family], running_sync=0x1004)
+        fuel._verify_same_injector_bounds(gate, image, layout)
+        for fixed in (False, True):
+            fuel._verify_live_compares(gate, family, image, layout, fixed)
+        fuel._verify_zero_on_release(gate, family, image, layout)
+        verify_launch_v20.verify_standalone(gate, family, image)
+        paired = _build_from(path, [cut, "launch_control_v20" + suffix], marker=None)
+        verify_launch_v20.verify(gate, family, paired)
+        _collect_executed_opcodes()
+        print(f"[PASS] {family} V22 nested crank capture, six injector compares, release and Launch V20", flush=True)
+
+
+def _group_limiter_v23():
+    from engines.patcher.verify_v23_battery import verify_v23_battery
+
+    gate = sys.modules[__name__]
+    for path, variant in _REFERENCE_VARIANTS.items():
+        family = _FAMILY_BY_VARIANT[variant]
+        suffix = "" if family == "MS41.3" else "_ms41" + family[-1]
+        for revision in (22, 23):
+            image = _build_from(path, [f"ignition_cut_v{revision}{suffix}"], marker=None)
+            verify_v23_battery(gate, image, variant, corrected=revision == 23)
+            _collect_executed_opcodes()
+        print(f"[PASS] {family} V23 battery averaging, nested ADC/ADE and V22 negative controls", flush=True)
 
 
 GROUPS = {
@@ -5899,7 +5983,10 @@ GROUPS = {
     "features-ms412": _group_features_412,
     "features-ms413": _group_features_413,
     "launch-retard": _group_launch_retard,
-    "limiter-v20": _group_limiter_v20,
+    "limiter-v20": lambda: _group_limiter(20),
+    "limiter-v21": lambda: _group_limiter(21),
+    "limiter-v22": _group_limiter_v22,
+    "limiter-v23": _group_limiter_v23,
 }
 assert tuple(GROUPS) == _GROUP_NAMES
 

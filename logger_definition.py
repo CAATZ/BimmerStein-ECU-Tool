@@ -6,6 +6,7 @@ import ast
 import functools
 import re
 import struct
+from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
@@ -13,6 +14,16 @@ from xml.etree import ElementTree as ET
 
 
 BUNDLED_LOGGER_DEFINITION_NAME = "BimmerStein MS41 Logger Definitions.xml"
+MS413_PROFILE_STATUS_IDS = {
+    "BS_PROFILE_WIDEBAND_MODE": "Wideband Mode",
+    "BS_PROFILE_WIDEBAND_INPUT_SOURCE": "Wideband Input Source",
+    "BS_PROFILE_NARROWBAND_EMULATION": "Narrowband Emulation",
+    "BS_PROFILE_ALPHAN_REVISION": "AlphaN Failsafe Revision",
+}
+_MS410_SELECTION_ALIASES = {
+    "BS_CUT_LAUNCH_MIN_TPS_MS410": "BS_CUT_LAUNCH_MIN_TPS",
+    "BS_CUT_LAUNCH_TPS_MS410": "BS_CUT_LAUNCH_TPS",
+}
 _WIDTHS = {
     "int8": (1, True), "uint8": (1, False),
     "int16": (2, True), "uint16": (2, False),
@@ -29,6 +40,13 @@ class LoggerDefinitionError(ValueError):
 
 def bundled_logger_definition_path() -> Path:
     return Path(__file__).resolve().parent / "logger_definitions" / BUNDLED_LOGGER_DEFINITION_NAME
+
+
+def capture_channel_id(ecu_id, parameter_id):
+    """Keep the saved MS41.0 choice across its ECU-specific XML unit variants."""
+    if ecu_id == "1429861":
+        return _MS410_SELECTION_ALIASES.get(parameter_id, parameter_id)
+    return parameter_id
 
 
 def _bitwise(mask: float, value: float, operation: float = 1) -> float:
@@ -265,6 +283,24 @@ class LoggerDefinition:
         return tuple(item for item in resolved if item is not None)
 
 
+def capture_parameters(parameters, *, reserved_names=()):
+    """Assign unambiguous CSV/sample names to one ECU profile's parameters."""
+    parameters = tuple(parameters)
+    names = Counter(p.name for p in parameters)
+    reserved = {"Time", "Datetime", *reserved_names}
+    occupied = set(names) | reserved
+    resolved = []
+    for parameter in parameters:
+        name = parameter.name
+        if names[name] > 1 or name in reserved:
+            while name in occupied:
+                name = f"{name} ({parameter.id})"
+            occupied.add(name)
+            parameter = replace(parameter, name=name)
+        resolved.append(parameter)
+    return tuple(resolved)
+
+
 def _strip_doctype(text: str) -> str:
     if re.search(r"<!ENTITY\b", text, flags=re.IGNORECASE):
         raise LoggerDefinitionError("XML entity declarations are not supported")
@@ -359,6 +395,7 @@ def _parse_content(raw: bytes) -> LoggerDefinition:
             "logger definition transport is not compatible with MS41 DS2")
 
     templates = []
+    channel_ids = {("SHINDE1", key) for key in MS413_PROFILE_STATUS_IDS}
     for element in protocol.findall("./ecuparams/ecuparam"):
         parameter_id = _required(element, "id", "ecuparam")
         _required(element, "target", f"ecuparam {parameter_id}")
@@ -406,17 +443,16 @@ def _parse_content(raw: bytes) -> LoggerDefinition:
             groupsize=groupsize, storage_type=storage_type,
         )
         mappings = []
-        seen_ecus = set()
         for ecu in element.findall("ecu"):
             ids_text = _required(ecu, "id", f"ecu mapping {parameter_id}")
             ids = tuple(ids_text.split(","))  # Definition membership is exact and does not trim.
             if any(not item for item in ids):
                 raise LoggerDefinitionError(f"ecuparam {parameter_id!r} has an empty ECU id")
-            duplicate = seen_ecus.intersection(ids)
-            if duplicate:
-                raise LoggerDefinitionError(
-                    f"ecuparam {parameter_id!r} maps ECU id {next(iter(duplicate))!r} twice")
-            seen_ecus.update(ids)
+            for ecu_id in ids:
+                key = capture_channel_id(ecu_id, parameter_id)
+                if (ecu_id, key) in channel_ids:
+                    raise LoggerDefinitionError(f"Duplicate logger channel ID for ECU {ecu_id}: {key}")
+                channel_ids.add((ecu_id, key))
             addresses = ecu.findall("address")
             if len(addresses) != 1:
                 raise LoggerDefinitionError(

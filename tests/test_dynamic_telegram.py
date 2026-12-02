@@ -68,7 +68,7 @@ def test_mixed_storage_types_restore_native_bytes_before_definition_conversion(t
     ]
     poller, fake, rows = capture_parameters(tmp_path, parameters, fake=fake)
     assert not poller.pop_errors() and not fake.reads
-    assert {p.name: rows[0][p.name] for p in parameters} == {
+    assert {p.name: rows[0][f"{p.name} [{p.unit}]"] for p in parameters} == {
         "byte": "127", "signed": "-1026", "odd word": "4859",
         "big endian": "4660", "dword": str(0x78563412),
         "float": "-12.50", "odd big float": "2.25",
@@ -91,7 +91,7 @@ def test_dense_overflow_uses_bounded_supplement_or_smaller_standard_plan(tmp_pat
     for index, param in enumerate(parameters):
         fake.memory[param.address:param.address + 2] = (index + 1000).to_bytes(2, "little")
     poller, fake, rows = capture_parameters(tmp_path, parameters, auto=auto, cycles=2, fake=fake)
-    assert len(rows) == 2 and all(row["word 54"] == "1054" for row in rows)
+    assert len(rows) == 2 and all(row["word 54 [RPM]"] == "1054" for row in rows)
     assert poller.completed_samples_since(0)[0] == 2
     if auto:
         assert poller.acquisition_mode == "standard"
@@ -117,7 +117,7 @@ def test_out_of_range_bytes_and_large_overflow_never_create_invalid_descriptors(
 
 
 @pytest.mark.parametrize("malformed", [b"\x00", b"\x00\x01\x02"])
-def test_bad_reply_cannot_publish_or_commit_and_next_reply_recovers(tmp_path, malformed):
+def test_bad_reply_leaves_a_gap_and_next_reply_recovers(tmp_path, malformed):
     fake = MemoryDS2()
     poller = live_data.LiveDataPoller(
         interval=0, ecu_id="1429861", ds2=fake, selected_ids=("P8",),
@@ -131,8 +131,6 @@ def test_bad_reply_cannot_publish_or_commit_and_next_reply_recovers(tmp_path, ma
         valid = read()
         if fake.polls == 1:
             return malformed
-        assert poller.completed_samples_since(0)[0] == 0 and poller.csv_rows == 0
-        assert poller.latest_values() == {}
         poller._stop.set()
         return valid
 
@@ -140,8 +138,10 @@ def test_bad_reply_cannot_publish_or_commit_and_next_reply_recovers(tmp_path, ma
     poller._poll_loop()
     assert poller.terminal_error is None
     assert len(poller.pop_errors()) == 1 and fake.polls == 2
-    assert poller.completed_samples_since(0)[0] == poller.csv_rows == 1
+    sequence, _, _, _, history = poller.completed_samples_since(0)
+    assert sequence == poller.csv_rows == 2
+    assert [sample[2] for sample in history] == [(None,), ("900",)]
     assert poller.latest_values() == {"Engine RPM": ("900", "RPM")}
     with path.open(newline="", encoding="utf-8") as stream:
         rows = list(csv.DictReader(stream))
-    assert len(rows) == 1 and rows[0]["Time"] == "0.000"
+    assert rows[0]["Time"] == "0.000" and [r["Engine RPM"] for r in rows] == ["", "900"]

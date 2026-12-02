@@ -1,5 +1,7 @@
 """Windows ECU Config output uses the prepared image for both save and flash."""
 
+from pathlib import Path
+
 import pytest
 from PyQt5.QtWidgets import QFileDialog, QInputDialog, QMessageBox
 
@@ -78,7 +80,10 @@ def test_live_ms43_tune_copy_and_write_share_current_checksum_context(
     target, mode, options = writes[0]
     assert mode == "tune" and config.read_config(target)[name] == "Fitted"
     assert reads == ["tune", (images.MS43_MONITOR_CONTEXT_ADDRESS, len(context))]
-    assert options == {"checksum_context": context, "live_config_checksum": True}
+    assert options["checksum_context"] == context and options["live_config_checksum"] is True
+    assert options["config_keep_copy"] == keep
+    assert options["config_changes"] == [(name, config.read_config(source)[name], "Fitted", False)]
+    assert options["config_backup"].data == source
     assert images.checksum_status(target, context=context)["cal"]
     if keep:
         entry, = window._backup_mgr.entries
@@ -104,10 +109,14 @@ def test_named_ms41_live_copy_precedes_write_and_preserves_original_backup(windo
     writes = []
     monkeypatch.setattr(window, "_ds2_write_full", lambda image, _name, **kw: writes.append((image, kw)))
     window._on_config_write_ecu()
+    entries = window._backup_mgr.entries
+    backup, = (entry for entry in entries if entry.source == "ECU read (pre-config-full-write)")
+    assert window._backup_mgr.read_data(backup.filename, backup.sha256) == original
     if not accept_name:
-        assert not writes and not window._backup_mgr.entries
+        assert not writes and len(entries) == 1
         return
-    entry, = window._backup_mgr.entries
+    assert len(entries) == 2
+    entry, = (entry for entry in entries if entry.folder == "Configured")
     image, options = writes[0]
     assert window._backup_mgr.read_data(entry.filename, entry.sha256) == image != original
     assert options["archived_prewrite_image"] == original
@@ -143,3 +152,39 @@ def test_config_save_in_bins_preserves_existing_entries_and_partial_context(
     assert added.read_checksum_context(target) == context and config.read_config(target)["Electrical cooling fan"] == "Fitted"
     assert library.read_data(existing.filename, existing.sha256) == source
     assert not window._config_saved_actions.reveal.isHidden()
+
+
+@pytest.mark.parametrize("action", ["_on_backup_edit_config", "_on_backup_open_patches", "_on_backup_open_eeprom"])
+def test_bins_rejects_a_replaced_file_without_leaving_the_selection(window, monkeypatch, action):
+    from tests.conftest import ref
+
+    storage = action.endswith("eeprom")
+    original = bytes(512) if storage else ref("MS41.1")
+    entry = window._backup_mgr.add_data(original, "selected.bin")
+    previous = bytes(24 * 1024)
+    assert window._load_config_from_path("previous.bin", previous)
+    window.tabs.setCurrentIndex(window._backup_tab_index)
+    monkeypatch.setattr(window, "_selected_backup", lambda: entry)
+    warnings = []
+    for level in ("warning", "critical"):
+        monkeypatch.setattr(QMessageBox, level, lambda _p, _title, detail: warnings.append(detail))
+    Path(entry.path).write_bytes(bytes([1]) * 512 if storage else ref("MS41.2"))
+
+    getattr(window, action)()
+
+    assert warnings and "content check" in warnings[0]
+    assert window.tabs.currentIndex() == window._backup_tab_index
+    assert window._config_data == previous
+    assert not window._patch_base
+
+
+def test_bins_with_unsupported_config_keeps_the_previous_editor(window, monkeypatch):
+    entry = window._backup_mgr.add_data(bytes(512), "storage.bin")
+    previous = bytes(24 * 1024)
+    assert window._load_config_from_path("previous.bin", previous)
+    window.tabs.setCurrentIndex(window._backup_tab_index)
+    monkeypatch.setattr(window, "_selected_backup", lambda: entry)
+    monkeypatch.setattr(QMessageBox, "critical", lambda *_: QMessageBox.Ok)
+    window._on_backup_edit_config()
+    assert window.tabs.currentIndex() == window._backup_tab_index
+    assert window._config_data == previous and window._config_path == "previous.bin"

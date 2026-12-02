@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import time
 import uuid
-from typing import Iterable, Mapping
+from typing import Callable, Iterable, Mapping
 
 from ms42_ms43_transmission_profiles import (
     EGS_RELEASE_HISTORY, MS42_ZCS_DONORS, MS43_FA_DONORS, MS43_ZCS_DONORS,
@@ -2405,7 +2405,9 @@ def _probe_egs(ds2) -> tuple[str, bytes] | None:
 
 def _prepare_ms41_swap(ds2, dme_ident: bytes, program: str, family: str,
                        target: Transmission,
-                       eeprom_image: bytes | None) -> ConnectedSwapSession:
+                       eeprom_image: bytes | None,
+                       read_eeprom_record: Callable[[str, bytes], bytes] | None = None,
+                       ) -> ConnectedSwapSession:
     from ds2 import DS2Timeout
     from engines.softbsl import eeprom_ram
 
@@ -2481,30 +2483,8 @@ def _prepare_ms41_swap(ds2, dme_ident: bytes, program: str, family: str,
         raise ValueError(
             f"this custom tune is fixed for {fixed.value}; set its Transmission "
             "option to AT/MT, flash the tune, then check compatibility again")
-    if eeprom_image is None:
-        raise ValueError(
-            "read the exact four-byte DME transmission record before compatibility checking")
-    if len(eeprom_image) == 512:
-        # Legacy archives/callers may still supply a physical dump. New coding
-        # sessions retain only the exact record this operation can change.
-        eeprom_image = eeprom_ram.validate_write_image(eeprom_image, family)
-        layouts = eeprom_ram.detect_layouts(eeprom_image)
-        if family not in layouts and not (
-                family in {"MS41.2", "MS41.3"}
-                and set(layouts) == {"MS41.2", "MS41.3"}):
-            raise ValueError("DME identity and EEPROM layout do not agree")
-    eeprom_before = ms41_eeprom_record(eeprom_image, family)
-    record = eeprom_ram.decode_transmission_record(eeprom_before)
-    if not record["check_ok"]:
-        raise ValueError("the DME EEPROM transmission record checksum is invalid")
-    if record["mode"] != zcs_target.source.value:
-        raise ValueError("DME EEPROM transmission mode disagrees with the vehicle order")
     if read_ms41_runtime_transmission(ds2, family) is not zcs_target.source:
         raise ValueError("engine-computer runtime transmission mode disagrees with the vehicle order")
-    eeprom_target = eeprom_ram.make_transmission_record_from_record(
-        eeprom_before,
-        "at" if target is Transmission.AUTOMATIC else "mt",
-    )
 
     egs = _probe_egs(ds2)
     egs_family = egs[0] if egs else None
@@ -2527,6 +2507,32 @@ def _prepare_ms41_swap(ds2, dme_ident: bytes, program: str, family: str,
         if egs_zb not in allowed_zb:
             raise ValueError(
                 f"{egs_family} assembly {egs_zb} is not reviewed for {zcs_target.target_type}")
+
+    # The physical record reader takes over the K-line. Finish all ordinary
+    # diagnostic checks before asking a compatible vehicle to switch rates.
+    if eeprom_image is None and read_eeprom_record is not None:
+        eeprom_image = read_eeprom_record(family, dme_ident)
+    if eeprom_image is None:
+        raise ValueError(
+            "read the exact four-byte DME transmission record before compatibility checking")
+    if len(eeprom_image) == 512:
+        # Older callers may supply a physical dump instead of the single record.
+        eeprom_image = eeprom_ram.validate_write_image(eeprom_image, family)
+        layouts = eeprom_ram.detect_layouts(eeprom_image)
+        if family not in layouts and not (
+                family in {"MS41.2", "MS41.3"}
+                and set(layouts) == {"MS41.2", "MS41.3"}):
+            raise ValueError("DME identity and EEPROM layout do not agree")
+    eeprom_before = ms41_eeprom_record(eeprom_image, family)
+    record = eeprom_ram.decode_transmission_record(eeprom_before)
+    if not record["check_ok"]:
+        raise ValueError("the DME EEPROM transmission record checksum is invalid")
+    if record["mode"] != zcs_target.source.value:
+        raise ValueError("DME EEPROM transmission mode disagrees with the vehicle order")
+    eeprom_target = eeprom_ram.make_transmission_record_from_record(
+        eeprom_before,
+        "at" if target is Transmission.AUTOMATIC else "mt",
+    )
 
     if zcs_target.source is target:
         return _blocked_swap(
@@ -2704,7 +2710,9 @@ def _prepare_e46_swap(ds2, dme_ident: bytes, program: str, family: str,
 
 
 def prepare_connected_swap(ds2, target: str | Transmission,
-                           *, eeprom_image: bytes | None = None) -> ConnectedSwapSession:
+                           *, eeprom_image: bytes | None = None,
+                           read_eeprom_record: Callable[[str, bytes], bytes] | None = None,
+                           expected_identity: bytes | None = None) -> ConnectedSwapSession:
     """Read every required module and return a zero-write compatibility result."""
     try:
         target = Transmission(target)
@@ -2713,10 +2721,12 @@ def prepare_connected_swap(ds2, target: str | Transmission,
                              f"Transmission target {target!r} is not supported.")
     try:
         dme_ident = bytes(ds2.identify())
+        if expected_identity is not None and dme_ident != expected_identity:
+            raise ValueError("Engine-computer identity changed before compatibility checking.")
         program, family = classify_dme_ident(dme_ident)
         if family.startswith("MS41"):
             return _prepare_ms41_swap(
-                ds2, dme_ident, program, family, target, eeprom_image)
+                ds2, dme_ident, program, family, target, eeprom_image, read_eeprom_record)
         cluster_ident, ci = _require_ident(
             ds2, 0x80, 18, _E46_KMB_EARLY | _E46_KMB_LATE
             | _E39_CLUSTER_TRANSMISSION.keys() | {11, 12})

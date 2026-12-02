@@ -45,6 +45,7 @@ else:
 
 
 def _inline(text: str) -> str:
+    text = text.replace("\u202f", "\u00a0").replace("\u2011", "-")
     rendered = escape(text, quote=True)
     rendered = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", rendered)
     rendered = re.sub(r"`(.+?)`", r'<font name="Courier">\1</font>', rendered)
@@ -244,7 +245,7 @@ def _table_flowable(rows: list[list[str]], styles, available_width: float):
     return table
 
 
-def _parse_markdown(text: str, styles, available_width: float):
+def _parse_markdown(text: str, styles, available_width: float, source=SOURCE, translate=str):
     from reportlab.lib import colors
     from reportlab.lib.units import mm
     from reportlab.platypus import PageBreak, Paragraph, Spacer, Table, TableStyle
@@ -274,7 +275,7 @@ def _parse_markdown(text: str, styles, available_width: float):
             continue
         image_match = re.fullmatch(r"!\[([^]]+)\]\(([^)]+)\)", line)
         if image_match:
-            image_path = (SOURCE.parent / image_match.group(2)).resolve()
+            image_path = (source.parent / image_match.group(2)).resolve()
             story.append(_image_flowable(
                 image_path,
                 image_match.group(1),
@@ -300,7 +301,7 @@ def _parse_markdown(text: str, styles, available_width: float):
                 "DANGER": ("#fdeaea", "#cf3e45", "#e3a1a5"),
             }
             background, accent, border = palette[kind]
-            parts.insert(0, f"**{kind}:**")
+            parts.insert(0, f"**{translate(kind)}:**")
             callout = Table([[Paragraph(_inline(" ".join(parts)), styles["callout"]) ]],
                             colWidths=[available_width])
             callout.setStyle(TableStyle([
@@ -401,7 +402,7 @@ def _parse_markdown(text: str, styles, available_width: float):
     return story
 
 
-def build_pdf(output: Path) -> Path:
+def build_pdf(output: Path, language="en") -> Path:
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.units import mm
@@ -413,6 +414,16 @@ def build_pdf(output: Path) -> Path:
         Spacer,
     )
 
+    import json
+    labels = {} if language == "en" else json.loads(
+        (ROOT / "assets" / "i18n" / (language + ".json")).read_text(encoding="utf-8"))
+    def translate(text):
+        return labels.get(text, text)
+    source = SOURCE if language == "en" else SOURCE.parent / language / SOURCE.name
+    footer = translate(FOOTER_VERSION_TEXT) if DISPLAY_VERSION == "Development Build" else (
+        f"{translate('User Manual')} - {translate('Version')} {DISPLAY_VERSION}")
+    cover_version = translate(COVER_VERSION_TEXT) if DISPLAY_VERSION == "Development Build" else (
+        f"{translate('Version')} {DISPLAY_VERSION} - Windows")
     styles = _styles()
     output.parent.mkdir(parents=True, exist_ok=True)
     TEMP_DIR.mkdir(parents=True, exist_ok=True)
@@ -449,12 +460,12 @@ def build_pdf(output: Path) -> Path:
         canvas.setFont(styles["regular"], 7.2)
         canvas.setFillColor(colors.HexColor("#cbd1da"))
         canvas.drawRightString(page_width - right, page_height - 8.5 * mm,
-                               "BMW MS41 / MS42 / MS43 Programming and Diagnostics")
+                               translate("BMW MS41 / MS42 / MS43 Programming and Diagnostics"))
         canvas.setStrokeColor(colors.HexColor("#d8dce2"))
         canvas.line(left, 13 * mm, page_width - right, 13 * mm)
         canvas.setFont(styles["regular"], 7.5)
         canvas.setFillColor(colors.HexColor("#6d7580"))
-        canvas.drawString(left, 8.5 * mm, FOOTER_VERSION_TEXT)
+        canvas.drawString(left, 8.5 * mm, footer)
         canvas.drawRightString(page_width - right, 8.5 * mm, str(document.page))
         canvas.restoreState()
 
@@ -465,7 +476,7 @@ def build_pdf(output: Path) -> Path:
         rightMargin=right,
         topMargin=22 * mm,
         bottomMargin=18 * mm,
-        title="BimmerStein ECU Tool User Manual",
+        title=translate("BimmerStein ECU Tool User Manual"),
         author="CAATZ",
         subject="BMW MS41, MS42 and MS43 programming and diagnostics user manual",
         creator="BimmerStein ECU Tool documentation build",
@@ -478,32 +489,34 @@ def build_pdf(output: Path) -> Path:
         cover.extend([icon, Spacer(1, 12 * mm)])
     cover.extend([
         Paragraph("BimmerStein<br/>ECU Tool", styles["cover_title"]),
-        Paragraph("BMW MS41, MS42 and MS43 Programming and Diagnostics", styles["cover_subtitle"]),
+        Paragraph(translate("BMW MS41, MS42 and MS43 Programming and Diagnostics"), styles["cover_subtitle"]),
         Spacer(1, 15 * mm),
-        Paragraph("USER MANUAL", styles["cover_meta"]),
-        Paragraph(COVER_VERSION_TEXT, styles["cover_meta"]),
+        Paragraph(translate("User Manual").upper(), styles["cover_meta"]),
+        Paragraph(cover_version, styles["cover_meta"]),
         Spacer(1, 5 * mm),
-        Paragraph("OFF-ROAD USE ONLY", styles["cover_warning"]),
+        Paragraph(translate("OFF-ROAD USE ONLY"), styles["cover_warning"]),
         Spacer(1, 34 * mm),
         Paragraph(
-            "Read the safety section before connecting to an ECU. Use stable power, confirm the "
-            "selected operation, and never interrupt an active flash write.",
+            translate("Read the safety section before connecting to an ECU. Use stable power, confirm the "
+                      "selected operation, and never interrupt an active flash write."),
             styles["cover_meta"],
         ),
         PageBreak(),
     ])
 
-    markdown = SOURCE.read_text(encoding="utf-8")
-    story = cover + _parse_markdown(markdown, styles, body_width)
+    markdown = source.read_text(encoding="utf-8")
+    story = cover + _parse_markdown(markdown, styles, body_width, source, translate)
     document.build(story, onFirstPage=cover_page, onLaterPages=body_page)
     return output
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build the BimmerStein ECU Tool user manual PDF")
-    parser.add_argument("--output", type=Path, default=OUTPUT_DIR / OUTPUT_NAME)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--language", choices=("en", "es-MX", "fr-FR"), default="en")
     args = parser.parse_args(argv)
-    output = build_pdf(args.output.resolve())
+    name = OUTPUT_NAME if args.language == "en" else OUTPUT_NAME.replace(".pdf", f"-{args.language}.pdf")
+    output = build_pdf((args.output or OUTPUT_DIR / name).resolve(), args.language)
     print(f"User manual written to {output}")
     return 0
 

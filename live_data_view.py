@@ -1,5 +1,6 @@
 """Native Qt live and saved-log views; acquisition stays in live_data.py."""
 
+import gui_language as ui_language
 from bisect import bisect_left
 import math
 from pathlib import Path
@@ -14,7 +15,7 @@ from PyQt5.QtWidgets import (
 )
 
 from gui_controls import fit_window_to_screen
-from live_log import display_specs, parse_log, parse_log_stream, sample_value
+from live_log import display_specs, parse_log, parse_log_stream, sample_value, selected_log_definition
 from live_instruments import LiveInstruments
 from live_statistics import BoxSummary, box_summary
 
@@ -30,8 +31,8 @@ class _LiveStatusLabel(QLabel):
         super().__init__()
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.setTextFormat(Qt.PlainText)
-        self.setAccessibleName("Live Data capture status")
-        self.setText("Not polling")
+        ui_language.bind(self, "accessibleName", "Live Data capture status")
+        ui_language.bind(self, "text", "Not polling")
 
     def setText(self, text):
         super().setText(text)
@@ -97,8 +98,8 @@ class _HistoryPlot(QWidget):
         self.setMinimumHeight(260)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
-        self.setAccessibleName("Live Data history graph")
-        self.setToolTip("Wheel: zoom time. Drag: sample cursor. Shift-drag: pan time.")
+        ui_language.bind(self, "accessibleName", "Live Data history graph")
+        ui_language.bind(self, "toolTip", "Wheel: zoom time. Drag: sample cursor. Shift-drag: pan time.")
         self._drag = None
 
     def paintEvent(self, event):
@@ -113,7 +114,7 @@ class _HistoryPlot(QWidget):
                                 for name in names if name in view.unavailable_reasons)
             alignment = Qt.AlignLeft | Qt.AlignTop if reasons else Qt.AlignCenter
             painter.drawText(self.rect().adjusted(8, 8, -8, -8), alignment | Qt.TextWordWrap,
-                             reasons or ("Select channels to graph" if view.times else "No samples yet"))
+                             reasons or ui_language.tr("Select channels to graph" if view.times else "No samples yet"))
             return
         left, right = view.time_range()
         start = max(0, bisect_left(view.times, left) - 1)
@@ -222,6 +223,7 @@ class LiveDataView(QWidget):
     def __init__(self, parent=None, *, definition_path=None, live=True, splitter=None):
         super().__init__(parent)
         self.definition_path = definition_path
+        self.channel_ids = {}
         self.family = None
         self.live = live
         self.times = []
@@ -243,7 +245,7 @@ class LiveDataView(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         toolbar = QHBoxLayout()
-        self.follow = QCheckBox("Follow latest", self)
+        self.follow = ui_language.caption(QCheckBox("Follow latest", self))
         self.follow.setChecked(live)
         self.follow.setVisible(live)
         self.follow.toggled.connect(self._follow_changed)
@@ -251,7 +253,7 @@ class LiveDataView(QWidget):
         self.time_buttons = []
         for text, callback in (("Time +", lambda: self.zoom(.5)),
                                ("Time −", lambda: self.zoom(2)), ("Fit time", self.fit)):
-            button = QPushButton(text)
+            button = ui_language.caption(QPushButton(text))
             button.clicked.connect(callback)
             toolbar.addWidget(button)
             self.time_buttons.append(button)
@@ -260,23 +262,22 @@ class LiveDataView(QWidget):
                                ("Larger", lambda: self.gauges.set_size(self.gauges.size_level + 1)),
                                ("Fit panel", lambda: self.gauges.fit_panel()),
                                ("Reset min/max", self.reset_extrema)):
-            button = QPushButton(text)
+            button = ui_language.caption(QPushButton(text))
             button.clicked.connect(callback)
             toolbar.addWidget(button)
             self.card_buttons.append(button)
-        self.card_buttons[-1].setToolTip(
-            "Reset instrument min/max at the latest sample. Captured data and 30-second box plots stay intact.")
+        ui_language.bind(self.card_buttons[-1], "toolTip", "Reset instrument min/max at the latest sample. Captured data and 30-second box plots stay intact.")
         toolbar.addStretch()
-        self.position = QLabel("No samples")
+        self.position = ui_language.caption(QLabel("No samples"))
         toolbar.addWidget(self.position)
         layout.addLayout(toolbar)
         splitter = splitter if splitter is not None else QSplitter()
         channels = QWidget()
         channels_layout = QVBoxLayout(channels)
         channels_layout.setContentsMargins(0, 0, 0, 0)
-        channels_layout.addWidget(QLabel("Channels"))
+        channels_layout.addWidget(ui_language.caption(QLabel("Channels")))
         self.search = QLineEdit()
-        self.search.setPlaceholderText("Find channel…")
+        ui_language.bind(self.search, "placeholderText", "Find channel…")
         self.search.textChanged.connect(self._filter_channels)
         channels_layout.addWidget(self.search)
         self.channels = QListWidget()
@@ -288,7 +289,7 @@ class LiveDataView(QWidget):
         buttons = QHBoxLayout()
         self.selection_buttons = []
         for text, state in (("All", Qt.Checked), ("None", Qt.Unchecked)):
-            button = QPushButton(text)
+            button = ui_language.caption(QPushButton(text))
             button.clicked.connect(lambda checked=False, value=state: self._select_all(value))
             buttons.addWidget(button)
             self.selection_buttons.append(button)
@@ -296,32 +297,32 @@ class LiveDataView(QWidget):
         splitter.addWidget(channels)
         self.tabs = QTabWidget()
         self.table = QTableWidget(0, 3)
-        self.table.setHorizontalHeaderLabels(["Parameter", "Value", "Unit"])
+        ui_language.headers(self.table, ["Parameter", "Value", "Unit"])
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setAlternatingRowColors(True)
         self.table.verticalHeader().hide()
-        self.tabs.addTab(self.table, "Values")
+        ui_language.tab(self.tabs, self.table, "Values")
         self.plot = _HistoryPlot(self)
         self.gauges = LiveInstruments(self, COLORS)
         for widget, title in ((self.plot, "Graphs"), (self.gauges, "Instruments")):
             scroll = QScrollArea()
             scroll.setWidgetResizable(True)
             scroll.setWidget(widget)
-            self.tabs.addTab(scroll, title)
+            ui_language.tab(self.tabs, scroll, title)
         self.tabs.currentChanged.connect(self._tab_changed)
         splitter.addWidget(self.tabs)
         splitter.setStretchFactor(1, 1)
         splitter.setSizes([200, 700])
         layout.addWidget(splitter, 1)
         self.slider = QSlider(Qt.Horizontal)
-        self.slider.setAccessibleName("Sample cursor")
+        ui_language.bind(self.slider, "accessibleName", "Sample cursor")
         self.slider.valueChanged.connect(self._slider_changed)
         layout.addWidget(self.slider)
-        self.note = (_LiveStatusLabel() if live else QLabel(
-            "Wheel: zoom time · Drag: cursor · Shift-drag: pan · Arrows: one sample"))
+        self.note = (_LiveStatusLabel() if live else ui_language.caption(QLabel(
+            "Wheel: zoom time · Drag: cursor · Shift-drag: pan · Arrows: one sample")))
         self.note.setWordWrap(not live)
         layout.addWidget(self.note)
         self.gauges.size_changed.connect(lambda _level: self._tab_changed())
@@ -503,7 +504,7 @@ class LiveDataView(QWidget):
                 item = {"name": name, "unit": unit,
                         "values": [None] * len(self.times), "labels": [None] * len(self.times)}
             self.series[name] = item
-        self.specs = display_specs(rows, self.definition_path, family=self.family)
+        self.specs = display_specs(rows, self.definition_path, family=self.family, channel_ids=self.channel_ids)
         self.table.setRowCount(len(rows))
         self.table_rows = {}
         for index, (name, unit) in enumerate(rows):
@@ -680,12 +681,14 @@ class LiveDataView(QWidget):
             self.table.item(index, 1).setToolTip(value)
             self.table.item(index, 2).setText(
                 "" if name in self.unavailable_reasons else self.series[name]["unit"])
-        text = (f"{self.times[self.cursor]:.3f} s · Sample {self.cursor + 1:,} / {len(self.times):,}"
-                if self.times else "No samples")
+        text = (ui_language.tr("{0} s · Sample {1} / {2}",
+                               ui_language.numeric_locale().toString(self.times[self.cursor], "f", 3),
+                               f"{self.cursor + 1:,}", f"{len(self.times):,}")
+                if self.times else ui_language.tr("No samples"))
         if self.dropped:
-            text += f" · {self.dropped:,} display samples missed"
+            text += " " + ui_language.tr("· {0} display samples missed", f"{self.dropped:,}")
         if self.times and self.cursor < len(self.times) - 1:
-            text = "History · " + text
+            text = ui_language.tr("History ·") + " " + text
         self.card_buttons[-1].setEnabled(bool(self.times) and self.cursor == len(self.times) - 1)
         self.position.setText(text)
         self.plot.update()
@@ -695,6 +698,8 @@ class LiveDataView(QWidget):
 def show_log(parent, path, definition_path=None, family=None):
     """Open a saved CSV without connecting to an ECU; errors stay in the UI."""
     try:
+        definition_path = definition_path or selected_log_definition()
+
         def read_page(page):
             with open(path, encoding="utf-8-sig", newline="") as stream:
                 return parse_log_stream(stream, definition_path, family, page=page)
@@ -702,7 +707,7 @@ def show_log(parent, path, definition_path=None, family=None):
         payload = read_page(0)
         dialog = QDialog(parent)
         dialog.setAttribute(Qt.WA_DeleteOnClose)
-        dialog.setWindowTitle(f"Live Data Log — {Path(path).name}")
+        ui_language.bind(dialog, "windowTitle", 'Live Data Log — {0}', Path(path).name)
         fit_window_to_screen(dialog, 1120, 780)
         dialog.setMinimumSize(min(600, dialog.width()), min(450, dialog.height()))
         layout = QVBoxLayout(dialog)
@@ -710,11 +715,11 @@ def show_log(parent, path, definition_path=None, family=None):
         view.family = family
         view.load(payload)
         layout.addWidget(view)
-        close = QPushButton("Close")
+        close = ui_language.caption(QPushButton("Close"))
         close.clicked.connect(dialog.close)
         footer = QHBoxLayout()
         if payload["has_next"]:
-            previous, following = QPushButton("Previous page"), QPushButton("Next page")
+            previous, following = ui_language.caption(QPushButton("Previous page")), ui_language.caption(QPushButton("Next page"))
             position = QLabel()
             page = 0
 
@@ -723,13 +728,13 @@ def show_log(parent, path, definition_path=None, family=None):
                 try:
                     data = data or read_page(number)
                 except (OSError, ValueError) as error:
-                    QMessageBox.warning(dialog, "Cannot Read Log Page", str(error))
+                    QMessageBox.warning(dialog, ui_language.tr("Cannot Read Log Page"), ui_language.tr(str(error)))
                     return
                 if number != page:
                     view.load(data)
                 page = number
                 first = data["first_sample"]
-                position.setText(f"Samples {first:,}–{first + len(data['times']) - 1:,}")
+                ui_language.bind(position, "text", 'Samples {0}–{1}', f'{first:,}', f"{first + len(data['times']) - 1:,}")
                 previous.setEnabled(page > 0)
                 following.setEnabled(data["has_next"])
 
@@ -744,5 +749,5 @@ def show_log(parent, path, definition_path=None, family=None):
         dialog.show()
         return dialog
     except (OSError, ValueError, RuntimeError) as error:
-        QMessageBox.warning(parent, "Cannot Open Live Data Log", str(error))
+        QMessageBox.warning(parent, ui_language.tr("Cannot Open Live Data Log"), ui_language.tr(str(error)))
         return None

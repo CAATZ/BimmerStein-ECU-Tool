@@ -476,6 +476,7 @@ class NativeFastReadSession:
         self.recovery_used = False
         self.fast_selector_attempted = False
         self.fast_selector_acknowledged = False
+        self.initial_selector_refused = False
 
     def _emit(self, event: str, **fields: object) -> None:
         if self.event_cb is not None:
@@ -1124,7 +1125,22 @@ class NativeFastReadSession:
             )
             self._cleanup_to_low()
             self._finish_success()
-        except Exception:
+        except Exception as error:
+            if (
+                isinstance(error, ContractViolation)
+                and self.fast_selector_attempted and not self.fast_selector_acknowledged
+                and self.link is LinkRate.LOW and error.response_payload_length == 0
+                and error.response_status in (ResponseStatus.CONTEXT_A1, ResponseStatus.READINESS_A2)
+            ):
+                # A valid refusal arrived at the original rate. Probing high and
+                # issuing fast-session cleanup would address a session we never entered.
+                self.initial_selector_refused = True
+                self._set_state(state=SessionState.FAILED, reason="initial record-read selector refused")
+                raise FastReadStateError(
+                    f"The DME refused the high-speed transmission record read "
+                    f"(0x{error.response_status:02X}). The physical EEPROM record could not "
+                    "be verified. Check compatibility with ignition on and engine off."
+                ) from error
             self._recover_after_failure()
             raise
 
@@ -1248,6 +1264,7 @@ def _read_d2xx(
         finally:
             if (
                 session is not None
+                and not session.initial_selector_refused
                 and (
                     session.fast_selector_acknowledged
                     or (

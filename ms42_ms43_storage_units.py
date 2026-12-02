@@ -184,7 +184,7 @@ def storage_raw_value(field, display):
 
 
 def storage_format_value(field, raw):
-    """Human-readable units, verified state labels, or explicit raw values."""
+    """Display units, verified state labels, or explicit raw values."""
     raw = int(raw)
     if raw in field.get("sentinel_values", {}):
         return field["sentinel_values"][raw]

@@ -1,33 +1,96 @@
 """Recorder compatibility contract for current ignition-cut and launch-control revisions."""
 
 import unittest
+from unittest.mock import patch
 
 import ms413_diag
 from engines.patcher import patch_ms41
 
 
 class CurrentRecorderCompatibilityTest(unittest.TestCase):
-    def test_recorder_accepts_current_ms413_patch_pair(self):
-        patches = patch_ms41.load_patches()
-        current = {}
-        for feature in ("ignition_cut", "launch_control"):
-            candidates = [
-                patch for name, patch in patches.items()
-                if name.startswith(feature + "_")
-                and patch.get("target") == "MS41.3"
-                and not patch.get("deprecated")
-            ]
-            self.assertEqual(len(candidates), 1, feature)
-            current[feature] = candidates[0]
-        ignition = current["ignition_cut"]
-        launch = current["launch_control"]
-        self.assertIn(ignition["id"], launch["requires"])
+    def test_recorder_requires_revision_aware_catalog(self):
+        with patch.object(ms413_diag, "_HAS_V21_HOOK_CHECKS", False):
+            with self.assertRaisesRegex(RuntimeError, "updated V21 patch catalog"):
+                ms413_diag._patch_probe_snapshot(None)
 
+    def test_each_v21_build_is_identified_with_and_without_launch(self):
+        patches = patch_ms41.load_patches()
+        launch = patches["launch_control_v20"]
+        builds = [name for name, patch in patches.items()
+                  if patch["target"] == "MS41.3" and name.startswith("ignition_cut_v21")]
+        self.assertIn("ignition_cut_v21_r9", builds)
+        self.assertEqual(len(builds), len({ms413_diag._V21_EDITS_SHA256[b] for b in builds}))
+        for build in builds:
+            for with_launch in (False, True):
+                with self.subTest(build=build, with_launch=with_launch):
+                    image = bytearray(b"\xff" * 0x40000)
+                    for patch, field in ((launch, "data" if with_launch else "expect"),
+                                         (patches[build], "data")):
+                        for edit in (*patch["edits"], *patch.get("match_anchors", ())):
+                            data = bytes.fromhex(edit[field])
+                            image[edit["off"]:edit["off"] + len(data)] = data
+
+                    class ImageDS2:
+                        def read_mem(self, address, length):
+                            return bytes(image[(address + index) ^ 0x4000] for index in range(length))
+
+                    probes = ms413_diag._patch_probe_snapshot(ImageDS2())
+                    self.assertEqual(ms413_diag._v21_build(probes), build)
+                    self.assertEqual(ms413_diag._runtime_revision(probes), "V21")
+                    self.assertEqual(ms413_diag._standalone_cut(probes, "V21"), not with_launch)
+                    self.assertEqual(ms413_diag._required_probe_failures(probes), [])
+                    if build in ("ignition_cut_v21_r6", "ignition_cut_v21_r8", "ignition_cut_v21_r9"):
+                        current = patches["ignition_cut_v21"]
+                        if build.endswith("_r6"):
+                            site = current["cave"]["fixed_ipw"]["cam_group_sites"][-1] ^ 0x4000
+                            size = 40
+                        elif build.endswith("_r8"):
+                            site = current["cave"]["cc6_dispatch"]["rpm_publication_hook"] ^ 0x4000
+                            size = 4
+                        else:
+                            gap = next(e for e in current["edits"] if e.get("name") == "cc15_recovered_gap")
+                            site, size = gap["off"], len(bytes.fromhex(gap["data"]))
+                        original = image[site:site + size]
+                        for edit in current["edits"]:
+                            off = edit["off"]
+                            data = bytes.fromhex(edit["data"])
+                            start, end = max(site, off), min(site + size, off + len(data))
+                            if start < end:
+                                image[start:end] = data[start - off:end - off]
+                        self.assertNotEqual(image[site:site + size], original)
+                        hybrid = ms413_diag._patch_probe_snapshot(ImageDS2())
+                        self.assertIsNone(ms413_diag._runtime_revision(hybrid))
+                        self.assertTrue(ms413_diag._required_probe_failures(hybrid))
+                        image[site:site + size] = original
+                    edit = patches[build]["edits"][0]
+                    image[edit["off"]] ^= 1
+                    damaged = ms413_diag._patch_probe_snapshot(ImageDS2())
+                    self.assertIsNone(ms413_diag._v21_build(damaged))
+                    self.assertTrue(ms413_diag._required_probe_failures(damaged))
+
+    def test_recorder_accepts_current_ms413_patch_pairs(self):
+        patches = patch_ms41.load_patches()
+        launch, = [patch for patch in patches.values()
+                   if patch["id"].startswith("launch_control_") and patch.get("target") == "MS41.3"
+                   and not patch.get("deprecated")]
+        ignitions = [patch for patch in patches.values()
+                     if patch["id"].startswith("ignition_cut_") and patch.get("target") == "MS41.3"
+                     and not patch.get("deprecated")]
+        self.assertEqual({"ignition_cut_v23"}, {patch["id"] for patch in ignitions})
+        supported = {pid for default in launch["requires"]
+                     for pid in patch_ms41.installable_requirements(launch, default, patches)}
+        for ignition in ignitions:
+            with self.subTest(ignition=ignition["id"]):
+                self.assertIn(ignition["id"], supported)
+                self.check_recorded_pair(ignition, launch)
+        self.check_recorded_pair(patches["ignition_cut_v22"], launch)
+
+    def check_recorded_pair(self, ignition, launch):
         # Exact descriptor payloads suffice for probe admission; no private ROM
         # fixture, firmware execution or ECU connection is needed by this gate.
         image = bytearray(b"\xff" * 0x40000)
         for patch in (ignition, launch):
-            for edit in patch["edits"]:
+            for edit in (*patch["edits"], *patch.get("match_anchors", ())):
                 data = bytes.fromhex(edit["data"])
                 image[edit["off"]:edit["off"] + len(data)] = data
 

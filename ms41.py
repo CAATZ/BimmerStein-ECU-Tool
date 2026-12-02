@@ -345,7 +345,7 @@ class MS41ECU:
         This catches cross-family mismatches through the ECU ID and MS41.2/MS41.3
         mismatches through the program-region SS1v2 marker versus the calibration marker.
 
-        Returns a human-readable description string if a mismatch is detected
+        Returns a description if a mismatch is detected
         or either exact compatibility ID is missing, otherwise None.
         """
         if len(data) < MS41ECU.FULL_ROM_SIZE:
@@ -406,7 +406,7 @@ class MS41ECU:
 
         program : program-half variant (exact SS1v2 sig -> ECU-ID fallback)
         cal     : cal-half variant (SS1 marker -> CAL-ID family)
-        hybrid  : human-readable mismatch description, or None if consistent
+        hybrid  : mismatch description, or None if consistent
         ecu_id / cal_id / vin : identity strings (None if not present)
         """
         return {

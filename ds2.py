@@ -320,7 +320,7 @@ FLASH_STATUS = {
 
 
 def describe_flash_status(code: int) -> str:
-    """Human-readable meaning of an ECU flash-engine status code."""
+    """Meaning of an ECU flash-engine status code."""
     return FLASH_STATUS.get(code, f"unknown flash status 0x{code:02X}")
 
 

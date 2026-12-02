@@ -28,6 +28,10 @@ try {
     if ($LASTEXITCODE -ne 0 -or $actualArchitecture -ne $Architecture) {
         throw "The selected Python runtime does not match $Architecture."
     }
+    $pythonVersion = & $python -c "import platform; print(platform.python_version())"
+    if (-not (Test-Path -LiteralPath "THIRD_PARTY_LICENSES\Python-$pythonVersion-LICENSE.txt" -PathType Leaf)) {
+        throw "Python $pythonVersion does not match this profile's runtime notices. Select its interpreter with -PythonPath."
+    }
     $env:BIMMERSTEIN_VERSION = $Version
     & $python -c "import nuitka, PyQt5, reportlab, usb.core, usb.backend.libusb1, usb1"
     if ($LASTEXITCODE -ne 0) {
@@ -50,6 +54,12 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "Manual screenshot generation failed." }
         & $python "packaging\build_user_manual.py"
         if ($LASTEXITCODE -ne 0) { throw "User-manual build failed." }
+        foreach ($languageTag in @("es-MX", "fr-FR")) {
+            & $python "packaging\capture_manual_screenshots.py" --language $languageTag
+            if ($LASTEXITCODE -ne 0) { throw "Manual screenshots failed for $languageTag." }
+            & $python "packaging\build_user_manual.py" --language $languageTag
+            if ($LASTEXITCODE -ne 0) { throw "User manual build failed for $languageTag." }
+        }
     }
 
     & $python -m engines.softbsl.verify_agent_artifacts
@@ -99,6 +109,7 @@ try {
     } else { 0 }
     $numericVersion = "$($match.Groups['major'].Value).$($match.Groups['minor'].Value).$($match.Groups['patch'].Value).$betaNumber"
 
+    $qtTranslations = & $python -c "from PyQt5.QtCore import QLibraryInfo; print(QLibraryInfo.location(QLibraryInfo.TranslationsPath))"
     $nuitkaArguments = @(
         "-m", "nuitka",
         "--mode=standalone",
@@ -110,6 +121,8 @@ try {
         "--windows-console-mode=disable",
         "--include-windows-runtime-dlls=yes",
         "--include-data-dir=$root\assets=assets",
+        "--include-data-file=$qtTranslations\qtbase_es.qm=assets/i18n/qt/qtbase_es.qm",
+        "--include-data-file=$qtTranslations\qtbase_fr.qm=assets/i18n/qt/qtbase_fr.qm",
         "--include-data-files=$root\data\ms42_ms43\*.json=data/ms42_ms43/",
         "--include-data-dir=$root\engines\patcher\patches=engines/patcher/patches",
         "--include-data-dir=$root\THIRD_PARTY_LICENSES=THIRD_PARTY_LICENSES",
@@ -140,6 +153,10 @@ try {
     $usb1Target = Join-Path $builtApp "usb1"
     New-Item -ItemType Directory -Path $usb1Target -Force | Out-Null
     Copy-Item -LiteralPath $usb1Dll -Destination $usb1Target
+    if ($nuitkaArguments -contains "--msvc=latest") {
+        & $python "packaging\stage_msvc_runtime.py" $builtApp
+        if ($LASTEXITCODE -ne 0) { throw "Public MSVC runtime staging failed." }
+    }
     Move-Item -LiteralPath $builtApp -Destination $appDir
 
     $releaseReadme = Get-Content -Raw -LiteralPath "README.md" -Encoding utf8
@@ -174,9 +191,11 @@ try {
         )
     }
     $releaseReadme = $releaseReadme.Replace('(LICENSE)', '(LICENSE.txt)')
+    foreach ($languageTag in @("es-MX", "fr-FR")) {
+        $releaseReadme = $releaseReadme.Replace("docs/$languageTag/README.md", "languages/$languageTag/README.md")
+    }
     $releaseReadme = $releaseReadme.Replace('(manual/USER_MANUAL.md)', '(BimmerStein-ECU-Tool-User-Manual.pdf)')
     $releaseReadme = $releaseReadme.Replace('(docs/MS42_MS43.md', '(MS42_MS43.md')
-    $releaseReadme = $releaseReadme.Replace('(docs/MS42_MS43.md#', '(MS42_MS43.md#')
     $releaseReadme = $releaseReadme.Replace('(docs/MS41_EEPROM.md)', '(MS41_EEPROM.md)')
     [System.IO.File]::WriteAllText(
         (Join-Path $appDir "README.md"),
@@ -187,12 +206,38 @@ try {
     $releaseNotes = (Get-Content -Raw -LiteralPath "RELEASE_NOTES.md" -Encoding utf8).Replace('(docs/MS42_MS43.md)', '(MS42_MS43.md)')
     [System.IO.File]::WriteAllText((Join-Path $appDir "RELEASE_NOTES.md"), $releaseNotes, [System.Text.UTF8Encoding]::new($false))
     Copy-Item -LiteralPath "THIRD_PARTY_NOTICES.md" -Destination $appDir
-    Copy-Item -LiteralPath "docs\MS42_MS43.md" -Destination $appDir
+    $familyGuide = Get-Content -Raw -LiteralPath "docs\MS42_MS43.md" -Encoding utf8
+    [System.IO.File]::WriteAllText((Join-Path $appDir "MS42_MS43.md"), $familyGuide, [System.Text.UTF8Encoding]::new($false))
     Copy-Item -LiteralPath "docs\MS41_EEPROM.md" -Destination $appDir
     Copy-Item -LiteralPath "output\pdf\BimmerStein-ECU-Tool-User-Manual.pdf" -Destination $appDir
+    foreach ($languageTag in @("es-MX", "fr-FR")) {
+        $languageDir = Join-Path $appDir "languages\$languageTag"
+        New-Item -ItemType Directory -Path $languageDir -Force | Out-Null
+        foreach ($document in @("MS41_EEPROM.md", "MS42_MS43.md", "README.md", "RELEASE_NOTES.md", "THIRD_PARTY_NOTICES.md")) {
+            $localized = Get-Content -Raw -LiteralPath "docs\$languageTag\$document" -Encoding utf8
+            $manualName = "BimmerStein-ECU-Tool-User-Manual-$languageTag.pdf"
+            $localized = $localized.Replace("../../manual/$languageTag/USER_MANUAL.md", $manualName)
+            $localized = $localized.Replace("../../output/pdf/$manualName", $manualName)
+            $localized = $localized.Replace('](../../LICENSE)', '](../../LICENSE.txt)')
+            [System.IO.File]::WriteAllText((Join-Path $languageDir $document), $localized, [System.Text.UTF8Encoding]::new($false))
+        }
+        Copy-Item -LiteralPath "output\pdf\BimmerStein-ECU-Tool-User-Manual-$languageTag.pdf" -Destination $languageDir
+    }
 
-    & $python "packaging\verify_dist.py" --backend nuitka --expected-version $Version --architecture $Architecture $appDir
+    $verificationLines = & $python "packaging\verify_dist.py" --backend nuitka --expected-version $Version --architecture $Architecture $appDir
     if ($LASTEXITCODE -ne 0) { throw "Nuitka packaged-runtime verification failed." }
+    $verification = ($verificationLines -join [Environment]::NewLine) | ConvertFrom-Json
+    $buildInfo = [ordered]@{
+        version = $Version
+        platform = "Windows $Architecture"
+        build_backend = "nuitka"
+        calibration_definitions_bundled = $true
+        vc_runtime_deployment = "application-local"
+        vc_runtime_files_unmodified = $true
+        vc_runtime_files = $verification.msvc_runtime
+    }
+    $buildInfo | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $appDir "RELEASE-METADATA.json") -Encoding utf8
+    $verificationLines | Write-Output
 
     Write-Host "Nuitka package ready: dist\$Architecture\BimmerStein ECU Tool"
 }

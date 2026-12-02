@@ -72,24 +72,31 @@ def test_stored_shadow_details_export_and_stale_reset(window, monkeypatch, tmp_p
     assert window._fault_memories == {} and window._dtcs == []
 
 
-@pytest.mark.parametrize("fail,remaining", [(False, 0), (False, 1), (True, 0)])
-def test_clear_requires_readback_to_claim_result(window, monkeypatch, fail, remaining):
+@pytest.mark.parametrize("fail,stored,shadow", [(False, 0, 0), (False, 1, 0), (False, 0, 1), (True, 0, 0)])
+def test_clear_requires_readback_to_claim_result(window, fail, stored, shadow):
     calls = []
+    def read(selector):
+        calls.append(selector)
+        return bytes(5) if selector == 0 else bytes([stored]) + (bytes([8]) + bytes(9)) * stored
 
-    def read():
-        calls.append("read")
+    def read_shadow():
+        calls.append("shadow")
         if fail:
             raise OSError("disconnected")
-        return bytes([remaining]) + (bytes([8]) + bytes(9)) * remaining
+        return bytes([shadow]) + (bytes([8]) + bytes(10)) * shadow
 
-    window._ds2 = SimpleNamespace(clear_dtc=lambda: calls.append("clear"), read_dtc=read)
+    window._ds2 = SimpleNamespace(clear_dtc=lambda: calls.append("clear"), read_dtc=read,
+                                  read_shadow_dtc=read_shadow)
     window._ecu_variant = "MS41.2"
     window._on_clear_dtc()
-    assert calls == ["clear", "read"]
-    assert ("confirmation read failed" if fail else f"{remaining} stored fault(s) remain") in \
-        window.lbl_dtc_count.text()
+    assert calls == ["clear", 0, 1, "shadow"]
+    assert window.cb_dtc_memory.isEnabled() == (not fail)
     if fail:
         assert window._fault_memories == {}
+        assert "confirmation read failed" in window.lbl_dtc_count.text()
+    else:
+        assert f"{stored} stored and {shadow} shadow" in window.lbl_dtc_count.text()
+        assert len(window._fault_memories["shadow"]) == shadow
 
 
 @pytest.mark.parametrize("fail", [False, True])

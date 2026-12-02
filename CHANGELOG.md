@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 Release numbers use a `major.minor.patch` base and the compact `bN` beta suffix
 shared by BimmerStein applications.
 
+## [0.1.0b21]
+
+- Added Settings language selection for English, Spanish and French, including localized fault descriptions and user manuals.
+- Improved XDF precision and regional numeric entry, native RPM previews, library actions and recovery messages.
+- Updated MS42/MS43 live ECU Config and the MS43 initial resident identification retry.
+- After a successful MS42/MS43 flash, you can disconnect and connect to any supported ECU without confirming an ignition cycle in the app.
+- Fixed optional readback verification after an MS41 full write at 9,600 baud. It now compares all 212,992 bytes covered by the write, including the last 40 KiB of the calibration sector.
+- Kept ECU Config actions and help in the selected language when opening a BIN. Long filenames and transmission settings fit the default window width. Corrected the French manual-only transmission label.
+- MS41 Ignition Cut V23 fixes the crankshaft position sensor fault (BMW DTC 83) that could occur when the limiter engaged. It also preserves battery-voltage averaging across ADC restarts. Launch Control remains V20.
+
 ## [0.1.0b20]
 
 ### Patches and edited files

@@ -1,34 +1,31 @@
-# BimmerStein ECU Tool — Beta 20
+# BimmerStein ECU Tool — Beta 21
 
-Version 0.1.0b20
+Version 0.1.0b21
 
-## What's new
+## Changes since Beta 20
 
-- **Import compatible community XDF patch lists.** Bring your own MS42 v1.7.1 or MS43 430069 v2.9.2 XDF (standard or Extended Load). These community patch-list files are distributed separately and are not included with the tool. Configure cluster LEDs, presets, maps and flags in Patches. You can import a newer list alongside the original and take the original XDF, BIN and rollback record to another PC.
-- **Save, export or flash an edit.** Patches and ECU Config let you name a BIN in **Patched** or **Configured**, then open it in Bins or export it immediately. **Flash without saving** opens a review where you can also export the exact image.
-- **MS42/MS43 hardware recovery.** BSL-Unbricker can read a full flash or tune through hardware boot mode when normal ECU communication is unavailable. The new recovery workflow backs up the original before a write and verifies the result. Physical recovery is still unverified.
-
-## Fixes and improvements
-
-- **MS41 limiters.** Ignition Cut and Launch Control V20 improve spark and fuel-cut recovery and preserve knock readings during cuts. A diagnosed vehicle-speed fault releases Launch Control. Upgrading a supported V18 or V19 pair retains compatible settings.
-- **MS41 load and VANOS.** MS41.3 AlphaN V4 uses measured airflow to detect when the MAF recovers. **Original VANOS logic** now follows the stock solenoid command through 8,160 RPM on MS41.0 1429861 and MS41.1 1437806. Numeric RPM settings carry over.
-- **Coding and transmission conversion.** Corrected E38/E39 cluster checksums and E46 climate-module identification. After an interrupted cluster write, **Read Settings** can restore the saved original. Guided conversion checks for later coding changes before rollback and can verify restored coding with either transmission-controller layout.
-- **Live Data and CSV.** Unavailable channels explain why they have no reading. MS41.3 patch channels are recognized when the ECU reports the stock software number. Missed samples appear as gaps, channel colors stay consistent, and long saved logs retain every sample across pages. New CSVs carry the units needed for playback.
-- **Bins and file handling.** Long filenames keep their distinguishing endings visible. Older MS42/MS43 library entries remain accessible, and a completed ECU read can still be saved to another location if Bins cannot archive it.
-
-The installer includes the RomRaider file `BimmerStein MS41 Patch Definitions.xml` beside the executable.
+- **Language selection.** In Settings, choose **English**, **Spanish**, or **French**. The selection covers menus, workflows, dialogs, built-in fault descriptions and the bundled manuals. A change requested during an operation takes effect once the application is idle.
+- **BIN and XDF editing.** The editor respects the decimal precision declared in the XDF and accepts a French decimal comma. Imported names, descriptions, identifiers and formulas retain their original values. Equivalent edits in the three languages produce identical BIN files. The MS41 RPM preview now updates when using the spinner arrows.
+- **Bins and diagnostics.** Folder and file actions keep their meaning when the interface language changes. Saved notes and filenames retain their original spelling. Diagnostic charts, live-data controls and recovery prompts follow the selected language. If a completed read cannot be archived in Bins, the app offers another save location.
+- **MS42/MS43 ECU Config.** On supported revisions, the app can read configuration from the connected ECU, review requested changes against a fresh read and select the required write scope. MS43 also retries the first resident identification request once after a validated B4 response. This retry applies only to initial identification.
+- **Reconnect after programming.** After a successful MS42/MS43 write, you can disconnect and connect to the same ECU or a different one without an ignition-cycle confirmation.
+- **MS41 full-write verification.** With verification enabled after a full write over the standard 9,600-baud connection, the app now checks the entire 64 KiB calibration sector, including the last 40 KiB that earlier versions skipped.
+- **ECU Config.** File actions and guidance keep the selected language when you open a BIN. Long filenames and transmission settings fit at the default window width, and French distinguishes manual-only and automatic-only transmission settings.
+- **MS41 limiters.** Ignition Cut V23 fixes the crankshaft position sensor fault (BMW DTC 83) that could occur when the limiter engaged. It also preserves the battery-voltage averaging count when the ADC restarts. Launch Control V20 uses the matching ignition-cut revision on a clean image. Existing installations must match a supported revision before upgrading.
 
 ## Before using it
 
-**Coding and guided transmission conversion are HIGHLY EXPERIMENTAL. We do not recommend using them until further vehicle testing is complete.** Keep original coding and a suitable recovery method.
+**Coding and guided transmission conversion are HIGHLY EXPERIMENTAL. We do not recommend either feature because testing is incomplete.** If you use either one, save the original coding and a full backup. Have spare modules or a way to recover the modules you plan to code.
 
-**Ignition Cut and Launch Control are HIGHLY EXPERIMENTAL.** Vehicle validation is incomplete. Do not rely on them for engine protection or use ignition cut with catalytic converters fitted. Unburned fuel can damage the exhaust. Check each patch’s testing status and exact firmware support.
+**Ignition Cut and Launch Control are HIGHLY EXPERIMENTAL.** Vehicle validation is incomplete. Do not rely on these features for engine protection or use ignition cut with catalytic converters fitted. Unburned fuel can damage the exhaust. Check the validation status shown for the exact patch and firmware.
 
-Use stable power and keep original backups. If a write is interrupted, follow the app’s recovery instructions before disconnecting or cycling ignition.
+Use stable power during ECU operations. Follow the recovery instructions shown by the app if a write is interrupted.
 
 ## Windows downloads
 
-Choose an installer or extract the portable ZIP for your Windows version and architecture. Both formats are available for Windows 10/11 and Windows 7 SP1, in x64 and x86. Verify your download against the supplied SHA-256 checksums.
+Installers and complete portable ZIPs are available for Windows 10/11 and Windows 7 SP1, each in x64 and x86. Choose the package for your operating system and architecture. Extract the entire portable ZIP before starting the application. Verify the file against `SHA256SUMS.txt`. Testing on Windows 7 SP1 itself remains pending.
+
+The packages include the user manuals and place `BimmerStein MS41 Patch Definitions.xml` beside the executable. Compatible community XDF lists are supplied separately.
 
 **OFF-ROAD, COMPETITION, RESEARCH, AND BENCH USE ONLY.**
 

@@ -6,6 +6,7 @@ stand in for executing the generated C167 bytes or checking physical timing.
 from hashlib import sha256
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -406,8 +407,14 @@ def test_complete_agent_read_restores_stock_diagnostics(agent_workflow, mode):
 def test_complete_agent_write_preserves_boot_and_finalizes_before_reset(agent_workflow, mode):
     ecu, peer = agent_workflow
     target, journal = target_image(peer, mode), Journal()
+    backups = []
+    def save_original(data, source):
+        assert not peer.erases and not peer.programs
+        backups.append((data, source))
     with ecu.transfer():
-        state = getattr(ecu, "write_" + mode)(target, use_ram=True, use_agent=True, verify=True, journal=journal)
+        state = getattr(ecu, "write_" + mode)(target, use_ram=True, use_agent=True, verify=True, journal=journal,
+                                              prewrite_backup=save_original)
+    assert backups == [(peer.original, "raw-ram")]
     assert state.completed and state.finalized and state.verified
     assert peer.upload_readbacks == [(0, 150)]
     assert peer.image == expected_array(peer, target, mode)
@@ -419,6 +426,37 @@ def test_complete_agent_write_preserves_boot_and_finalizes_before_reset(agent_wo
     assert peer.agent_requests[0][:3] == (ord("I"), 0, 4)
     assert journal.events[-1][1]["outcome"] == "success"
     assert all(command != 0x75 for _mode, command, _args in peer.requests)
+
+
+@pytest.mark.parametrize("read_source,write_mode", [
+    ("raw-ram", "full"), ("raw-ram", "tune"), ("diagnostic-ds2", "full"),
+])
+def test_config_backup_reuses_raw_capture_or_upgrades_diagnostic_capture(
+        agent_workflow, monkeypatch, read_source, write_mode):
+    ecu, peer = agent_workflow
+    original = bytearray(peer.original)
+    raw = read_source == "raw-ram"
+    reader = SimpleNamespace(ecu=ecu, read_source=agent.AgentReader.read_source) if raw else ecu
+    if not raw:
+        original[0x3F00:0x3F64] = b"\xff" * 100
+    candidate = protocol.ConfigBackupCandidate.from_read(ecu, reader, original)
+    full_reads, backups, journal = [], [], Journal()
+    read = agent.AgentWriter._read
+    def track_read(writer, address, size, progress_cb=None):
+        if address == 0x80000 and size == ecu.FULL_SIZE:
+            full_reads.append(size)
+        return read(writer, address, size, progress_cb)
+    monkeypatch.setattr(agent.AgentWriter, "_read", track_read)
+    def save_original(data, source):
+        assert not peer.erases and not peer.programs
+        backups.append((data, source))
+    with ecu.transfer():
+        state = getattr(ecu, "write_" + write_mode)(
+            target_image(peer, write_mode), use_ram=True, use_agent=True, journal=journal,
+            config_backup=candidate, prewrite_backup=save_original)
+    assert state.completed and backups == [(peer.original, "raw-ram")]
+    assert full_reads == ([] if raw else [ecu.FULL_SIZE])
+    assert [meta["reused_config_read"] for name, meta in journal.events if name == "prewrite_backup_saved"] == [raw]
 
 
 @pytest.mark.parametrize("fault", ("identity", "upload_ready_missing", "upload_ready_wrong"))

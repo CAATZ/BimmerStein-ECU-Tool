@@ -7,6 +7,8 @@
 <p align="center">
 <a href="https://github.com/CAATZ/BimmerStein-ECU-Tool/releases">Windows releases</a> ·
 <a href="manual/USER_MANUAL.md">User manual</a> ·
+<a href="docs/es-MX/README.md">Spanish</a> ·
+<a href="docs/fr-FR/README.md">French</a> ·
 <a href="https://github.com/CAATZ/BimmerStein-ECU-Tool/issues">Issues and feedback</a> ·
 <a href="#acknowledgements">Acknowledgements</a>
 </p>
@@ -48,18 +50,11 @@ Available features depend on the ECU family, firmware, flash device and vehicle
 module. The [user manual](manual/USER_MANUAL.md) explains the individual workflows;
 the [MS42/MS43 guide](docs/MS42_MS43.md) lists revision coverage and current limits.
 
-### Current release
+### Beta 21
 
-[**Beta 20 — 0.1.0b20**](https://github.com/CAATZ/BimmerStein-ECU-Tool/releases/tag/v0.1.0b20)
-adds support for importing compatible MS42/MS43 community XDF patch lists, direct BIN
-export from Patches and ECU Config, and a hardware BSL recovery workflow for
-MS42/MS43 that still awaits physical testing. MS41 gains V20 limiter updates,
-a corrected AlphaN MAF failsafe and stock VANOS behavior at high RPM.
-Live Data identifies unavailable channels, and long CSV logs preserve gaps
-and units. Cluster coding and transmission-conversion recovery also received
-fixes. Coding and guided conversion remain highly experimental and are not recommended.
-See the [release notes](RELEASE_NOTES.md) for details and use limits.
+**Version 0.1.0b21**
 
+Settings now offers English, Spanish and French. The BIN editors accept regional numeric input and preserve imported XDF definitions. Beta 21 also updates MS41 Ignition Cut and the MS42/MS43 configuration workflow. [Changes since Beta 20](RELEASE_NOTES.md)
 
 ## Acknowledgements
 
@@ -88,8 +83,9 @@ in the [dependency notices](THIRD_PARTY_NOTICES.md).
 
 > [!WARNING]
 > **CODING IS HIGHLY EXPERIMENTAL AND NOT RECOMMENDED UNTIL FURTHER TESTING.**
-> This includes guided transmission conversion. Keep the original coding and a
-> suitable recovery method before changing a module.
+> This includes guided transmission conversion. If you use either feature, save the
+> original coding and a full backup. Have spare modules or a way to recover the
+> modules you plan to code.
 
 > [!WARNING]
 > **IGNITION CUT AND LAUNCH CONTROL ARE HIGHLY EXPERIMENTAL.** They have not

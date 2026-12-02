@@ -1,5 +1,6 @@
 """PyQt5 desktop interface for BimmerStein ECU Tool."""
 
+from operator_text import OperatorText
 import sys
 import os
 import json
@@ -33,9 +34,10 @@ from PyQt5.QtGui import (
 )
 
 from gui_controls import (
-    ConfigComboBox, ConfigSpinBox, ElidedLabel as _ElidedLabel, fit_window_to_screen, scroll_editor_wheel,
+    ConfigComboBox, ConfigValueCombo, ConfigSpinBox, ElidedLabel as _ElidedLabel, fit_window_to_screen, scroll_editor_wheel,
 )
-from gui_image_output import EditedImageOutputMixin, SavedImageActions, write_bin
+import gui_language as ui_language
+from gui_image_output import EditedImageOutputMixin, SavedImageActions, timestamped_bin_name, write_bin
 
 from ms41 import (
     FIRMWARE_COMPAT_CAL_ADDRS,
@@ -54,7 +56,7 @@ import ms42_ms43_image
 from gui_ms42_ms43 import MS42MS43Desktop
 from gui_xdf_patches import ExternalPatchesPanel
 from ms42_ms43_resident import PROFILES as MS42_MS43_RAM_PROFILES, selected_profile
-from dtc import (format_dtc_table, parse_ds2_dtc_response, DS2DTCRecord,
+from dtc import (format_dtc_table, DS2DTCRecord,
                  read_ms41_fault_memory)
 from vehicle_diagnostics import (
     FAULT_PROFILES,
@@ -76,6 +78,7 @@ from live_data import (
     LiveDataPoller, RoughnessPoller, logger_ecu_id, selection_catalog, read_adaptations,
     roughness_supported,
 )
+from logger_definition import MS413_PROFILE_STATUS_IDS
 from rom_analyzer import analyze as analyze_rom
 from backup_manager import BackupIndexError, BackupManager, BACKUP_DIR
 import bin_compare
@@ -83,6 +86,7 @@ from eeprom_editor import EepromEditorDialog as EepromManagerDialog
 from support_bundle import (
     create_support_bundle as _create_support_bundle,
     latest_file as _latest_file,
+    ms42_ms43_journals,
 )
 from port_owner import PortOwner, PortBusyError
 import patch_service
@@ -120,7 +124,7 @@ CODING_EXPERIMENTAL_NOTICE = (
     "Use is not recommended until further testing is completed."
 )
 CONNECT_TIMEOUT_S = 30.0
-LOW_BATTERY_WARNING_V = 12.0
+LOW_BATTERY_WARNING_V = ecu_info.LOW_BATTERY_WARNING_V
 MAIN_WINDOW_WIDTH = 980
 MAIN_WINDOW_PREFERRED_HEIGHT = 740
 MAIN_CANVAS_MIN_HEIGHT = 540
@@ -284,7 +288,7 @@ class _PanelSplitter(QSplitter):
 
     def createHandle(self):
         handle = super().createHandle()
-        handle.setToolTip("Drag the divider to resize panels. Use Reset Layout to restore defaults.")
+        ui_language.bind(handle, "toolTip", "Drag the divider to resize panels. Use Reset Layout to restore defaults.")
         return handle
 
     def _settings(self):
@@ -349,8 +353,19 @@ class _CompactTabs(QTabWidget):
         return QSize(200, 160)
 
 
-class StockWriteNotStarted(RuntimeError):
+class MS41WriteNotStarted(RuntimeError):
+    """The write stopped before the ECU received any erase or program command."""
+
+
+class StockWriteNotStarted(MS41WriteNotStarted):
     """A stock DS2 write was stopped before any erase/program command."""
+
+
+class _PatchSettingsDialog(QDialog):
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == event.LanguageChange and hasattr(self, "refresh_feedback"):
+            self.refresh_feedback()
 
 
 class _PatchNumberEditor(QWidget):
@@ -369,14 +384,15 @@ class _PatchNumberEditor(QWidget):
         self.spin = QDoubleSpinBox() if decimals else QSpinBox()
         self.spin.installEventFilter(self)
         self.spin.setObjectName(parameter["id"])
-        self.spin.setLocale(QLocale.c())
+        self.spin.setProperty("_localized_number", True)
+        self.spin.setLocale(ui_language.numeric_locale())
         self.spin.setKeyboardTracking(False)
         if decimals:
             self.spin.setDecimals(decimals)
         number = float if decimals else int
         self.spin.setSingleStep(number(parameter["step"]))
         self.spin.setSuffix(" " + parameter["units"] if parameter["units"] else "")
-        self.spin.setToolTip(parameter["description"])
+        ui_language.bind(self.spin, "toolTip", parameter["description"])
         current = parameter["current"]
         default_custom = "0" if number(parameter["minimum"]) < 0 <= number(parameter["maximum"]) else parameter["minimum"]
         self.custom = current if not current.startswith("@") else default_custom
@@ -400,13 +416,13 @@ class _PatchNumberEditor(QWidget):
             options.append({"value": current, "label": "Keep value",
                             "display_text": parameter["current_display"]})
         for option in options:
-            button = QPushButton("Legacy zero" if option["value"] == "@legacy_zero" else option["label"])
+            button = ui_language.caption(QPushButton("Legacy zero" if option["value"] == "@legacy_zero" else option["label"]))
             button.setObjectName(parameter["id"] + "_mode_" + option["value"].lstrip("@"))
             button.setCheckable(True)
             button.setStyleSheet(
                 ("QPushButton{padding:0 8px;min-width:0;}" if len(options) > 1 else "")
                 + "QPushButton:checked{background:#274563;}")
-            button.setToolTip(option.get("display_text", option["label"]))
+            ui_language.bind(button, "toolTip", option.get("display_text", option["label"]))
             self.modes.append((option, button))
             mode_layout.addWidget(button)
             button.toggled.connect(lambda checked, item=option: self._set_mode(item, checked))
@@ -417,6 +433,7 @@ class _PatchNumberEditor(QWidget):
         self.context.setStyleSheet("color:#aaa;")
         layout.addWidget(self.context)
         self.spin.lineEdit().textChanged.connect(self._refresh_context)
+        self.spin.valueChanged.connect(self._refresh_context)
         for option, button in self.modes:
             if current == option["value"]:
                 button.setChecked(True)
@@ -439,7 +456,7 @@ class _PatchNumberEditor(QWidget):
     def _set_mode(self, option, checked):
         if checked:
             if self.spin.isEnabled():
-                self.custom = self.spin.cleanText()
+                self.custom = self._canonical_input()
             for other, button in self.modes:
                 if other != option:
                     button.blockSignals(True)
@@ -448,9 +465,9 @@ class _PatchNumberEditor(QWidget):
             resolved = option.get("display_value")
             self.input_stack.setCurrentWidget(self.spin if resolved is not None else self.mode_value)
             mode_text = option.get("display_text", option["label"])
-            self.mode_value.setText("Soft cut + 96 RPM" if option["value"] == "@auto" else mode_text)
+            ui_language.bind(self.mode_value, "text", "Soft cut + 96 RPM" if option["value"] == "@auto" else mode_text)
             self.mode_value.setCursorPosition(0)
-            self.mode_value.setToolTip(mode_text)
+            ui_language.bind(self.mode_value, "toolTip", mode_text)
             if resolved is not None:
                 number = float if isinstance(self.spin, QDoubleSpinBox) else int
                 # Native scalar FF can exceed the custom sentinel-reserved range.
@@ -468,7 +485,10 @@ class _PatchNumberEditor(QWidget):
         for option, button in self.modes:
             if button.isChecked():
                 return option["value"]
-        return self.spin.cleanText().strip()
+        return self._canonical_input()
+
+    def _canonical_input(self):
+        return self.spin.cleanText().strip().replace(self.spin.locale().decimalPoint(), ".")
 
     def _refresh_context(self, *_):
         for option, button in self.modes:
@@ -479,10 +499,10 @@ class _PatchNumberEditor(QWidget):
         try:
             value = self.input_value()
             rounded = patch_service.normalize_parameter_value(self.parameter, value)
-            self.context.setText(f"Will use {rounded} {self.parameter['units']}".strip())
+            self.context.setText(ui_language.tr("Will use {0} {1}", rounded, self.parameter["units"]).strip())
             self.context.setVisible(Decimal(value) != Decimal(rounded))
         except patch_service.PatchError as error:
-            self.context.setText(str(error))
+            self.context.setText(ui_language.operator_message(error))
             self.context.setVisible(True)
 
 
@@ -552,9 +572,9 @@ def install_exception_handler():
         detail = f"\n\nTechnical details were saved to:\n{path}" if saved else ""
         QMessageBox.critical(
             None,
-            "Unexpected Application Error",
-            "BimmerStein ECU Tool encountered an unexpected error. "
-            "The active operation was stopped." + detail,
+            ui_language.tr("Unexpected Application Error"),
+            ui_language.tr("BimmerStein ECU Tool encountered an unexpected error. "
+            "The active operation was stopped." + detail),
         )
 
     sys.excepthook = _handle
@@ -580,7 +600,7 @@ _ANALYZER_TABLE_STYLE = """
 
 def _create_analyzer_table() -> QTableWidget:
     table = _CompactTableWidget(0, 4)
-    table.setHorizontalHeaderLabels(["Category", "Parameter", "Value", "Unit / Info"])
+    ui_language.headers(table, ["Category", "Parameter", "Value", "Unit / Info"])
     table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
     table.horizontalHeader().setDefaultSectionSize(110)
     table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -603,6 +623,34 @@ def _filter_analyzer_params(params, filter_text: str, scalars_only: bool):
             continue
         rows.append((category, name, value, unit))
     return rows
+
+
+def _analyzer_checksum_detail(line):
+    """Translate the analyzer's own status lines, keeping reported bytes and addresses verbatim."""
+    if ui_language.language() == "en":
+        return line
+    section, _, detail = line.partition(":")
+    section, detail = section.strip(), detail.strip()
+    if section in ("Boot-sector", "Program"):
+        match = re.fullmatch(r"stored (0x[0-9A-F]+) / calc (0x[0-9A-F]+)  (.+)", detail)
+        if match:
+            template = ("Boot sector: stored {0} / calculated {1}  {2}" if section == "Boot-sector"
+                        else "Program checksum: stored {0} / calculated {1}  {2}")
+            return ui_language.tr(template, match[1], match[2], ui_language.tr(match[3]))
+    if section == "Calibration":
+        count = detail.partition(" checksums OK")
+        if count[1]:
+            return ui_language.tr("Calibration: {0} checksums OK", count[0])
+    if section == "Verify switch" and " [" in detail:
+        state, address = detail.split(" ", 1)
+        return ui_language.tr("Verification switch: {0} {1}", ui_language.tr(state), address)
+    if section in ("Boot CRC16", "Program CRC16", "Program monitor", "Calibration CRC16", "Calibration monitor"):
+        if detail.startswith("unavailable (") and detail.endswith(")"):
+            detail = ui_language.tr("Unavailable: {0}", ui_language.operator_message(detail[13:-1]))
+        else:
+            detail = ui_language.tr(detail)
+        return ui_language.tr("{0}: {1}", ui_language.tr(section), detail)
+    return ui_language.operator_message(line)
 
 
 def _populate_analyzer_table(table: QTableWidget, rows) -> None:
@@ -635,7 +683,7 @@ class AnalyzerParametersWindow(QDialog):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("ROM Analyzer Parameters")
+        ui_language.bind(self, "windowTitle", "ROM Analyzer Parameters")
         self.setModal(False)
         self.setAttribute(Qt.WA_DeleteOnClose, True)
         fit_window_to_screen(self, 1100, 680)
@@ -643,18 +691,18 @@ class AnalyzerParametersWindow(QDialog):
         self._counts = (0, 0)
 
         layout = QVBoxLayout(self)
-        self.context_label = QLabel("No ROM is loaded.")
+        self.context_label = ui_language.caption(QLabel("No ROM is loaded."))
         self.context_label.setWordWrap(True)
         self.context_label.setStyleSheet("color:#aaa; padding:2px;")
         layout.addWidget(self.context_label)
 
         filter_row = QHBoxLayout()
-        filter_row.addWidget(QLabel("Filter:"))
+        filter_row.addWidget(ui_language.caption(QLabel("Filter:")))
         self.filter_edit = QLineEdit()
-        self.filter_edit.setPlaceholderText("type to filter by name or category...")
+        ui_language.bind(self.filter_edit, "placeholderText", "type to filter by name or category...")
         self.filter_edit.textChanged.connect(self._apply_filter)
         filter_row.addWidget(self.filter_edit, 1)
-        self.scalars_only = QCheckBox("Scalars only")
+        self.scalars_only = ui_language.caption(QCheckBox("Scalars only"))
         self.scalars_only.stateChanged.connect(self._apply_filter)
         filter_row.addWidget(self.scalars_only)
         self.count_label = QLabel("")
@@ -671,7 +719,7 @@ class AnalyzerParametersWindow(QDialog):
 
         close_row = QHBoxLayout()
         close_row.addStretch()
-        close_button = QPushButton("Close")
+        close_button = ui_language.caption(QPushButton("Close"))
         close_button.clicked.connect(self.close)
         close_row.addWidget(close_button)
         layout.addLayout(close_row)
@@ -679,10 +727,7 @@ class AnalyzerParametersWindow(QDialog):
     def set_analysis(self, params, counts, source_name: str, definition_name: str) -> None:
         self._params = list(params)
         self._counts = counts
-        self.context_label.setText(
-            f"File: {source_name or 'Loaded data'}    |    "
-            f"Definition: {definition_name or 'None selected'}"
-        )
+        ui_language.bind(self.context_label, "text", 'File: {0}    |    Definition: {1}', source_name or 'Loaded data', definition_name or 'None selected')
         self._apply_filter()
 
     def _apply_filter(self):
@@ -693,10 +738,7 @@ class AnalyzerParametersWindow(QDialog):
         )
         _populate_analyzer_table(self.table, rows)
         scalar_count, map_count = self._counts
-        self.count_label.setText(
-            f"showing {len(rows)} of {len(self._params)}  "
-            f"({scalar_count} scalars, {map_count} maps)"
-        )
+        ui_language.bind(self.count_label, "text", 'showing {0} of {1}  ({2} scalars, {3} maps)', len(rows), len(self._params), scalar_count, map_count)
 
     def closeEvent(self, event):
         self.closed.emit()
@@ -708,7 +750,7 @@ class AnalyzerParametersWindow(QDialog):
 # ---------------------------------------------------------------------------
 
 class WorkerThread(QThread):
-    log_signal      = pyqtSignal(str, str)    # (message, level)
+    log_signal      = pyqtSignal(object, str)    # canonical text with optional translation fields, level
     progress_signal = pyqtSignal(int, int, str)
     rate_signal     = pyqtSignal(int, str)
     done_signal     = pyqtSignal(bool, object) # (success, result_or_exception)
@@ -732,7 +774,7 @@ class WorkerThread(QThread):
 
 class _ConnectWorker(QObject):
     """Only ordinary read-only Connect may outlive the window in a stuck driver."""
-    log_signal = pyqtSignal(str, str)
+    log_signal = pyqtSignal(object, str)
     progress_signal = pyqtSignal(int, int, str)
     done_signal = pyqtSignal(bool, object)
     cleanup_signal = pyqtSignal(object)
@@ -789,22 +831,23 @@ class _GuiPrompt(QObject):
         else:
             title = "Soft-BSL Action Required"
         if title == "Bank Switch Required":
+            body = ui_language.operator_message(text)
             if getattr(self._widget, "_task_busy", False):
-                self._widget.progress_label.setText("Waiting: " + text.splitlines()[0])
+                self._widget.progress_label.setText(ui_language.tr("Waiting:") + " " + body.splitlines()[0])
                 self._widget._log(text.splitlines()[0])
-            box = QMessageBox(QMessageBox.Information, title, text, parent=self._widget)
+            box = QMessageBox(QMessageBox.Information, ui_language.tr(title), body, parent=self._widget)
             box.setTextFormat(Qt.PlainText)
-            box.addButton("Continue", QMessageBox.AcceptRole)
+            box.addButton(ui_language.tr("Continue"), QMessageBox.AcceptRole)
             box.exec_()
         else:
-            QMessageBox.information(self._widget, title, text)
+            QMessageBox.information(self._widget, ui_language.tr(title), ui_language.tr(text))
         self._evt.set()
 
     def _show_retry(self, msg):
         answer = QMessageBox.warning(
             self._widget,
-            "ECU Not Ready After Ignition Cycle",
-            str(msg).strip(),
+            ui_language.tr("ECU Not Ready After Ignition Cycle"),
+            ui_language.tr(str(msg).strip()),
             QMessageBox.Retry | QMessageBox.Cancel,
             QMessageBox.Retry,
         )
@@ -818,8 +861,8 @@ class _GuiPrompt(QObject):
             self._widget._prepare_softbsl_phase1_reentry_prompt(str(port))
             answer = QMessageBox.warning(
                 self._widget,
-                "Soft-BSL Installation Needs an Ignition Cycle",
-                str(msg).strip(),
+                ui_language.tr("Soft-BSL Installation Needs an Ignition Cycle"),
+                ui_language.tr(str(msg).strip()),
                 QMessageBox.Retry | QMessageBox.Cancel,
                 QMessageBox.Cancel,
             )
@@ -873,14 +916,14 @@ class _GuiConfirm(QObject):
             entered, accepted = QInputDialog.getText(
                 self._widget,
                 self._title,
-                f"{str(msg).strip()}\n\nType {self._typed_phrase} to continue:",
+                ui_language.tr('{0}\n\nType {1} to continue:', str(msg).strip(), self._typed_phrase),
             )
             self._accepted = bool(
                 accepted and entered.strip() == self._typed_phrase)
         else:
             self._accepted = (
                 QMessageBox.question(
-                    self._widget, self._title, str(msg),
+                    self._widget, ui_language.tr(self._title), ui_language.tr(str(msg)),
                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
                 == QMessageBox.Yes
             )
@@ -968,7 +1011,7 @@ def _populate_ecu_info(ident: bytes, labels: dict) -> tuple:
         # replaces it below when available.
         if ecu_id and ecu_id in _ECU_VARIANT_MAP:
             variant, id_prefix = _ECU_VARIANT_MAP[ecu_id]
-            labels["ECU Family"].setText(f"{variant}  (ID{id_prefix})")
+            ui_language.bind(labels["ECU Family"], "text", '{0}  (ID{1})', variant, id_prefix)
 
     except Exception:
         pass
@@ -1049,9 +1092,15 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
     def __init__(self):
         super().__init__()
+        ui_language.load_preference(self._live_settings())
+        self._requested_language = None
+        self._operator_history = []
+        self._language_timer = QTimer(self)
+        self._language_timer.setInterval(250)
+        self._language_timer.timeout.connect(self._apply_requested_language)
         self._ds2_reconnect_failed.connect(self._show_ds2_reconnect_failed)
         self._transfer_rate_observed.connect(self._show_transfer_rate)
-        self.setWindowTitle("BimmerStein ECU Tool")
+        ui_language.bind(self, "windowTitle", "BimmerStein ECU Tool")
         (self._build_label_text,
          self._build_info_summary,
          self._build_info_text) = _release_build_info()
@@ -1116,6 +1165,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         # real OFF -> 10 s -> ON cycle.  Gate a subsequent write on RAM state so
         # it cannot reuse that stale authorization and enter flash programming.
         self._post_write_cycle_pending = False
+        self._live_settings().remove("flash/ms42_ms43_pending_cycles")  # Obsolete completed-flash reminders.
         self._identity_boot_data = None  # current 16 KB file-order BOOT identity/descriptor cache
         self._identity_sector_data = None # complete live erase sector: BOTTOM SA1 8 KB or TOP SA7 64 KB
         self._identity_sector_off = None  # file offset owning _identity_sector_data
@@ -1162,15 +1212,15 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
     def _show_about(self):
         box = QMessageBox(self)
-        box.setWindowTitle("About BimmerStein ECU Tool")
+        ui_language.bind(box, "windowTitle", "About BimmerStein ECU Tool")
         box.setIcon(QMessageBox.Information)
         box.setTextFormat(Qt.PlainText)
-        box.setText(self._build_info_text)
-        copy_button = box.addButton("Copy Build Info", QMessageBox.ActionRole)
+        box.setText(ui_language.operator_message(self._build_info_text))
+        copy_button = box.addButton(ui_language.tr("Copy Build Info"), QMessageBox.ActionRole)
         copy_button.clicked.connect(
             lambda: QGuiApplication.clipboard().setText(self._build_info_text))
         export_button = box.addButton(
-            "Export Support Bundle…", QMessageBox.ActionRole)
+            ui_language.tr("Export Support Bundle…"), QMessageBox.ActionRole)
         export_button.clicked.connect(self._on_export_support_bundle)
         box.addButton(QMessageBox.Close)
         box.exec_()
@@ -1178,21 +1228,21 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
     def _on_export_support_bundle(self):
         if getattr(self, "_task_busy", False):
             QMessageBox.information(
-                self, "Operation In Progress",
-                "Wait for the current ECU operation to finish before exporting "
-                "a support bundle.")
+                self, ui_language.tr("Operation In Progress"),
+                ui_language.tr("Wait for the current ECU operation to finish before exporting "
+                "a support bundle."))
             return
         if len(self._selected_backup_rows()) > 1:
             QMessageBox.information(
-                self, "Select One Bin",
-                "Select exactly one Bin to include its metadata, or clear the "
-                "selection to export without Bin metadata.")
+                self, ui_language.tr("Select One Bin"),
+                ui_language.tr("Select exactly one Bin to include its metadata, or clear the "
+                "selection to export without Bin metadata."))
             return
 
         stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
         destination, _ = QFileDialog.getSaveFileName(
-            self, "Export Support/Test Bundle",
-            f"BimmerStein-support-{stamp}.zip", "ZIP Files (*.zip)")
+            self, ui_language.tr("Export Support/Test Bundle"),
+            f"BimmerStein-support-{stamp}.zip", ui_language.file_filters("ZIP Files (*.zip)"))
         if not destination:
             return
         if not destination.lower().endswith(".zip"):
@@ -1207,9 +1257,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 "error": "The selected Bin could not be read.",
             }
             QMessageBox.warning(
-                self, "Selected Bin Metadata Omitted",
-                f"The support bundle will still be created, but the selected "
-                f"Bin could not be inspected:\n{error}")
+                self, ui_language.tr("Selected Bin Metadata Omitted"),
+                ui_language.tr('The support bundle will still be created, but the selected Bin could not be inspected:\n{0}', error))
 
         live_csv = _latest_file(LOG_DIR, ("ds2_*.csv", "live_*.csv", "telegram_*.csv"))
         native_journal = _latest_file(
@@ -1225,9 +1274,9 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
         if session_log:
             answer = QMessageBox.warning(
-                self, "Include Session Log?",
-                "Session logs may contain VIN, ISN, ECU identifiers, local file "
-                "paths, and detailed errors.\n\nInclude the latest session log?",
+                self, ui_language.tr("Include Session Log?"),
+                ui_language.tr("Session logs may contain VIN, ISN, ECU identifiers, local file "
+                "paths, and detailed errors.\n\nInclude the latest session log?"),
                 QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
                 QMessageBox.No)
             if answer == QMessageBox.Cancel:
@@ -1239,13 +1288,17 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             members = _create_support_bundle(
                 destination, self._build_info_text,
                 bin_metadata=bin_metadata, live_csv=live_csv,
-                native_journal=native_journal, session_log=session_log)
+                native_journal=native_journal, session_log=session_log,
+                family_journals=ms42_ms43_journals(mutable_path("backups")))
         except Exception as error:
-            QMessageBox.critical(self, "Support Bundle Failed", str(error))
+            QMessageBox.critical(self, ui_language.tr("Support Bundle Failed"), ui_language.operator_message(error))
             return
+        summary = [name for name in members if not name.startswith("ms42-ms43-journal")]
+        if len(summary) < len(members):
+            summary.append(f"MS42/MS43 journals ({len(members) - len(summary)})")
         QMessageBox.information(
-            self, "Support Bundle Saved",
-            f"Saved:\n{destination}\n\nIncluded: {', '.join(members)}")
+            self, ui_language.tr("Support Bundle Saved"),
+            ui_language.tr('Saved:\n{0}\n\nIncluded: {1}', destination, ', '.join(summary)))
 
     # -------------------------------------------------------------------
     # UI Construction
@@ -1264,11 +1317,11 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self.setCentralWidget(self._main_scroll)
 
         # ── Connection bar ──────────────────────────────────────────────
-        conn_group = QGroupBox("ECU Connection")
+        conn_group = ui_language.caption(QGroupBox("ECU Connection"), "title")
         conn_lay = QVBoxLayout(conn_group)
         conn_controls = QHBoxLayout()
 
-        conn_controls.addWidget(QLabel("Port:"))
+        conn_controls.addWidget(ui_language.caption(QLabel("Port:")))
         self.cb_port = QComboBox()
         self.cb_port.setMinimumWidth(140)
         self.cb_port.currentTextChanged.connect(self._on_port_selection_changed)
@@ -1276,39 +1329,36 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
         btn_refresh = QPushButton("⟳")
         btn_refresh.setFixedWidth(30)
-        btn_refresh.setToolTip("Refresh port list")
+        ui_language.bind(btn_refresh, "toolTip", "Refresh port list")
         btn_refresh.clicked.connect(self._refresh_ports)
         conn_controls.addWidget(btn_refresh)
 
-        self.btn_connect = QPushButton("Connect")
+        self.btn_connect = ui_language.caption(QPushButton("Connect"))
         self.btn_connect.setCheckable(True)
         self.btn_connect.clicked.connect(self._on_connect_toggle)
         conn_controls.addWidget(self.btn_connect)
 
-        self.chk_direct_tap = QCheckBox("Direct tap")
-        self.chk_direct_tap.setToolTip(
-            "Full-duplex direct tap on the CPU's ASC0 pins (TxD0=P3.10, RxD0=P3.11) instead of the\n"
+        self.chk_direct_tap = ui_language.caption(QCheckBox("Direct tap"))
+        ui_language.bind(self.chk_direct_tap, "toolTip", "Full-duplex direct tap on the CPU's ASC0 pins (TxD0=P3.10, RxD0=P3.11) instead of the\n"
             "single-wire K-Line.  The K-Line echoes our TX back; a direct tap does not — so check\n"
             "this when wired straight onto the ECU (same tap as the BSL unbricker).  Leave unchecked\n"
             "for a normal K-Line / OBD-II adapter.  Set it before connecting.")
         conn_controls.addWidget(self.chk_direct_tap)
 
-        self.lbl_intended_use = QLabel(
+        self.lbl_intended_use = ui_language.caption(QLabel(
             "OFF-ROAD, COMPETITION, RESEARCH, AND BENCH USE ONLY"
-        )
+        ))
         self.lbl_intended_use.setAlignment(Qt.AlignCenter)
         self.lbl_intended_use.setWordWrap(True)
         self.lbl_intended_use.setStyleSheet(
             "color:#e8c46a; font-size:10px; font-weight:bold; padding:2px 4px;"
         )
-        self.lbl_intended_use.setToolTip(
-            "Do not use this software to modify a vehicle operated on public roads. "
+        ui_language.bind(self.lbl_intended_use, "toolTip", "Do not use this software to modify a vehicle operated on public roads. "
             "The user is responsible for compliance with applicable emissions, safety, "
-            "registration, and other laws."
-        )
+            "registration, and other laws.")
         conn_controls.addWidget(self.lbl_intended_use, 1)
 
-        self.lbl_status = QLabel("● Disconnected")
+        self.lbl_status = ui_language.caption(QLabel("● Disconnected"))
         self.lbl_status.setStyleSheet("color:#999; font-weight:bold;")
         conn_controls.addWidget(self.lbl_status)
         self.lbl_variant = QLabel("")
@@ -1325,15 +1375,15 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             "background:#1a1a1a; color:#d4d4d4; border:1px solid #444;"
         )
         self.log_view.setMinimumHeight(40)
-        btn_clear_log = QPushButton("Clear Log")
+        btn_clear_log = ui_language.caption(QPushButton("Clear Log"))
         btn_clear_log.setFixedHeight(22)
-        btn_clear_log.clicked.connect(self.log_view.clear)
-        log_frame = QGroupBox("Log")
+        btn_clear_log.clicked.connect(self._clear_operator_log)
+        log_frame = ui_language.caption(QGroupBox("Log"), "title")
         log_vlay = QHBoxLayout(log_frame)
         log_vlay.addWidget(self.log_view, 1)
         log_buttons = QVBoxLayout()
         log_buttons.addWidget(btn_clear_log)
-        reset_layout = QPushButton("Reset Layout")
+        reset_layout = ui_language.caption(QPushButton("Reset Layout"))
         reset_layout.setFixedHeight(22)
         reset_layout.clicked.connect(
             lambda: [panel.reset_sizes() for panel in self.findChildren(_PanelSplitter)])
@@ -1412,10 +1462,9 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self.progress_label = _ElidedLabel()
         self.progress_bar.setVisible(False)
         self.progress_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        self.btn_about = QPushButton(self._build_label_text)
+        self.btn_about = ui_language.caption(QPushButton(self._build_label_text))
         self.btn_about.setFlat(True)
-        self.btn_about.setToolTip(
-            "About this build, copy build information, or export a support bundle")
+        ui_language.bind(self.btn_about, "toolTip", "About this build, copy build information, or export a support bundle")
         self.btn_about.setStyleSheet(
             "QPushButton { border:none; color:#999; padding:0 4px; text-align:right; }"
             "QPushButton:hover { color:#ddd; text-decoration:underline; }"
@@ -1423,10 +1472,9 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         )
         self.btn_about.clicked.connect(self._show_about)
         self.lbl_high_speed_mode = QLabel()
-        self.lbl_high_speed_mode.setToolTip(
-            "Configured high-speed rate when idle; confirmed link rate during MS42/MS43 operations. "
+        ui_language.bind(self.lbl_high_speed_mode, "toolTip", "Configured high-speed rate when idle; confirmed link rate during MS42/MS43 operations. "
             "Normal DS2 diagnostics still use 9,600 baud.")
-        self.btn_transfer_settings = QPushButton("Settings…")
+        self.btn_transfer_settings = ui_language.caption(QPushButton("Settings…"))
         self.btn_transfer_settings.setFlat(True)
         self.btn_transfer_settings.setStyleSheet(self.btn_about.styleSheet())
         self.btn_transfer_settings.clicked.connect(self._show_transfer_settings)
@@ -1460,9 +1508,9 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             fast = getattr(self._diagnostic_link(), "native_fast_capable", False)
             baud = selected_profile(self._ds2.family, baud=None if fast else 9600)["baud"]
         compatibility = baud == transfer_rates.COMPATIBILITY_HIGH_BAUD
-        mode = "Compatibility" if compatibility else "Standard"
-        label = "RAM transfer: Serial" if baud == 9600 else f"High-speed: {mode}"
-        self.lbl_high_speed_mode.setText(f"{label} · {baud:,} bps")
+        label = ("RAM transfer: Serial · {0} bps" if baud == 9600 else
+                 "High-speed: Compatibility · {0} bps" if compatibility else "High-speed: Standard · {0} bps")
+        ui_language.bind(self.lbl_high_speed_mode, "text", label, f"{baud:,}")
         color = "#e8c46a" if compatibility else "#aaa"
         self.lbl_high_speed_mode.setStyleSheet(f"color:{color}; padding:0 4px;")
 
@@ -1490,83 +1538,149 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
     def _show_transfer_settings(self):
         dialog = QDialog(self)
-        dialog.setWindowTitle("Settings")
-        dialog.setFixedWidth(480)
+        ui_language.bind(dialog, "windowTitle", "Settings")
         layout = QVBoxLayout(dialog)
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(12)
-        group = QGroupBox("High-speed transfer rate")
+        language_group = ui_language.caption(QGroupBox("Language"), "title")
+        language_layout = QVBoxLayout(language_group)
+        language = ConfigComboBox()
+        language.setAccessibleName(ui_language.tr("Language"))
+        for tag, name in ui_language.LANGUAGES.items():
+            language.addItem(name, tag)
+        language.setCurrentIndex(language.findData(self._requested_language or ui_language.language()))
+        language_layout.addWidget(language)
+        layout.addWidget(language_group)
+        group = ui_language.caption(QGroupBox("High-speed transfer rate"), "title")
         choices = QVBoxLayout(group)
         choices.setSpacing(10)
         standard_baud = (MS42_MS43_RAM_PROFILES[self._ds2.family]["baud"]
                          if self._is_ms42_ms43() else transfer_rates.STANDARD_HIGH_BAUD)
-        standard = QRadioButton(f"Standard — {standard_baud:,} bps (default)")
-        compatibility = QRadioButton("Compatibility — 125,000 bps")
+        standard = ui_language.bind(QRadioButton(""), "text", 'Standard — {0} bps (default)', f'{standard_baud:,}')
+        compatibility = ui_language.caption(QRadioButton("Compatibility — 125,000 bps"))
         choices.addWidget(standard)
         choices.addWidget(compatibility)
         compatibility.setChecked(
             transfer_rates.get_high_baud() == transfer_rates.COMPATIBILITY_HIGH_BAUD)
         standard.setChecked(not compatibility.isChecked())
         layout.addWidget(group)
-        description = QLabel(
+        description = QLabel(ui_language.tr(
             "Compatibility mode may improve reliability with some adapters. "
             "Transfers will take longer. This setting applies across all tabs; "
-            "normal DS2 diagnostics still use 9,600 baud."
-            + (" MS42/MS43 RAM reads and writes use this choice with high-speed adapters; "
+            "normal DS2 diagnostics still use 9,600 baud.")
+            + (ui_language.tr(" MS42/MS43 RAM reads and writes use this choice with high-speed adapters; "
                "standard serial adapters use 9,600 baud. Stock DS2 fallback "
-               "keeps its existing rate; Force DS2 (slow) uses 9,600 baud."
+               "keeps its existing rate; Force DS2 (slow) uses 9,600 baud.")
                if self._is_ms42_ms43() else ""))
         description.setWordWrap(True)
         layout.addWidget(description)
         editable = self._transfer_rate_editable()
         group.setEnabled(editable)
         if not editable:
-            locked = QLabel("Available after the active operation or recovery session finishes.")
+            locked = ui_language.caption(QLabel("The transfer rate is locked. A language change will take effect when the operation or recovery session finishes."))
             locked.setWordWrap(True)
             locked.setStyleSheet("color:#e8c46a;")
             layout.addWidget(locked)
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
-        buttons.button(QDialogButtonBox.Save).setEnabled(editable)
+        initial_language = language.currentData()
+        save = buttons.button(QDialogButtonBox.Save)
+        save.setEnabled(editable)
+        language.currentIndexChanged.connect(
+            lambda _: save.setEnabled(editable or language.currentData() != initial_language))
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
-        dialog.setMinimumHeight(max(
-            layout.totalSizeHint().height(), layout.totalHeightForWidth(dialog.width())))
+        fit_window_to_screen(dialog, 520, max(layout.sizeHint().height(), layout.totalHeightForWidth(520)))
         if dialog.exec_() == QDialog.Accepted:
-            self._save_transfer_rate(compatibility.isChecked())
+            if editable:
+                self._save_transfer_rate(compatibility.isChecked())
+            self._request_language(language.currentData())
+
+    def _request_language(self, tag):
+        if tag not in ui_language.LANGUAGES:
+            return
+        self._requested_language = tag
+        self._live_settings().setValue(ui_language.PREFERENCE, tag)
+        self._apply_requested_language()
+
+    def _apply_requested_language(self):
+        tag = self._requested_language
+        if tag != ui_language.language() and (
+                not self._transfer_rate_editable() or self._post_write_cycle_pending):
+            self._language_timer.start()
+            return
+        self._language_timer.stop()
+        self._requested_language = None
+        if tag and tag != ui_language.language():
+            ui_language.apply_language(tag)
+            self._fit_info_action_buttons()
+            for index, title in enumerate(("Box plots", "Trend")):
+                self.roughness_modes.setTabText(index, ui_language.tr(title))
+            self.roughness_view.refresh_language()
+            self.live_view._refresh()
+            self._external_patches.fit_row_controls()
+            if self._patch_base and self.patches_splitter.widget(0) is self._native_patch_scroll:
+                selected = {pid for pid, box in self._patch_checkboxes.items() if box.isChecked()}
+                self._refresh_patch_list(selected)
+            scroll = self.log_view.verticalScrollBar()
+            position, at_end = scroll.value(), scroll.value() == scroll.maximum()
+            self.log_view.setHtml("<br>".join(
+                self._operator_log_html(message, level) for message, level in self._operator_history))
+            scroll.setValue(scroll.maximum() if at_end else position)
+            row = self.dtc_table.currentRow()
+            if self._dtcs:
+                self._populate_dtc_table(self._dtcs)
+                if row >= 0:
+                    self.dtc_table.selectRow(row)
+            self._apply_coding_filter()
+            self._update_transmission_swap_status()
+            if self._analyzer_loaded_data is not None:
+                self._render_analyzer_summary(self._analyzer_result)
+                self._sync_analyzer_parameters_window()
+            for row in range(self.backup_table.rowCount()):
+                for column in (2, 4, 5):
+                    item = self.backup_table.item(row, column)
+                    if item is not None and (source := item.data(Qt.UserRole + 32)):
+                        item.setText(ui_language.tr(source))
+            self._on_backup_search(self._backup_search.text())
+            for table in (self.adapt_fuel_table, self._ms42_ms43_adapt_values):
+                for row in range(table.rowCount()):
+                    item = table.item(row, 0)
+                    if item is not None and (source := item.data(Qt.UserRole + 32)):
+                        item.setText(ui_language.tr(source))
 
     # ── Flash tab ───────────────────────────────────────────────────────
 
     def _flash_chip_label_text(self, chip_sig: bytes) -> str:
         """Flash-chip note text for the Flash tab. Generic (mentions all supported chips)
         until a live chip signature is known; specific once one is read at connect."""
-        base = ("electrically erasable in-circuit. The ECU boot ROM handles sector erase "
-                "before each write. A backup is recommended and remains optional.")
+        chip = "Intel 28F200 / AMD 29F200 / AMD 29F400"
         if chip_sig:
             label = ecu_info.decode_flash_chip(chip_sig)
             if not label.startswith("Unknown"):
-                return f"Flash chip: <b>{label}</b> — {base}"
-        return f"Flash chip: <b>Intel 28F200 / AMD 29F200 / AMD 29F400</b> — {base}"
+                chip = label
+        return OperatorText("Flash chip: <b>{0}</b> — electrically erasable in-circuit. "
+                            "The ECU boot ROM handles sector erase before each write. "
+                            "A backup is recommended and remains optional.", chip)
 
     def _build_flash_tab(self):
         tab = QWidget()
         lay = QVBoxLayout(tab)
 
-        note = QLabel(self._flash_chip_label_text(b""))
+        note = ui_language.bind(QLabel(), "text", self._flash_chip_label_text(b""))
         note.setWordWrap(True)
         note.setStyleSheet("color:#aaa; padding:4px;")
         lay.addWidget(note)
         self._flash_chip_note = note
 
         # Read-only status for the automatically selected transfer path.
-        self.lbl_transfer_mode = QLabel("Transfer: —")
+        self.lbl_transfer_mode = ui_language.caption(QLabel("Transfer: —"))
         self.lbl_transfer_mode.setStyleSheet("color:#aaa; padding:0 4px 4px 4px;")
         lay.addWidget(self.lbl_transfer_mode)
-        self.lbl_observed_rate = QLabel("Observed link: —")
+        self.lbl_observed_rate = ui_language.caption(QLabel("Observed link: —"))
         self.lbl_observed_rate.setStyleSheet("color:#aaa; padding:0 4px 4px 4px;")
         self.lbl_observed_rate.setWordWrap(True)
-        self.lbl_observed_rate.setToolTip(
-            "Actual host baud from the connected DS2 port or the last completed "
+        ui_language.bind(self.lbl_observed_rate, "toolTip", "Actual host baud from the connected DS2 port or the last completed "
             "read/write. The Transfer label above describes the selected route.")
         lay.addWidget(self.lbl_observed_rate)
 
@@ -1595,10 +1709,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             "🔧  Correct Checksums  (offline)", "#3d3d3d",
             self._on_fix_file
         )
-        self.btn_fix_file.setToolTip(
-            "Correct the checksums for MS41, MS42, or MS43. Only checksum bytes change. "
-            "An MS43 partial also requires a matching full image for program context."
-        )
+        ui_language.bind(self.btn_fix_file, "toolTip", "Correct the checksums for MS41, MS42, or MS43. Only checksum bytes change. "
+            "An MS43 partial also requires a matching full image for program context.")
         grid.addWidget(self.btn_read_full,     0, 0)
         grid.addWidget(self.btn_read_tune,     0, 1)
         grid.addWidget(self.btn_write_full,    1, 0)
@@ -1609,23 +1721,22 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
         # ── Checksum + verify row ─────────────────────────────────────────
         opt_row = QHBoxLayout()
-        self.chk_correct_cksum = QCheckBox("Correct checksums")
+        self.chk_correct_cksum = ui_language.caption(QCheckBox("Correct checksums"))
         self.chk_correct_cksum.setChecked(True)
         self.chk_correct_cksum.setStyleSheet("color:#aaa; padding:4px;")
-        self.chk_correct_cksum.setToolTip(
-            "Recompute image checksums before flashing (recommended).")
+        ui_language.bind(self.chk_correct_cksum, "toolTip", "Recompute image checksums before flashing (recommended).")
         opt_row.addWidget(self.chk_correct_cksum)
 
         opt_row.addStretch()
         lay.addLayout(opt_row)
 
-        self.grp_recovery_override = QGroupBox("Recovery Override")
+        self.grp_recovery_override = ui_language.caption(QGroupBox("Recovery Override"), "title")
         recovery_row = QHBoxLayout(self.grp_recovery_override)
-        self.rb_recovery_auto = QRadioButton("Automatic")
+        self.rb_recovery_auto = ui_language.caption(QRadioButton("Automatic"))
         self.rb_recovery_auto.setChecked(True)
-        self.chk_force_slow_ds2 = QRadioButton("Force DS2 (slow)")
-        self.chk_force_softbsl = QRadioButton("Force Soft-BSL recovery")
-        self.rb_recovery_boot = QRadioButton("CalGuard boot recovery")
+        self.chk_force_slow_ds2 = ui_language.caption(QRadioButton("Force DS2 (slow)"))
+        self.chk_force_softbsl = ui_language.caption(QRadioButton("Force Soft-BSL recovery"))
+        self.rb_recovery_boot = ui_language.caption(QRadioButton("CalGuard boot recovery"))
         self.rb_recovery_auto.setStyleSheet("color:#aaa; padding:4px;")
         for button in (
                 self.chk_force_slow_ds2, self.chk_force_softbsl,
@@ -1637,16 +1748,13 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             button.toggled.connect(self._update_transfer_mode)
             recovery_row.addWidget(button)
         recovery_row.addStretch()
-        self.chk_force_slow_ds2.setToolTip(
-            "Bypass Soft-BSL and native-fast DS2 for automatic tune/full reads and "
+        ui_language.bind(self.chk_force_slow_ds2, "toolTip", "Bypass Soft-BSL and native-fast DS2 for automatic tune/full reads and "
             "boot-preserving writes. Uses conventional DS2 at 9600 baud. Plain DS2 "
             "cannot write the boot/parameter region, identity sector, or TOP bank.")
-        self.chk_force_softbsl.setToolTip(
-            "Bypass automatic CalGuard/door detection and attempt the installed Soft-BSL "
+        ui_language.bind(self.chk_force_softbsl, "toolTip", "Bypass automatic CalGuard/door detection and attempt the installed Soft-BSL "
             "loader directly with staged command 0x5A. Never sends 0x2A or falls back to DS2. "
             "Requires a known flash-driver family; a rejected trigger stops before erase.")
-        self.rb_recovery_boot.setToolTip(
-            "Connect with ignition OFF, repeatedly send CalGuard's key-on token, then "
+        ui_language.bind(self.rb_recovery_boot, "toolTip", "Connect with ignition OFF, repeatedly send CalGuard's key-on token, then "
             "retain the acknowledged Soft-BSL RAM-agent session for a full/tune read or "
             "boot-preserving write. The preserved boot driver identifies the flash family "
             "before the RAM agent is selected. Requires D2XX.")
@@ -1654,20 +1762,19 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
         # ── Boot-region write row (requires Soft-BSL) ──────────────────────
         boot_row = QHBoxLayout()
-        self.chk_bootloader_write = QCheckBox(
-            "Allow high-risk boot/parameter writes (Full ROM)")
+        self.chk_bootloader_write = ui_language.caption(QCheckBox(
+            "Allow high-risk boot/parameter writes (Full ROM)"))
         self.chk_bootloader_write.setStyleSheet("color:#e8c46a; padding:4px;")
         self.chk_bootloader_write.setEnabled(False)
         self.chk_bootloader_write.toggled.connect(self._update_boot_identity_checkbox_state)
         boot_row.addWidget(self.chk_bootloader_write)
 
-        self.chk_boot_preserve_identity = QCheckBox(
-            "Preserve ECU identity during boot writes")
+        self.chk_boot_preserve_identity = ui_language.caption(QCheckBox(
+            "Preserve ECU identity during boot writes"))
         self.chk_boot_preserve_identity.setChecked(True)
         self.chk_boot_preserve_identity.setEnabled(False)
         self.chk_boot_preserve_identity.setStyleSheet("color:#aaa; padding:4px;")
-        self.chk_boot_preserve_identity.setToolTip(
-            "When Write Boot is enabled, preserve the connected ECU's serial, EWS ISN, "
+        ui_language.bind(self.chk_boot_preserve_identity, "toolTip", "When Write Boot is enabled, preserve the connected ECU's serial, EWS ISN, "
             "VIN and AIF history in the file's replacement boot region. With Write Boot "
             "off, the existing boot region already preserves these bytes.")
         boot_row.addWidget(self.chk_boot_preserve_identity)
@@ -1676,22 +1783,20 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
         # ── Verify + Calibration row ──────────────────────────────────────
         extra_row = QHBoxLayout()
-        self.chk_backup_before_write = QCheckBox("Back up before write")
+        self.chk_backup_before_write = ui_language.caption(QCheckBox("Back up before write"))
         self.chk_backup_before_write.setStyleSheet("color:#aaa; padding:4px;")
-        self.chk_backup_before_write.setToolTip(
-            "Optional. Read the selected tune or full ROM once and save it in Bins "
-            "before writing. The flash does not require a backup.")
+        ui_language.bind(self.chk_backup_before_write, "toolTip", "Save the full ECU image in Bins before writing. MS41 saves 256 KiB. "
+            "MS42/MS43 save the full 512 KiB image, raw over RAM or diagnostic over DS2.")
         extra_row.addWidget(self.chk_backup_before_write, alignment=Qt.AlignTop)
-        self.chk_verify = QCheckBox("Verify after write")
+        self.chk_verify = ui_language.caption(QCheckBox("Verify after write"))
         self.chk_verify.setStyleSheet("color:#aaa; padding:4px;")
-        self.chk_verify.setToolTip("Read back and compare the written bytes.")
+        ui_language.bind(self.chk_verify, "toolTip", "Read back and compare the written bytes.")
         extra_row.addWidget(self.chk_verify, alignment=Qt.AlignTop)
         extra_row.addStretch()
         self.btn_native_recovery = self._op_btn(
             "Retry Flash Recovery", "#9b1c1c", self._start_native_flash_recovery
         )
-        self.btn_native_recovery.setToolTip(
-            "Continue the retained native-fast or Soft-BSL session after a mid-flash failure. "
+        ui_language.bind(self.btn_native_recovery, "toolTip", "Continue the retained native-fast or Soft-BSL session after a mid-flash failure. "
             "Keep ignition ON and do not disconnect the adapter.")
         self.btn_native_recovery.setVisible(False)
         self.btn_native_recovery.setEnabled(False)
@@ -1699,7 +1804,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         lay.addLayout(extra_row)
         lay.addStretch()
 
-        self._flash_tab_index = self.tabs.addTab(tab, "  Flash  ")
+        self._flash_tab_index = ui_language.tab(self.tabs, tab, "  Flash  ")
 
     # ── Diagnostics tab ─────────────────────────────────────────────────
 
@@ -1712,15 +1817,14 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         tab_lay.addWidget(self.diag_tabs)
         faults_page = QWidget()
         lay = QVBoxLayout(faults_page)
-        self.diag_tabs.addTab(faults_page, "Faults")
+        ui_language.tab(self.diag_tabs, faults_page, "Faults")
 
         scan_row = QHBoxLayout()
         self.btn_scan_modules = self._op_btn(
             "🔎  Scan Vehicle", "#1e5080", self._on_scan_modules
         )
         self.btn_scan_modules.setMaximumWidth(180)
-        self.btn_scan_modules.setToolTip(
-            "Read-only identification scan of supported vehicle modules. "
+        ui_language.bind(self.btn_scan_modules, "toolTip", "Read-only identification scan of supported vehicle modules. "
             "Requires the normal K-Line connection, not Direct Tap.")
         self.cb_diag_module = QComboBox()
         self.cb_diag_module.setMinimumWidth(180)
@@ -1731,22 +1835,21 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self.cb_diag_profile.currentIndexChanged.connect(
             self._on_diag_profile_changed)
         scan_row.addWidget(self.btn_scan_modules)
-        scan_row.addWidget(QLabel("Module:"))
+        scan_row.addWidget(ui_language.caption(QLabel("Module:")))
         scan_row.addWidget(self.cb_diag_module)
-        self.lbl_diag_profile = QLabel("System:")
+        self.lbl_diag_profile = ui_language.caption(QLabel("System:"))
         scan_row.addWidget(self.lbl_diag_profile)
         scan_row.addWidget(self.cb_diag_profile)
         scan_row.addStretch()
         lay.addLayout(scan_row)
-        self.lbl_diag_scan = QLabel("Connect, then scan the vehicle.")
+        self.lbl_diag_scan = ui_language.caption(QLabel("Connect, then scan the vehicle."))
         self.lbl_diag_scan.setWordWrap(True)
         self.lbl_diag_scan.setStyleSheet("color:#aaa; padding:2px 4px;")
-        self.lbl_diag_scan.setToolTip(
-            "Read-only scan of supported vehicle modules. Some modules require "
+        ui_language.bind(self.lbl_diag_scan, "toolTip", "Read-only scan of supported vehicle modules. Some modules require "
             "the BMW 20-pin diagnostic connector.")
         lay.addWidget(self.lbl_diag_scan)
-        self.lbl_diag_module = QLabel(
-            "Decoded fault memory is currently available for the Engine ECU.")
+        self.lbl_diag_module = ui_language.caption(QLabel(
+            "Decoded fault memory is currently available for the Engine ECU."))
         self.lbl_diag_module.setWordWrap(True)
         self.lbl_diag_module.setStyleSheet("color:#888; padding:2px 4px;")
         lay.addWidget(self.lbl_diag_module)
@@ -1766,18 +1869,17 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             "💾  Export to Text", "#3d3d3d", self._on_export_dtc
         )
         self.btn_export_dtc.setMaximumWidth(180)
-        self.lbl_dtc_count = QLabel("No data")
+        self.lbl_dtc_count = ui_language.caption(QLabel("No data"))
         self.lbl_dtc_count.setStyleSheet("color:#aaa; padding:4px;")
 
         btn_bar.addWidget(self.btn_read_dtc)
         btn_bar.addWidget(self.btn_clear_dtc)
         btn_bar.addWidget(self.btn_export_dtc)
-        btn_bar.addWidget(QLabel("Memory:"))
+        btn_bar.addWidget(ui_language.caption(QLabel("Memory:")))
         self.cb_dtc_memory = QComboBox()
-        self.cb_dtc_memory.addItem("Stored", "stored")
-        self.cb_dtc_memory.addItem("Shadow", "shadow")
-        self.cb_dtc_memory.setToolTip(
-            "Stored faults have met the ECU's logging threshold. Shadow memory also "
+        ui_language.choice(self.cb_dtc_memory, "Stored", "stored")
+        ui_language.choice(self.cb_dtc_memory, "Shadow", "shadow")
+        ui_language.bind(self.cb_dtc_memory, "toolTip", "Stored faults have met the ECU's logging threshold. Shadow memory also "
             "includes faults before that threshold. The same fault can appear in both.")
         self.cb_dtc_memory.currentIndexChanged.connect(self._show_dtc_memory)
         self.cb_dtc_memory.setEnabled(False)
@@ -1789,9 +1891,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
         # DTC table
         self.dtc_table = _CompactTableWidget(0, 5)
-        self.dtc_table.setHorizontalHeaderLabels(
-            ["Fault Code", "Reference", "System", "Status", "Description"]
-        )
+        ui_language.headers(self.dtc_table, ["Fault Code", "Reference", "System", "Status", "Description"])
         self.dtc_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
         self.dtc_table.horizontalHeader().setDefaultSectionSize(110)
         self.dtc_table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -1829,7 +1929,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         lay.addWidget(self.dtc_splitter, 1)
 
         # Detail panel
-        detail_group = QGroupBox("Selected Fault — Freeze Frame and Details")
+        detail_group = ui_language.caption(QGroupBox("Selected Fault — Freeze Frame and Details"), "title")
         detail_group.setStyleSheet("""
             QGroupBox {
                 color: #aaa;
@@ -1849,7 +1949,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         detail_lay.setContentsMargins(6, 6, 6, 6)
         self.dtc_detail = _CompactTextEdit()
         self.dtc_detail.setReadOnly(True)
-        self.dtc_detail.setPlaceholderText("Select a fault to view its recorded conditions and details.")
+        ui_language.bind(self.dtc_detail, "placeholderText", "Select a fault to view its recorded conditions and details.")
         self.dtc_detail.setMinimumHeight(50)
         self.dtc_detail.setStyleSheet(
             "background:#1a1a1a; color:#d4d4d4; border:none; padding:4px;"
@@ -1861,12 +1961,12 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
         actuator_page = QWidget()
         actuator_lay = QVBoxLayout(actuator_page)
-        self.diag_tabs.addTab(actuator_page, "Actuator Tests")
-        self.lbl_actuator_context = QLabel("Engine ECU · Not connected")
+        ui_language.tab(self.diag_tabs, actuator_page, "Actuator Tests")
+        self.lbl_actuator_context = ui_language.caption(QLabel("Engine ECU · Not connected"))
         self.lbl_actuator_context.setStyleSheet("font-weight:bold; color:#d4d4d4;")
         actuator_lay.addWidget(self.lbl_actuator_context)
-        self.lbl_actuator_hint = QLabel(
-            "Ignition on · Engine stopped except where marked · Tests stop after 5 seconds.")
+        self.lbl_actuator_hint = ui_language.caption(QLabel(
+            "Ignition on · Engine stopped except where marked · Tests stop after 5 seconds."))
         self.lbl_actuator_hint.setWordWrap(True)
         self.lbl_actuator_hint.setStyleSheet("color:#aaa;")
         actuator_lay.addWidget(self.lbl_actuator_hint)
@@ -1882,7 +1982,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         actuator_lay.addWidget(self._actuator_scroll, 1)
         self._actuator_grids = []
         for title in ("Injectors", "Valves, relays & indicators"):
-            heading = QLabel(title)
+            heading = ui_language.caption(QLabel(title))
             heading.setStyleSheet("color:#aaa; font-weight:bold; padding:2px 0;")
             buttons_lay.addWidget(heading)
             grid = QGridLayout()
@@ -1894,8 +1994,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             self._actuator_grids.append(grid)
         buttons_lay.addStretch()
         result_row = QHBoxLayout()
-        self.lbl_actuator_result = QLabel(
-            "Connect to a supported MS41 ECU to see available tests.")
+        self.lbl_actuator_result = ui_language.caption(QLabel(
+            "Connect to a supported MS41 ECU to see available tests."))
         self.lbl_actuator_result.setWordWrap(True)
         self.lbl_actuator_result.setStyleSheet("color:#aaa; padding:4px 0;")
         result_row.addWidget(self.lbl_actuator_result, 1)
@@ -1907,7 +2007,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
         self.dtc_table.itemSelectionChanged.connect(self._on_dtc_selected)
         self._build_roughness_page()
-        self.tabs.addTab(tab, "  Diagnostics  ")
+        ui_language.tab(self.tabs, tab, "  Diagnostics  ")
 
     def _build_roughness_page(self):
         from roughness_view import RoughnessView
@@ -1923,13 +2023,13 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         controls.addWidget(self.btn_roughness_stop)
         controls.addStretch()
         self.roughness_modes = QTabBar()
-        self.roughness_modes.addTab("Box plots")
-        self.roughness_modes.addTab("Trend")
-        self.roughness_modes.setAccessibleName("Roughness display")
+        for title in ("Box plots", "Trend"):
+            self.roughness_modes.addTab(ui_language.tr(title))
+        ui_language.bind(self.roughness_modes, "accessibleName", "Roughness display")
         controls.addWidget(self.roughness_modes)
         layout.addLayout(controls)
-        self.lbl_roughness_status = QLabel(
-            "Stopped · Run the engine to monitor cylinder roughness.")
+        self.lbl_roughness_status = ui_language.caption(QLabel(
+            "Stopped · Run the engine to monitor cylinder roughness."))
         self.lbl_roughness_status.setWordWrap(True)
         self.lbl_roughness_status.setStyleSheet("color:#aaa;")
         layout.addWidget(self.lbl_roughness_status)
@@ -1938,7 +2038,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self.roughness_modes.currentChanged.connect(
             lambda index: self.roughness_view.set_mode(("box", "trend")[index]))
         layout.addWidget(self.roughness_view, 1)
-        self.diag_tabs.addTab(page, "Roughness")
+        ui_language.tab(self.diag_tabs, page, "Roughness")
         self._set_roughness_buttons_enabled()
 
     def _refresh_actuator_tests(self):
@@ -1958,15 +2058,15 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 title, "#1e5080", lambda _checked=False, key=test_id: self._on_run_actuator(key))
             button.setStyleSheet(button.styleSheet() +
                 'QPushButton[actuatorActive="true"]:disabled { background:#2a6099; color:white; }')
-            button.setToolTip(f"Test {label}. Ignition on · {requirement}. Stops after 5 seconds.")
+            ui_language.bind(button, "toolTip", 'Test {0}. Ignition on · {1}. Stops after 5 seconds.', label, requirement)
             self.actuator_buttons[test_id] = button
             group = 0 if test_id.startswith("injector_") else 1
             self._actuator_grids[group].addWidget(
                 button, positions[group] // 3, positions[group] % 3)
             positions[group] += 1
-        self.lbl_actuator_context.setText(f"Engine ECU · {variant or 'Not identified'}")
+        ui_language.bind(self.lbl_actuator_context, "text", 'Engine ECU · {0}', variant or 'Not identified')
         if self._actuator_stop_event is None and not self._actuator_cleanup_pending:
-            self.lbl_actuator_result.setText(
+            ui_language.bind(self.lbl_actuator_result, "text",
                 "Ready — select an output to test."
                 if self._ds2 is not None and self.actuator_buttons else
                 "Connect to a supported ECU to see available tests.")
@@ -2003,7 +2103,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         stop_event = self._actuator_stop_event = threading.Event()
         self._active_actuator_id = test_id
         ds2 = self._ds2
-        self.lbl_actuator_result.setText("Checking engine RPM and requesting output test…")
+        ui_language.bind(self.lbl_actuator_result, "text", "Checking engine RPM and requesting output test…")
 
         def task(log_fn, progress_fn):
             return actuator_tests.run_actuator_test(
@@ -2026,7 +2126,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             self._active_actuator_id = None
             self._actuator_cleanup_pending = isinstance(
                 error, actuator_tests.ActuatorTestCleanupError)
-            self.lbl_actuator_result.setText(f"Test failed: {error}")
+            ui_language.bind(self.lbl_actuator_result, "text", 'Test failed: {0}', error)
             if self._actuator_close_pending and not self._actuator_cleanup_pending:
                 QTimer.singleShot(0, self.close)
             else:
@@ -2035,13 +2135,13 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if not self._run_state_changing_task(task, on_success=done, on_failure=failed):
             self._actuator_stop_event = None
             self._active_actuator_id = None
-            self.lbl_actuator_result.setText("Test not started.")
+            ui_language.bind(self.lbl_actuator_result, "text", "Test not started.")
         self._set_actuator_buttons_enabled()
 
     def _on_stop_actuator(self):
         if self._actuator_stop_event is not None and self._task_busy:
             self._actuator_stop_event.set()
-            self.lbl_actuator_result.setText("Stopping test…")
+            ui_language.bind(self.lbl_actuator_result, "text", "Stopping test…")
             self._set_actuator_buttons_enabled()
         elif self._actuator_cleanup_pending and not self._task_busy and self._ds2 is not None:
             ds2 = self._ds2
@@ -2052,13 +2152,13 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
             def done(_result):
                 self._actuator_cleanup_pending = False
-                self.lbl_actuator_result.setText("Test session ended.")
+                ui_language.bind(self.lbl_actuator_result, "text", "Test session ended.")
                 if self._actuator_close_pending:
                     QTimer.singleShot(0, self.close)
 
             def failed(error):
                 self._actuator_close_pending = False
-                self.lbl_actuator_result.setText(f"Stop not confirmed: {error}")
+                ui_language.bind(self.lbl_actuator_result, "text", 'Stop not confirmed: {0}', error)
 
             self._actuator_retrying_stop = True
             try:
@@ -2080,18 +2180,18 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         scroll.setWidget(body)
         tab_lay.addWidget(scroll)
 
-        intro = QLabel(CODING_EXPERIMENTAL_NOTICE)
+        intro = ui_language.caption(QLabel(CODING_EXPERIMENTAL_NOTICE))
         intro.setWordWrap(True)
         intro.setStyleSheet("color:#d6a34a; padding:4px;")
         lay.addWidget(intro)
 
-        module_group = QGroupBox("Vehicle Module Coding")
+        module_group = ui_language.caption(QGroupBox("Vehicle Module Coding"), "title")
         module_lay = QVBoxLayout(module_group)
         selection = QGridLayout()
-        selection.addWidget(QLabel("Vehicle:"), 0, 0)
+        selection.addWidget(ui_language.caption(QLabel("Vehicle:")), 0, 0)
         self.cb_coding_chassis = QComboBox()
         selection.addWidget(self.cb_coding_chassis, 0, 1)
-        selection.addWidget(QLabel("Module:"), 0, 2)
+        selection.addWidget(ui_language.caption(QLabel("Module:")), 0, 2)
         self.cb_coding_module = QComboBox()
         selection.addWidget(self.cb_coding_module, 0, 3)
         selection.setColumnStretch(3, 1)
@@ -2110,21 +2210,19 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         action_row.addWidget(self.btn_write_module_coding)
         module_lay.addLayout(action_row)
 
-        self.lbl_module_coding = QLabel(
+        self.lbl_module_coding = ui_language.caption(QLabel(
             "Connect in normal K-Line mode, choose the vehicle and module, then read it."
-        )
+        ))
         self.lbl_module_coding.setWordWrap(True)
         self.lbl_module_coding.setStyleSheet("color:#aaa; padding:4px;")
         module_lay.addWidget(self.lbl_module_coding)
 
-        self.chk_coding_advanced = QCheckBox("Show advanced options")
+        self.chk_coding_advanced = ui_language.caption(QCheckBox("Show advanced options"))
         self.chk_coding_advanced.setChecked(False)
-        self.chk_coding_advanced.setToolTip(
-            "Shows reviewed equipment-specific settings and technical references. "
-            "It does not enable raw-byte editing or unknown module versions."
-        )
+        ui_language.bind(self.chk_coding_advanced, "toolTip", "Shows reviewed equipment-specific settings and technical references. "
+            "It does not enable raw-byte editing or unknown module versions.")
         self.txt_coding_search = QLineEdit()
-        self.txt_coding_search.setPlaceholderText("Search settings…")
+        ui_language.bind(self.txt_coding_search, "placeholderText", "Search settings…")
         self.txt_coding_search.setClearButtonEnabled(True)
         self.txt_coding_search.setMinimumWidth(180)
         self.txt_coding_search.setMaximumWidth(300)
@@ -2152,17 +2250,17 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             self._on_coding_target_changed)
         self.cb_coding_chassis.addItems(("E36", "E38", "E39", "E46"))
 
-        swap_group = QGroupBox("Transmission Conversion")
+        swap_group = ui_language.caption(QGroupBox("Transmission Conversion"), "title")
         swap_lay = QVBoxLayout(swap_group)
         self.lbl_transmission_swap_status = QLabel()
         self.lbl_transmission_swap_status.setWordWrap(True)
         self.lbl_transmission_swap_status.setStyleSheet("color:#bbb; padding:4px;")
         swap_lay.addWidget(self.lbl_transmission_swap_status)
         target_row = QHBoxLayout()
-        target_row.addWidget(QLabel("Convert the vehicle to:"))
+        target_row.addWidget(ui_language.caption(QLabel("Convert the vehicle to:")))
         self.cb_transmission_swap_target = QComboBox()
-        self.cb_transmission_swap_target.addItem("Manual transmission", "manual")
-        self.cb_transmission_swap_target.addItem("Automatic transmission", "automatic")
+        ui_language.choice(self.cb_transmission_swap_target, "Manual transmission", "manual")
+        ui_language.choice(self.cb_transmission_swap_target, "Automatic transmission", "automatic")
         self.cb_transmission_swap_target.currentIndexChanged.connect(
             self._on_transmission_swap_target_changed)
         target_row.addWidget(self.cb_transmission_swap_target)
@@ -2173,10 +2271,10 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         target_row.addWidget(self.btn_transmission_swap_check)
         swap_lay.addLayout(target_row)
 
-        swap_note = QLabel(
+        swap_note = ui_language.caption(QLabel(
             "Compatibility checking is read-only. It identifies the fitted modules and "
             "shows every planned change before anything is written."
-        )
+        ))
         swap_note.setWordWrap(True)
         swap_note.setStyleSheet("color:#aaa; padding:2px 4px;")
         swap_lay.addWidget(swap_note)
@@ -2186,10 +2284,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             self._on_recover_transmission_swap,
         )
         self.btn_transmission_swap_recover.setMaximumWidth(250)
-        self.btn_transmission_swap_recover.setToolTip(
-            "Loads the newest verified local recovery record for this vehicle, then "
-            "lets you finish the reviewed conversion or restore the original coding."
-        )
+        ui_language.bind(self.btn_transmission_swap_recover, "toolTip", "Loads the newest verified local recovery record for this vehicle, then "
+            "lets you finish the reviewed conversion or restore the original coding.")
         target_row.addWidget(self.btn_transmission_swap_recover)
         target_row.addStretch()
 
@@ -2201,10 +2297,10 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         )
         swap_lay.addWidget(self.transmission_swap_details, 1)
 
-        self.chk_transmission_swap_mechanical = QCheckBox(
+        self.chk_transmission_swap_mechanical = ui_language.caption(QCheckBox(
             "I confirm the physical transmission swap is complete and the vehicle is "
             "safely parked."
-        )
+        ))
         self.chk_transmission_swap_mechanical.toggled.connect(
             self._update_transmission_swap_actions)
         confirm_row = QHBoxLayout()
@@ -2217,20 +2313,20 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         confirm_row.addStretch()
         swap_lay.addLayout(confirm_row)
 
-        self.lbl_transmission_swap_cycle = QLabel(
+        self.lbl_transmission_swap_cycle = ui_language.caption(QLabel(
             "Coding was written and read back. To finish:\n"
             "1. Turn the ignition OFF.\n"
             "2. Wait at least 10 seconds.\n"
             "3. Turn the ignition ON with the engine stopped.\n"
             "4. Confirm the cycle below, then verify the vehicle."
-        )
+        ))
         self.lbl_transmission_swap_cycle.setWordWrap(True)
         self.lbl_transmission_swap_cycle.setStyleSheet(
             "color:#d6a34a; font-weight:bold; padding:6px;"
         )
-        self.chk_transmission_swap_cycle = QCheckBox(
+        self.chk_transmission_swap_cycle = ui_language.caption(QCheckBox(
             "I completed the ignition OFF → 10 seconds → ON cycle."
-        )
+        ))
         self.chk_transmission_swap_cycle.toggled.connect(
             self._update_transmission_swap_actions)
         self.btn_transmission_swap_verify = self._op_btn(
@@ -2245,13 +2341,20 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             swap_lay.addWidget(widget)
         self.coding_splitter.addWidget(swap_group)
         self.coding_splitter.setStretchFactor(1, 1)
-        self.tabs.addTab(tab, "  Coding  ")
+        ui_language.tab(self.tabs, tab, "  Coding  ")
         self._on_coding_chassis_changed()
         self._reset_module_coding()
         self._reset_transmission_swap_plan()
         self._update_transmission_swap_status()
 
     # ── ECU Info tab ────────────────────────────────────────────────────
+
+    def _fit_info_action_buttons(self):
+        buttons = self._info_action_buttons
+        size = QSize(max(button.sizeHint().width() for button in buttons),
+                     max(max(button.sizeHint().height(), button.minimumHeight()) for button in buttons))
+        for button in buttons:
+            button.setFixedSize(size)
 
     def _build_info_tab(self):
         tab = QWidget()
@@ -2260,7 +2363,6 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self._info_scroll = QScrollArea()
         self._info_scroll.setWidgetResizable(True)
         self._info_scroll.setFrameShape(QScrollArea.NoFrame)
-        self._info_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._info_body = QWidget()
         lay = QVBoxLayout(self._info_body)
         self._info_scroll.setWidget(self._info_body)
@@ -2269,10 +2371,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self.btn_info = self._op_btn(
             "📋  Read ECU Firmware Info", "#1e5080", self._on_read_info
         )
-        self.btn_info.setToolTip(
-            "Read identification, firmware and calibration information, programming "
-            "records, and DME identity from the connected ECU. This does not write to the ECU."
-        )
+        ui_language.bind(self.btn_info, "toolTip", "Read identification, firmware and calibration information, programming "
+            "records, and DME identity from the connected ECU. This does not write to the ECU.")
         info_actions = QHBoxLayout()
         info_actions.addWidget(self.btn_info)
         info_buttons = [self.btn_info]
@@ -2284,21 +2384,18 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                  "Save the displayed ECU information and raw identification response "
                  "as a text report. Read ECU information first.")):
             button = self._op_btn(title, "#3d3d3d", callback)
-            button.setToolTip(tooltip)
+            ui_language.bind(button, "toolTip", tooltip)
             info_actions.addWidget(button)
             info_buttons.append(button)
-        button_size = QSize(max(button.sizeHint().width() for button in info_buttons),
-                            max(max(button.sizeHint().height(), button.minimumHeight())
-                                for button in info_buttons))
-        for button in info_buttons:
-            button.setFixedSize(button_size)
+        self._info_action_buttons = info_buttons
+        self._fit_info_action_buttons()
         info_actions.addStretch()
         lay.addLayout(info_actions)
 
         self._info_labels = {}
         self._info_field_names = {}
         def add_group(title, fields):
-            group = QGroupBox(title)
+            group = ui_language.caption(QGroupBox(title), "title")
             grid = QGridLayout(group)
             grid.setContentsMargins(6, 6, 6, 6)
             grid.setVerticalSpacing(3)
@@ -2306,7 +2403,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             grid.setColumnStretch(3, 1)
             for index, field in enumerate(fields):
                 row, column = divmod(index, 2)
-                key = QLabel(f"{field}:")
+                key = ui_language.caption(QLabel(f"{field}:"))
                 key_font = QFont(key.font())
                 key_font.setBold(True)
                 key.setFont(key_font)
@@ -2351,7 +2448,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             self._info_field_names[field].hide()
             self._info_labels[field].hide()
 
-        self.btn_show_technical_info = QPushButton("Show Technical Details")
+        self.btn_show_technical_info = ui_language.caption(QPushButton("Show Technical Details"))
         self.btn_show_technical_info.setCheckable(True)
         self.btn_show_technical_info.setMaximumWidth(240)
         lay.addWidget(self.btn_show_technical_info)
@@ -2367,7 +2464,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 "Hide Technical Details" if shown else "Show Technical Details")
         self.btn_show_technical_info.toggled.connect(toggle_technical_info)
 
-        self.btn_show_raw_ident = QPushButton("Show Raw Identification Response")
+        self.btn_show_raw_ident = ui_language.caption(QPushButton("Show Raw Identification Response"))
         self.btn_show_raw_ident.setMaximumWidth(260)
         self.btn_show_raw_ident.clicked.connect(self._on_show_raw_ident)
         self.technical_info_group.layout().addWidget(
@@ -2377,16 +2474,14 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self.raw_ident_view.setReadOnly(True)
         self.raw_ident_view.setFont(QFont("Courier New", 9))
         self.raw_ident_view.setMaximumHeight(60)
-        self.raw_ident_view.setPlaceholderText(
-            "Exact bytes as received from the DS2 identification command (0x00) — "
-            "shown as-is, with no assumed field meaning."
-        )
+        ui_language.bind(self.raw_ident_view, "placeholderText", "Exact bytes as received from the DS2 identification command (0x00) — "
+            "shown as-is, with no assumed field meaning.")
         self.raw_ident_view.hide()
         self.technical_info_group.layout().addWidget(
             self.raw_ident_view, self.technical_info_group.layout().rowCount(), 0, 1, 2)
 
         lay.addStretch()
-        self.tabs.addTab(tab, "  ECU Info  ")
+        ui_language.tab(self.tabs, tab, "  ECU Info  ")
 
     def _on_show_raw_ident(self):
         self.raw_ident_view.setPlainText(self._last_ident_raw.hex(" ").upper())
@@ -2395,7 +2490,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
     def _ecu_info_report(self):
         from PyQt5.QtGui import QTextDocument
         if not self._last_ident_raw and not self._is_ms42_ms43():
-            QMessageBox.information(self, "ECU Info", "Read ECU information first.")
+            QMessageBox.information(self, ui_language.tr("ECU Info"), ui_language.tr("Read ECU information first."))
             return None
         lines = ["BimmerStein ECU Info", datetime.datetime.now(
             datetime.timezone.utc).isoformat(timespec="seconds"), ""]
@@ -2425,12 +2520,12 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if report is None:
             return
         path, _ = QFileDialog.getSaveFileName(
-            self, "Export ECU Info", "ecu-info.txt", "Text Files (*.txt)")
+            self, ui_language.tr("Export ECU Info"), "ecu-info.txt", ui_language.file_filters("Text Files (*.txt)"))
         if path:
             try:
                 Path(path).write_text(report, encoding="utf-8")
             except OSError as error:
-                QMessageBox.warning(self, "Report Not Saved", str(error))
+                QMessageBox.warning(self, ui_language.tr("Report Not Saved"), ui_language.operator_message(error))
 
     # -------------------------------------------------------------------
     # Connection
@@ -2445,7 +2540,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         for port in ports:
             combo.addItem(port)
         if not ports:
-            combo.addItem("(no ports found)")
+            ui_language.choice(combo, "(no ports found)", None)
         elif previous in ports:
             combo.setCurrentText(previous)
         combo.blockSignals(False)
@@ -2472,13 +2567,11 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
     def _update_d2xx_warning(self):
         if hasattr(self, "_d2xx_warn"):
             if not self._d2xx_checked:
-                self._d2xx_warn.setText(
-                    "D2XX fast-transfer availability will be confirmed when this adapter connects.")
+                ui_language.bind(self._d2xx_warn, "text", "D2XX fast-transfer availability will be confirmed when this adapter connects.")
                 self._d2xx_warn.setStyleSheet("color:#888;")
                 self._d2xx_warn.setVisible(True)
             elif not self._d2xx_ok:
-                self._d2xx_warn.setText(
-                    "⚠ D2XX could not open this FTDI adapter. Native fast DS2 is unavailable; "
+                ui_language.bind(self._d2xx_warn, "text", "⚠ D2XX could not open this FTDI adapter. Native fast DS2 is unavailable; "
                     "stock-ECU transfers will use the reliable 9600-baud path.")
                 self._d2xx_warn.setStyleSheet("color:#e8c46a;")
                 self._d2xx_warn.setVisible(True)
@@ -2496,7 +2589,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 signals_were_blocked = self.btn_connect.blockSignals(True)
                 try:
                     self.btn_connect.setChecked(True)
-                    self.btn_connect.setText("Disconnect")
+                    ui_language.bind(self.btn_connect, "text", "Disconnect")
                 finally:
                     self.btn_connect.blockSignals(signals_were_blocked)
 
@@ -2517,7 +2610,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             return
         port = self.cb_port.currentText()
         if not port or port.startswith("("):
-            QMessageBox.warning(self, "No Serial Port", "Select a valid serial port.")
+            QMessageBox.warning(self, ui_language.tr("No Serial Port"), ui_language.tr("Select a valid serial port."))
             self.btn_connect.setChecked(False)
             return
         if self._calguard_boot_requested():
@@ -2526,13 +2619,12 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         try:
             self._port_owner.acquire("flasher")
         except PortBusyError as e:
-            QMessageBox.warning(self, "Port Busy",
-                                f"The serial port is held by '{e.holder}'. "
-                                f"Finish that operation before connecting.")
+            QMessageBox.warning(self, ui_language.tr("Port Busy"),
+                                ui_language.tr("The serial port is held by '{0}'. Finish that operation before connecting.", e.holder))
             self.btn_connect.setChecked(False)
             return
         self._start_session_log()
-        self._log(f"Opening {port} for BMW DS2 (9600 8E2, no init)…")
+        self._log(OperatorText('Opening {0} for BMW DS2 (9600 8E2, no init)…', port))
         connect_attempt = SimpleNamespace(
             cancelled=threading.Event(), deadline=time.monotonic() + CONNECT_TIMEOUT_S,
             ds2=None, worker=None, cleanup_error=None)
@@ -2561,7 +2653,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 progress_fn(0, 1, f"Opening {port}")
                 ds2.open()
                 transport = getattr(ds2, "transport_name", None) or "serial"
-                log_fn(f"Port {port} open via {transport} (DS2 9600 8E2)")
+                log_fn(OperatorText('Port {0} open via {1} (DS2 9600 8E2)', port, transport))
                 log_fn("Identifying ECU (DS2 0x00)…")
                 progress_fn(0, 1, "Identifying ECU")
                 try:
@@ -2573,7 +2665,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                     ds2 = ms42_ms43.detect_connected(ds2, ident=ident)
                     connect_attempt.ds2 = ds2
                     if getattr(ds2, "family", None) in ms42_ms43_image.PROFILES:
-                        return ds2, ds2.identify()
+                        info = ds2.identify(require_history=False)
+                        return ds2, info
                 check_operation()
                 progress_fn(0, 1, "Reading ECU connection details")
                 cal_id = ""
@@ -2649,9 +2742,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                         check_operation()
                         softbsl_hook_check_failed = True
                         log_fn(
-                            "Soft-BSL loader marker is present, but the normal-mode 0x2A "
-                            f"hook could not be confirmed ({error}). Automatic transfers "
-                            "will use DS2.", "warn")
+                            OperatorText('Soft-BSL loader marker is present, but the normal-mode 0x2A hook could not be confirmed ({0}). Automatic transfers will use DS2.', error), "warn")
                     if not softbsl_hook_present and not softbsl_hook_check_failed:
                         log_fn(
                             "Soft-BSL loader marker is present without the complete 0x2A "
@@ -2687,7 +2778,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                     except Exception as close_error:
                         connect_attempt.cleanup_error = close_error
                         log_fn(
-                            f"Failed connection cleanup reported: {close_error}",
+                            OperatorText('Failed connection cleanup reported: {0}', close_error),
                             "warn",
                         )
                 raise
@@ -2715,8 +2806,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 return
             self._connect_attempt = None
             if connect_attempt.cleanup_error is not None:
-                self._log(f"Connection cleanup failed: {connect_attempt.cleanup_error}. "
-                          "The port remains reserved; the application can be closed.", "error")
+                self._log(OperatorText('Connection cleanup failed: {0}. The port remains reserved; the application can be closed.', connect_attempt.cleanup_error), "error")
                 return
             self._connect_pending = None
             self._on_connect_failed(error)
@@ -2791,8 +2881,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if error is not None:
             attempt.cleanup_error = error
             if not self._closing:
-                self._log(f"Connection cleanup failed: {error}. The port remains reserved; "
-                          "the application can be closed.", "error")
+                self._log(OperatorText('Connection cleanup failed: {0}. The port remains reserved; the application can be closed.', error), "error")
             return
         self._connect_pending = None
         self._port_owner.release("flasher")
@@ -2800,7 +2889,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if self._worker is attempt.worker:
             self._worker = None
         if not self._closing:
-            self.btn_connect.setText("Connect")
+            ui_language.bind(self.btn_connect, "text", "Connect")
             self.btn_connect.setChecked(False)
             if not self._task_busy:
                 self.progress_label.setText("")
@@ -2811,20 +2900,20 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if self.chk_direct_tap.isChecked():
             QMessageBox.warning(
                 self,
-                "K-Line Required",
-                "CalGuard boot recovery currently uses the "
-                "echoing K-Line Soft-BSL transport. Uncheck Direct tap and retry.",
+                ui_language.tr("K-Line Required"),
+                ui_language.tr("CalGuard boot recovery currently uses the "
+                "echoing K-Line Soft-BSL transport. Uncheck Direct tap and retry."),
             )
             self.btn_connect.setChecked(False)
             return
         if QMessageBox.question(
                 self,
-                "Arm CalGuard Boot Recovery",
-                "Confirm the ECU ignition is OFF.\n\n"
+                ui_language.tr("Arm CalGuard Boot Recovery"),
+                ui_language.tr("Confirm the ECU ignition is OFF.\n\n"
                 "After choosing Yes, watch the log for the armed message and turn "
                 "ignition ON. The tool will send the CalGuard token for up to 15 seconds "
                 "and retain the Soft-BSL RAM agent after acknowledgement. The preserved "
-                "boot flash driver will select the correct Intel or AMD RAM agent.",
+                "boot flash driver will select the correct Intel or AMD RAM agent."),
                 QMessageBox.Yes | QMessageBox.Cancel,
                 QMessageBox.Cancel,
         ) != QMessageBox.Yes:
@@ -2835,9 +2924,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         except PortBusyError as error:
             QMessageBox.warning(
                 self,
-                "Port Busy",
-                f"The serial port is held by '{error.holder}'. Finish that operation "
-                "before arming CalGuard recovery.",
+                ui_language.tr("Port Busy"),
+                ui_language.tr("The serial port is held by '{0}'. Finish that operation before arming CalGuard recovery.", error.holder),
             )
             self.btn_connect.setChecked(False)
             return
@@ -2845,8 +2933,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self._connection_echo = True
         self._connection_port = port
         self._log(
-            f"Arming CalGuard boot recovery on {port}; keep ignition OFF "
-            "until prompted in the log.",
+            OperatorText('Arming CalGuard boot recovery on {0}; keep ignition OFF until prompted in the log.', port),
             "warn",
         )
 
@@ -2870,16 +2957,16 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self._ecu_softbsl_marker = getattr(session, "bank_marker", None)
         self._ecu_chip_sig = bytes(
             getattr(session, "driver_signature", b"") or b"")
-        self._flash_chip_note.setText(
+        ui_language.bind(self._flash_chip_note, "text",
             self._flash_chip_label_text(self._ecu_chip_sig))
         self._d2xx_checked = True
         self._d2xx_ok = True
         self._update_d2xx_warning()
         self._start_session_log()
-        self.lbl_status.setText("● Connected (CalGuard Recovery)")
+        ui_language.bind(self.lbl_status, "text", "● Connected (CalGuard Recovery)")
         self.lbl_status.setStyleSheet("color:#5f5; font-weight:bold;")
-        self.lbl_variant.setText("Soft-BSL recovery")
-        self.btn_connect.setText("Disconnect")
+        ui_language.bind(self.lbl_variant, "text", "Soft-BSL recovery")
+        ui_language.bind(self.btn_connect, "text", "Disconnect")
         self._update_transfer_mode()
         self._set_calguard_boot_buttons_enabled()
         self._log(
@@ -2897,12 +2984,12 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self._d2xx_ok = False
         self._update_d2xx_warning()
         self.btn_connect.setChecked(False)
-        self.btn_connect.setText("Connect")
-        self._log(f"CalGuard boot recovery connection failed: {error}", "error")
+        ui_language.bind(self.btn_connect, "text", "Connect")
+        self._log(OperatorText('CalGuard boot recovery connection failed: {0}', error), "error")
         QMessageBox.critical(
             self,
-            "CalGuard Boot Recovery Failed",
-            f"{error}\n\nNothing was erased or written.",
+            ui_language.tr("CalGuard Boot Recovery Failed"),
+            ui_language.tr('{0}\n\nNothing was erased or written.', error),
         )
 
     def _disconnect(self, *, keep_session_log=False):
@@ -2915,10 +3002,10 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             if self._task_busy:
                 return False
             answer = QMessageBox.warning(
-                self, "Actuator Stop Unconfirmed",
-                "The ECU did not confirm that the output test stopped. "
+                self, ui_language.tr("Actuator Stop Unconfirmed"),
+                ui_language.tr("The ECU did not confirm that the output test stopped. "
                 "Switch ECU ignition OFF before disconnecting.\n\n"
-                "Disconnect after switching ignition OFF?",
+                "Disconnect after switching ignition OFF?"),
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if answer != QMessageBox.Yes:
                 return False
@@ -2928,22 +3015,22 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if self._pending_eeprom_recovery() is not None:
             QMessageBox.critical(
                 self,
-                "EEPROM Recovery Session Still Active",
-                "The EEPROM commit state is unresolved. Keep ignition ON and use "
-                "Resolve Pending Write before disconnecting.",
+                ui_language.tr("EEPROM Recovery Session Still Active"),
+                ui_language.tr("The EEPROM commit state is unresolved. Keep ignition ON and use "
+                "Resolve Pending Write before disconnecting."),
             )
             return False
         if not self._on_roughness_stop():
             if self._roughness_poller.is_running:
                 QMessageBox.warning(
-                    self, "Roughness Still Stopping",
-                    "Wait for the roughness session to finish, then disconnect.")
+                    self, ui_language.tr("Roughness Still Stopping"),
+                    ui_language.tr("Wait for the roughness session to finish, then disconnect."))
                 return False
             answer = QMessageBox.warning(
-                self, "Roughness Stop Unconfirmed",
-                "The ECU did not confirm that the roughness session stopped. "
+                self, ui_language.tr("Roughness Stop Unconfirmed"),
+                ui_language.tr("The ECU did not confirm that the roughness session stopped. "
                 "Use Retry Stop, or switch ECU ignition OFF before disconnecting.\n\n"
-                "Disconnect after switching ignition OFF?",
+                "Disconnect after switching ignition OFF?"),
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if answer != QMessageBox.Yes:
                 return False
@@ -2961,20 +3048,20 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 except Exception as error:
                     safe = False
                     self._log(
-                        f"CalGuard recovery disconnect failed: {error}", "error")
+                        OperatorText('CalGuard recovery disconnect failed: {0}', error), "error")
                 if not safe:
                     signals_were_blocked = self.btn_connect.blockSignals(True)
                     try:
                         self.btn_connect.setChecked(True)
-                        self.btn_connect.setText("Disconnect")
+                        ui_language.bind(self.btn_connect, "text", "Disconnect")
                     finally:
                         self.btn_connect.blockSignals(signals_were_blocked)
                     QMessageBox.critical(
                         self,
-                        "Recovery Session Still Active",
-                        "The ECU could not be confirmed back at E740=0, so the retained "
+                        ui_language.tr("Recovery Session Still Active"),
+                        ui_language.tr("The ECU could not be confirmed back at E740=0, so the retained "
                         "Soft-BSL session was not closed. Keep ignition ON and retry the "
-                        "recovery operation or disconnect.",
+                        "recovery operation or disconnect."),
                     )
                     return False
             self._softbsl_boot_session = None
@@ -3004,7 +3091,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self._ecu_softbsl_hook_present = False
         self._ecu_calguard_recovery_ready = False
         self._ecu_chip_sig        = b""
-        self._flash_chip_note.setText(self._flash_chip_label_text(b""))
+        ui_language.bind(self._flash_chip_note, "text", self._flash_chip_label_text(b""))
         self._update_transfer_mode()
         self._session_backup_read = False
         self._last_full_read      = None   # clear cached boot evidence / identity source
@@ -3024,16 +3111,14 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self._reset_diag_scan(False)
         self._reset_module_coding()
         self._reset_transmission_swap_plan()
-        self.lbl_module_coding.setText(
-            "Connect in normal K-Line mode, choose the vehicle and module, then read it."
-        )
+        ui_language.bind(self.lbl_module_coding, "text", "Connect in normal K-Line mode, choose the vehicle and module, then read it.")
         if not keep_session_log:
             self._end_session_log()
-        self.lbl_status.setText("● Disconnected")
+        ui_language.bind(self.lbl_status, "text", "● Disconnected")
         self.lbl_status.setStyleSheet("color:#999; font-weight:bold;")
-        self.lbl_observed_rate.setText("Observed link: —")
+        ui_language.bind(self.lbl_observed_rate, "text", "Observed link: —")
         self.lbl_variant.setText("")
-        self.btn_connect.setText("Connect")
+        ui_language.bind(self.btn_connect, "text", "Connect")
         self.btn_connect.setChecked(False)
         self._set_all_buttons_enabled(True)
         self._update_softbsl_install_options()
@@ -3095,7 +3180,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 raise ValueError("live serial/ISN is invalid")
             return bytes(source)
         except Exception as error:
-            log_fn(f"Live identity/AIF preservation snapshot failed: {error}", "warn")
+            log_fn(OperatorText('Live identity/AIF preservation snapshot failed: {0}', error), "warn")
             return None
 
     def _on_connected(self, ident=b"", cal_id="", vin="", prog_is_ms41_3=False, new_fields=None,
@@ -3117,15 +3202,15 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self._ecu_softbsl_hook_present = bool(softbsl_hook_present)
         self._ecu_calguard_recovery_ready = bool(calguard_recovery_ready)
         self._ecu_chip_sig = chip_sig
-        self._flash_chip_note.setText(self._flash_chip_label_text(chip_sig))
+        ui_language.bind(self._flash_chip_note, "text", self._flash_chip_label_text(chip_sig))
         self._update_transfer_mode()
         if not self._log_file:
             self._start_session_log()
-        self.lbl_status.setText("● Connected (DS2)")
+        ui_language.bind(self.lbl_status, "text", "● Connected (DS2)")
         self.lbl_status.setStyleSheet("color:#5f5; font-weight:bold;")
         if self._ds2 is not None and getattr(self._ds2, "baud", None):
             self._show_transfer_rate(int(self._ds2.baud), "DS2 connection")
-        self.btn_connect.setText("Disconnect")
+        ui_language.bind(self.btn_connect, "text", "Disconnect")
         self._set_ds2_buttons_enabled()
         self._log("Connected via DS2 — identify OK.", "ok")
         self._log(ecu_info.bank_identification(self._ecu_softbsl_marker, chip_sig), "ok")
@@ -3137,7 +3222,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             parsed_id, parsed_variant = _populate_ecu_info(ident, self._info_labels)
             if parsed_id:
                 self._ecu_id = parsed_id
-                self._log(f"ECU ID: {parsed_id}", "ok")
+                self._log(OperatorText('ECU ID: {0}', parsed_id), "ok")
             if cal_id:
                 self._ecu_cal_id = cal_id
                 self._info_labels["Calibration ID"].setText(
@@ -3164,15 +3249,15 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 self._log("MS41.3 program firmware detected (SS1v2 program signature).", "ok")
             if parsed_variant:
                 self._ecu_variant = parsed_variant
-                self._log(f"Variant: {parsed_variant}  |  CAL ID: {cal_id or '?'}", "ok")
+                self._log(OperatorText('Variant: {0}  |  CAL ID: {1}', parsed_variant, cal_id or '?'), "ok")
         except Exception:
             pass
         if vin:
             self._ecu_vin = vin
             self._info_labels["VIN"].setText(vin)
-            self._log(f"VIN: {vin}", "ok")
+            self._log(OperatorText('VIN: {0}', vin), "ok")
         else:
-            self._info_labels["VIN"].setText("Not programmed in ECU")
+            ui_language.bind(self._info_labels["VIN"], "text", "Not programmed in ECU")
         self._last_ident_raw = ident
         self._reset_diag_scan(True)
         for key, val in (new_fields or {}).items():
@@ -3206,40 +3291,33 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self.cb_diag_module.setEnabled(True)
         self.cb_diag_profile.setEnabled(True)
         self.btn_id_read_flash_ecu.setEnabled(self._fast_read_available())
-        self.btn_id_read_flash_ecu.setToolTip(
-            "Requires the installed Soft-BSL loader and its normal-mode 0x2A hook. "
+        ui_language.bind(self.btn_id_read_flash_ecu, "toolTip", "Requires the installed Soft-BSL loader and its normal-mode 0x2A hook. "
             "Reads the 16 KB BOOT identity window "
             "on BOTTOM, or the complete 64 KB fused SA7 sector on 29F400 TOP, with automatic "
             "high-to-low baud fallback. DS2 is not used for BOOT access.")
         # Config-tab buttons follow the file/ECU mode rules, not a blanket enable.
         self._update_config_buttons()
-        self.btn_read_tune.setToolTip(
-            "Read the 24 KB calibration/tune partition. Uses Soft-BSL when installed; "
+        ui_language.bind(self.btn_read_tune, "toolTip", "Read the 24 KB calibration/tune partition. Uses Soft-BSL when installed; "
             "otherwise native DS2 enters the selected high-speed rate through D2XX and falls back "
             "to normal DS2 only after confirmed low recovery. Saves automatically to Bins, "
             "then offers an additional copy elsewhere.")
-        self.btn_read_full.setToolTip(
-            "Read the complete mapped ROM once into a 256 KB image. Uses "
+        ui_language.bind(self.btn_read_full, "toolTip", "Read the complete mapped ROM once into a 256 KB image. Uses "
             "Soft-BSL when installed; otherwise native DS2 enters the selected high-speed rate "
             "through D2XX with confirmed-low fallback. Saves automatically to Bins, "
             "then offers an additional copy elsewhere.")
         self.btn_write_tune.setEnabled(True)
-        self.btn_write_tune.setToolTip(
-            "Write the 24 KB calibration/tune partition using the active transfer path.\n"
+        ui_language.bind(self.btn_write_tune, "toolTip", "Write only the 24 KiB calibration, from a tune file or a 256 KiB full ROM.\n"
             "The app automatically selects Soft-BSL, native-fast DS2, or normal DS2 and "
             "verifies when enabled.\nA backup is recommended and optional. Keep ignition ON "
             "and engine OFF throughout.")
         self.btn_write_full.setEnabled(True)
-        self.btn_write_full.setToolTip(
-            "Write the full 256 KB ROM using the active transfer path.\n"
+        ui_language.bind(self.btn_write_full, "toolTip", "Write the full 256 KB ROM using the active transfer path.\n"
             "The boot/parameter region is preserved unless its brick-class option is armed.\n"
             "A backup is recommended and optional. Keep ignition ON and engine OFF throughout.")
         self.btn_reset_adapt.setEnabled(True)
-        self.btn_reset_adapt.setToolTip(
-            "Clear ECU learned adaptations over DS2 (command 0x43).\n"
+        ui_language.bind(self.btn_reset_adapt, "toolTip", "Clear ECU learned adaptations over DS2 (command 0x43).\n"
             "Choose which adaptation to clear in the next dialog.\n"
-            "The ECU will re-learn on the next drive cycle."
-        )
+            "The ECU will re-learn on the next drive cycle.")
         # Connected and idle when this runs → backup ops are available.
         self._set_backup_buttons_enabled(True)
         # Enable live data via DS2 RAM reads or the registered-address batch command.
@@ -3265,17 +3343,13 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self.btn_read_tune.setEnabled(True)
         self.btn_write_full.setEnabled(True)
         self.btn_write_tune.setEnabled(True)
-        self.btn_read_full.setToolTip(
-            "Read the complete ROM through the retained CalGuard/Soft-BSL session. "
+        ui_language.bind(self.btn_read_full, "toolTip", "Read the complete ROM through the retained CalGuard/Soft-BSL session. "
             "The session stays open afterward.")
-        self.btn_read_tune.setToolTip(
-            "Read the 24 KB calibration through the retained CalGuard/Soft-BSL "
+        ui_language.bind(self.btn_read_tune, "toolTip", "Read the 24 KB calibration through the retained CalGuard/Soft-BSL "
             "session. The session stays open afterward.")
-        self.btn_write_full.setToolTip(
-            "Write a validated full ROM through the retained CalGuard/Soft-BSL "
+        ui_language.bind(self.btn_write_full, "toolTip", "Write a validated full ROM through the retained CalGuard/Soft-BSL "
             "session. TOP follows the Write Boot option; BOTTOM preserves boot/identity.")
-        self.btn_write_tune.setToolTip(
-            "Write a tune only when its Firmware Compatibility ID matches the "
+        ui_language.bind(self.btn_write_tune, "toolTip", "Write a tune only when its Firmware Compatibility ID matches the "
             "identifiable live program. A missing or corrupt program ID blocks it.")
         self._apply_transmission_recovery_quarantine()
 
@@ -3340,19 +3414,14 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             capable = getattr(getattr(self._ds2, "transport", None), "native_fast_capable", False)
             baud = 9600 if self.chk_force_slow_ds2.isChecked() or not capable else 125000
             read_mode = "Auto read / write" if baud == 125000 else "DS2 read / write"
-            self.lbl_transfer_mode.setText(f"Transfer: {self._ds2.family} · {read_mode}")
+            ui_language.bind(self.lbl_transfer_mode, "text", 'Transfer: {0} · {1}', self._ds2.family, read_mode)
             self.lbl_transfer_mode.setStyleSheet("color:#aaa; padding:4px;")
-            self.lbl_transfer_mode.setToolTip(
-                "Reads and writes use the temporary RAM handoff when supported; "
-                f"the selected RAM rate is {selected_profile(self._ds2.family)['baud']:,} baud. "
-                "Stock DS2 fallback uses 125,000 baud with a supported adapter, otherwise 9,600. "
-                "Force DS2 (slow) uses 9,600 baud. "
-                "Full writes preserve boot unless Include boot code is selected.")
+            ui_language.bind(self.lbl_transfer_mode, "toolTip", 'Reads and writes use the temporary RAM handoff when supported; the selected RAM rate is {0} baud. Stock DS2 fallback uses 125,000 baud with a supported adapter, otherwise 9,600. Force DS2 (slow) uses 9,600 baud. Full writes preserve boot unless Include boot code is selected.', f"{selected_profile(self._ds2.family)['baud']:,}")
             self._update_high_speed_mode()
             if baud == 9600:
-                self.lbl_high_speed_mode.setText(f"{self._ds2.family} · {baud:,} bps")
+                ui_language.bind(self.lbl_high_speed_mode, "text", '{0} · {1} bps', self._ds2.family, f'{baud:,}')
             self.btn_transfer_settings.setEnabled(True)
-            self.btn_transfer_settings.setToolTip("Select the rate for new RAM reads and writes.")
+            ui_language.bind(self.btn_transfer_settings, "toolTip", "Select the rate for new RAM reads and writes.")
             self._ms42_ms43_boot_controls()
             self._ms42_ms43_update_vin()
             return
@@ -3366,83 +3435,65 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             and self.chk_force_slow_ds2.isChecked()
         )
         if self._calguard_boot_session_active():
-            self.lbl_transfer_mode.setText(
-                "Transfer: CalGuard recovery")
+            ui_language.bind(self.lbl_transfer_mode, "text", "Transfer: CalGuard recovery")
             self.lbl_transfer_mode.setStyleSheet("color:#9ece6a; padding:4px;")
-            self.lbl_transfer_mode.setToolTip(
-                "The acknowledged key-on recovery session owns the port. Flash reads "
+            ui_language.bind(self.lbl_transfer_mode, "toolTip", "The acknowledged key-on recovery session owns the port. Flash reads "
                 "and writes reuse this RAM agent without DS2 fallback or reopening COM.")
         elif self._calguard_boot_requested():
-            self.lbl_transfer_mode.setText(
-                "Transfer: CalGuard recovery (ignition OFF)")
+            ui_language.bind(self.lbl_transfer_mode, "text", "Transfer: CalGuard recovery (ignition OFF)")
             self.lbl_transfer_mode.setStyleSheet("color:#e8c46a; padding:4px;")
-            self.lbl_transfer_mode.setToolTip(
-                "Connect will arm the raw CalGuard token, prompt for ignition ON, "
+            ui_language.bind(self.lbl_transfer_mode, "toolTip", "Connect will arm the raw CalGuard token, prompt for ignition ON, "
                 "and retain the Soft-BSL RAM agent after acknowledgement.")
         elif force_slow:
-            self.lbl_transfer_mode.setText("Transfer: DS2 (slow, forced)")
+            ui_language.bind(self.lbl_transfer_mode, "text", "Transfer: DS2 (slow, forced)")
             self.lbl_transfer_mode.setStyleSheet("color:#e8c46a; padding:4px;")
-            self.lbl_transfer_mode.setToolTip(
-                "Slow DS2 is forced. Automatic tune/full reads and "
+            ui_language.bind(self.lbl_transfer_mode, "toolTip", "Slow DS2 is forced. Automatic tune/full reads and "
                 "boot-preserving writes bypass Soft-BSL and native-fast DS2.")
         elif self._force_softbsl_recovery():
-            self.lbl_transfer_mode.setText(
-                "Transfer: Soft-BSL recovery (forced)")
+            ui_language.bind(self.lbl_transfer_mode, "text", "Transfer: Soft-BSL recovery (forced)")
             self.lbl_transfer_mode.setStyleSheet("color:#e8c46a; padding:4px;")
-            self.lbl_transfer_mode.setToolTip(
-                "Forced recovery bypasses CalGuard/door detection and sends staged 0x5A "
+            ui_language.bind(self.lbl_transfer_mode, "toolTip", "Forced recovery bypasses CalGuard/door detection and sends staged 0x5A "
                 "directly. It never sends 0x2A or falls back to DS2.")
         elif self._calguard_recovery_available():
-            self.lbl_transfer_mode.setText(
-                "Transfer: Soft-BSL recovery")
+            ui_language.bind(self.lbl_transfer_mode, "text", "Transfer: Soft-BSL recovery")
             self.lbl_transfer_mode.setStyleSheet("color:#9ece6a; padding:4px;")
-            self.lbl_transfer_mode.setToolTip(
-                "A read-only probe confirmed the CalGuard mismatch listener. Automatic "
+            ui_language.bind(self.lbl_transfer_mode, "toolTip", "A read-only probe confirmed the CalGuard mismatch listener. Automatic "
                 "will revalidate it, then enter the installed Soft-BSL loader directly "
                 "without sending 0x2A.")
         elif self._fast_read_available():
-            self.lbl_transfer_mode.setText("Transfer: Soft-BSL (fast)")
+            ui_language.bind(self.lbl_transfer_mode, "text", "Transfer: Soft-BSL (fast)")
             self.lbl_transfer_mode.setStyleSheet("color:#9ece6a; padding:4px;")
-            self.lbl_transfer_mode.setToolTip(
-                "This ECU has the Soft-BSL loader and complete normal-mode 0x2A hook, "
+            ui_language.bind(self.lbl_transfer_mode, "toolTip", "This ECU has the Soft-BSL loader and complete normal-mode 0x2A hook, "
                 "and this adapter opened through D2XX, so reads/writes use the RAM "
                 "agent at high baud. Falls back to a lower baud automatically if the "
                 "link is noisy.")
         elif marker and not hook_present and self._native_fast_ds2_available():
-            self.lbl_transfer_mode.setText(
-                "Transfer: Native DS2 (Soft-BSL unavailable)")
+            ui_language.bind(self.lbl_transfer_mode, "text", "Transfer: Native DS2 (Soft-BSL unavailable)")
             self.lbl_transfer_mode.setStyleSheet("color:#e8c46a; padding:4px;")
-            self.lbl_transfer_mode.setToolTip(
-                "The Soft-BSL loader marker exists, but the complete normal-mode 0x2A "
+            ui_language.bind(self.lbl_transfer_mode, "toolTip", "The Soft-BSL loader marker exists, but the complete normal-mode 0x2A "
                 "program hook was not confirmed. Soft-BSL entry is unavailable, so "
                 "reads and writes use native-fast DS2 with normal 9600 fallback.")
         elif self._native_fast_ds2_available():
-            self.lbl_transfer_mode.setText(
-                "Transfer: Native DS2 (fast)")
+            ui_language.bind(self.lbl_transfer_mode, "text", "Transfer: Native DS2 (fast)")
             self.lbl_transfer_mode.setStyleSheet("color:#9ece6a; padding:4px;")
-            self.lbl_transfer_mode.setToolTip(
-                "The stock ECU is entered directly from normal DS2 at the selected "
+            ui_language.bind(self.lbl_transfer_mode, "toolTip", "The stock ECU is entered directly from normal DS2 at the selected "
                 "high-speed rate. The host validates "
                 "communication before transfer. No 19,200 tier is used.")
         elif marker and not hook_present:
-            self.lbl_transfer_mode.setText(
-                "Transfer: DS2 (Soft-BSL unavailable)")
+            ui_language.bind(self.lbl_transfer_mode, "text", "Transfer: DS2 (Soft-BSL unavailable)")
             self.lbl_transfer_mode.setStyleSheet("color:#e8c46a; padding:4px;")
-            self.lbl_transfer_mode.setToolTip(
-                "The Soft-BSL loader marker exists, but the complete normal-mode 0x2A "
+            ui_language.bind(self.lbl_transfer_mode, "toolTip", "The Soft-BSL loader marker exists, but the complete normal-mode 0x2A "
                 "program hook was not confirmed. Soft-BSL entry is unavailable, and "
                 "D2XX native-fast DS2 is unavailable, so transfers use DS2 at 9600 baud.")
         elif marker:
-            self.lbl_transfer_mode.setText("Transfer: DS2 (slow)")
+            ui_language.bind(self.lbl_transfer_mode, "text", "Transfer: DS2 (slow)")
             self.lbl_transfer_mode.setStyleSheet("color:#e8c46a; padding:4px;")
-            self.lbl_transfer_mode.setToolTip(
-                "The Soft-BSL loader is present, but D2XX could not open the selected adapter. "
+            ui_language.bind(self.lbl_transfer_mode, "toolTip", "The Soft-BSL loader is present, but D2XX could not open the selected adapter. "
                 "High baud requires D2XX, so this connection uses DS2 at 9600 baud.")
         else:
-            self.lbl_transfer_mode.setText("Transfer: DS2 (slow)")
+            ui_language.bind(self.lbl_transfer_mode, "text", "Transfer: DS2 (slow)")
             self.lbl_transfer_mode.setStyleSheet("color:#aaa; padding:4px;")
-            self.lbl_transfer_mode.setToolTip(
-                "The selected adapter did not open through D2XX, so native fast DS2 is unavailable.")
+            ui_language.bind(self.lbl_transfer_mode, "toolTip", "The selected adapter did not open through D2XX, so native fast DS2 is unavailable.")
         if hasattr(self, "btn_id_read_flash_ecu"):
             self.btn_id_read_flash_ecu.setEnabled(
                 self._ds2 is not None and self._fast_read_available() and not self._task_busy)
@@ -3450,7 +3501,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
     def _show_transfer_rate(self, baud: int, source: str):
         label = "Connected link" if source == "DS2 connection" else "Last completed transfer"
-        self.lbl_observed_rate.setText(f"{label}: {baud:,} baud ({source})")
+        ui_language.bind(self.lbl_observed_rate, "text", '{0}: {1} baud ({2})', label, f'{baud:,}', source)
 
     def _update_bootloader_checkbox_state(self):
         """The boot/parameter region is protected against the resident DS2 driver
@@ -3462,7 +3513,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         )
         force_direct = self._force_softbsl_recovery()
         is_top = getattr(self, "_ecu_softbsl_marker", None) == "T"
-        self.chk_bootloader_write.setText(
+        ui_language.bind(self.chk_bootloader_write, "text",
             "Write Boot (use file boot region)" if is_top else
             "Allow high-risk boot/parameter writes (Full ROM)")
         top_full = is_top and self._auto_transfer_route() == "softbsl"
@@ -3479,8 +3530,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         else:
             self.chk_bootloader_write.setEnabled(False)
             self.chk_bootloader_write.setChecked(False)
-            self.chk_bootloader_write.setToolTip(
-                "Requires Soft-BSL (loader + normal-mode 0x2A hook + D2XX); "
+            ui_language.bind(self.chk_bootloader_write, "toolTip", "Requires Soft-BSL (loader + normal-mode 0x2A hook + D2XX); "
                 "recovery overrides cannot write this region.")
         self._update_boot_identity_checkbox_state()
 
@@ -3567,7 +3617,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             if all(value.isdigit() for value in ids) and len(set(ids)) == 1:
                 self._ecu_program_compatibility_id = ids[0].decode("ascii")
         except Exception as error:
-            self._log(f"Recovery program-ID read failed: {error}", "warn")
+            self._log(OperatorText('Recovery program-ID read failed: {0}', error), "warn")
             return
         try:
             ecu_id_raw = bytes(softbsl_service.read_boot_recovery_range(
@@ -3584,7 +3634,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             self._ecu_program_variant = variant
             self._ecu_variant = variant
         except Exception as error:
-            self._log(f"Recovery program-variant read failed: {error}", "warn")
+            self._log(OperatorText('Recovery program-variant read failed: {0}', error), "warn")
         if self._ecu_program_compatibility_id:
             self._log(
                 "Recovery tune gate: live program compatibility "
@@ -3681,10 +3731,10 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self._port_owner.release("flasher")
         self._connection_port = None
         self.btn_connect.setChecked(False)
-        self.btn_connect.setText("Connect")
-        self._log(f"Connection failed: {msg}", "error")
+        ui_language.bind(self.btn_connect, "text", "Connect")
+        self._log(OperatorText('Connection failed: {0}', msg), "error")
         self._end_session_log()
-        QMessageBox.critical(self, "Connection Failed", str(msg))
+        QMessageBox.critical(self, ui_language.tr("Connection Failed"), ui_language.tr(str(msg)))
 
     # -------------------------------------------------------------------
     # ECU Info
@@ -3699,25 +3749,25 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         try:
             isn4_live = ds2.read_isn()
         except Exception as e:
-            log_fn(f"Live 4-digit ISN read failed: {e}", "warn")
+            log_fn(OperatorText('Live 4-digit ISN read failed: {0}', e), "warn")
 
         fw_raw = b""
         try:
             fw_raw = ds2.read_mem(ecu_info.FW_VERSION_ADDR, ecu_info.FW_VERSION_LEN)
         except Exception as e:
-            log_fn(f"Firmware version read failed: {e}", "warn")
+            log_fn(OperatorText('Firmware version read failed: {0}', e), "warn")
 
         isn_block = b""
         try:
             isn_block = ds2.read_mem(ecu_info.ISN_BLOCK_ADDR, ecu_info.ISN_BLOCK_LEN)
         except Exception as e:
-            log_fn(f"ISN block read failed: {e}", "warn")
+            log_fn(OperatorText('ISN block read failed: {0}', e), "warn")
 
         chip_sig = b""
         try:
             chip_sig = ds2.read_mem(ecu_info.DRV_SIG_ADDR, ecu_info.DRV_SIG_LEN)
         except Exception as e:
-            log_fn(f"Flash chip signature read failed: {e}", "warn")
+            log_fn(OperatorText('Flash chip signature read failed: {0}', e), "warn")
 
         trans_raw = b""
         trans_addr = ecu_info.transmission_flag_address(program_family)
@@ -3727,7 +3777,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             try:
                 trans_raw = ds2.read_mem(trans_addr, 1)
             except Exception as e:
-                log_fn(f"Transmission flag read failed: {e}", "warn")
+                log_fn(OperatorText('Transmission flag read failed: {0}', e), "warn")
 
         return ecu_info.format_new_fields(
             fw_raw, isn_block, isn4_live, chip_sig, trans_raw, ident)
@@ -3746,9 +3796,9 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 raw = bytes(self._ds2.read_mem(
                     ecu_info.CAL_ID_ADDR, ecu_info.CAL_ID_LEN))
                 cal_id = raw.decode("ascii") if raw.isdigit() else ""
-                log_fn(f"CAL ID: {cal_id}")
+                log_fn(OperatorText('CAL ID: {0}', cal_id))
             except Exception as e:
-                log_fn(f"CAL ID read failed: {e}", "warn")
+                log_fn(OperatorText('CAL ID read failed: {0}', e), "warn")
             program_compatibility_id = b""
             calibration_compatibility_id = b""
             try:
@@ -3757,12 +3807,12 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 calibration_compatibility_id = self._ds2.read_mem(
                     ecu_info.CALIBRATION_COMPAT_ADDR, 4)
             except Exception as e:
-                log_fn(f"Compatibility ID read failed: {e}", "warn")
+                log_fn(OperatorText('Compatibility ID read failed: {0}', e), "warn")
             vin = ""
             try:
                 vin = self._ds2.read_vin()
             except Exception as e:
-                log_fn(f"VIN read failed: {e}", "warn")
+                log_fn(OperatorText('VIN read failed: {0}', e), "warn")
             new_fields = self._read_new_info_fields(
                 self._ds2, log_fn, ident,
                 self._ecu_program_variant or self._ecu_variant,
@@ -3774,7 +3824,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                     ecu_info.BANK_MARKER_ADDR, ecu_info.BANK_MARKER_LEN))
                 chip_sig = self._ds2.read_mem(ecu_info.DRV_SIG_ADDR, ecu_info.DRV_SIG_LEN)
             except Exception as error:
-                log_fn(f"Bank identification read failed: {error}", "debug")
+                log_fn(OperatorText('Bank identification read failed: {0}', error), "debug")
             log_fn(ecu_info.bank_identification(bank_marker, chip_sig), "ok")
             return (ident, cal_id, vin, new_fields, identity_source,
                     program_compatibility_id, calibration_compatibility_id)
@@ -3819,35 +3869,35 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
     # -------------------------------------------------------------------
 
     def _save_unarchived_read(self, data, filename, error):
-        self._log(f"Completed read could not be archived: {error}", "error")
-        message = f"Could not save to Bins:\n{error}\n\nSave the completed read elsewhere?"
-        while QMessageBox.warning(self, "Read Complete — Save Failed", message,
+        self._log(OperatorText('Completed read could not be archived: {0}', error), "error")
+        message = ui_language.tr("Could not save to Bins:\n{0}\n\nSave the completed read elsewhere?", error)
+        while QMessageBox.warning(self, ui_language.tr("Read Complete — Save Failed"), message,
                                   QMessageBox.Save | QMessageBox.Discard,
                                   QMessageBox.Save) != QMessageBox.Discard:
-            path, _ = QFileDialog.getSaveFileName(self, "Save Completed Read", filename,
-                                                   "Binary Files (*.bin);;All Files (*)")
+            path, _ = QFileDialog.getSaveFileName(self, ui_language.tr("Save Completed Read"), filename,
+                                                   ui_language.file_filters("Binary Files (*.bin);;All Files (*)"))
             if not path:
                 continue
             output = QSaveFile(path)
             if (output.open(QIODevice.WriteOnly) and output.write(data) == len(data)
                     and output.commit()):
-                self._log(f"Completed read saved: {path}", "ok")
+                self._log(OperatorText('Completed read saved: {0}', path), "ok")
                 return path
-            message = f"Could not save {path}:\n{output.errorString()}\n\nChoose another location?"
+            message = ui_language.tr("Could not save {0}:\n{1}\n\nChoose another location?", path, output.errorString())
 
-    def _offer_additional_read_copy(self, data, entry, label, dialog_title="Read Complete"):
+    def _offer_additional_read_copy(self, data, entry, label, dialog_title="Read Complete",
+                                    read_summary=""):
         """Offer an optional external copy after Bins owns the authoritative read."""
+        checks = f"{read_summary}\n\n" if read_summary else ""
         save_copy = QMessageBox.question(
-            self, dialog_title,
-            f"Saved {label} automatically to Bins:\n{entry.filename}\n\n"
-            f"Backup folder:\n{BACKUP_DIR}\n\n"
-            "Would you like to save an additional copy elsewhere?",
+            self, ui_language.tr(dialog_title),
+            ui_language.tr('Saved {0} automatically to Bins:\n{1}\n\nBackup folder:\n{2}\n\n{3}Would you like to save an additional copy elsewhere?', label, entry.filename, BACKUP_DIR, checks),
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if save_copy != QMessageBox.Yes:
             return
         copy_path, _ = QFileDialog.getSaveFileName(
-            self, f"Save Additional {label} Copy", entry.filename,
-            "Binary Files (*.bin);;All Files (*)")
+            self, ui_language.tr('Save Additional {0} Copy', label), entry.filename,
+            ui_language.file_filters("Binary Files (*.bin);;All Files (*)"))
         if not copy_path:
             return
         try:
@@ -3855,22 +3905,34 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 handle.write(data)
         except OSError as error:
             QMessageBox.warning(
-                self, "Copy Failed",
-                f"The Bins copy is safe, but the additional copy could not be saved:\n{error}")
+                self, ui_language.tr("Copy Failed"),
+                ui_language.tr('The Bins copy is safe, but the additional copy could not be saved:\n{0}', error))
             return
-        self._log(f"Additional {label} copy saved: {copy_path}", "ok")
+        self._log(OperatorText('Additional {0} copy saved: {1}', label, copy_path), "ok")
+
+    def _confirm_ram_read(self):
+        return QMessageBox.question(
+            self, ui_language.tr("Temporary RAM Read"), ui_language.tr("Keep ignition ON and the engine STOPPED.\n\n"
+            "This read temporarily suspends normal ECU operation and restarts the ECU "
+            "when the read finishes.\n\nStart the read?"),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
+
+    def _confirm_ms41_read_route(self, route):
+        return route != "softbsl" or self._softbsl_entry_mode() == "retained" or self._confirm_ram_read()
 
     def _on_read(self, mode: str):
         if self._is_ms42_ms43():
             return self._ms42_ms43_read(mode)
         if not self._ds2 and not self._calguard_boot_session_active():
-            QMessageBox.warning(self, "Not Connected", "Connect to the ECU first.")
+            QMessageBox.warning(self, ui_language.tr("Not Connected"), ui_language.tr("Connect to the ECU first."))
             return
         is_full = (mode == "full")
         label = "Full ROM (256 KB)" if is_full else "Tune (24 KB)"
         expected_size = MS41ECU.FULL_ROM_SIZE if is_full else MS41ECU.TUNE_SIZE
 
         transfer_route = self._auto_transfer_route()
+        if not self._confirm_ms41_read_route(transfer_route):
+            return
         chip_family = self._fast_chip_family() if transfer_route == "softbsl" else None
         entry_mode = self._softbsl_entry_mode()
 
@@ -3896,8 +3958,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                         log_fn, progress_fn)
                 elif transfer_route == "native_ds2":
                     log_fn(
-                        f"Using stock native DS2: direct 9600 → {transfer_rates.get_high_baud()} with whole-read "
-                        "9600 fallback.", "ok")
+                        OperatorText('Using stock native DS2: direct 9600 → {0} with whole-read 9600 fallback.', transfer_rates.get_high_baud()), "ok")
                     data = self._native_fast_read_with_fallback(
                         "full", log_fn, progress_fn)
                 else:
@@ -3913,8 +3974,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                         log_fn, progress_fn)
                 elif transfer_route == "native_ds2":
                     log_fn(
-                        f"Using stock native DS2: direct 9600 → {transfer_rates.get_high_baud()} with whole-read "
-                        "9600 fallback.", "ok")
+                        OperatorText('Using stock native DS2: direct 9600 → {0} with whole-read 9600 fallback.', transfer_rates.get_high_baud()), "ok")
                     data = self._native_fast_read_with_fallback(
                         "tune", log_fn, progress_fn)
                 else:
@@ -3932,13 +3992,15 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                     else "info"
                 )
                 log_fn(d, level)
-            log_fn(f"Read and validated {len(data):,} bytes; saving automatically to Bins.")
+            log_fn(OperatorText('Read and validated {0} bytes; saving automatically to Bins.', f'{len(data):,}'))
             return data
 
         def on_read_success(data):
             try:
                 if is_full:
-                    entry = self._record_full_ecu_read(data, source="ECU read")
+                    via_ram = transfer_route == "softbsl" or entry_mode == "retained"
+                    source = "ECU read (raw Soft-BSL RAM)" if via_ram else "ECU read (stock DS2)"
+                    entry = self._record_full_ecu_read(data, source=source)
                     if self._calguard_boot_session_active():
                         self._set_calguard_boot_buttons_enabled()
                 else:
@@ -3949,7 +4011,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             except Exception as error:
                 self._save_unarchived_read(data, f"ms41_{mode}.bin", error)
                 return
-            self._log(f"{label} read complete: {entry.path}", "ok")
+            self._log(OperatorText('{0} read complete: {1}', label, entry.path), "ok")
             self._offer_additional_read_copy(data, entry, label)
 
         self._run_task(task, on_success=on_read_success)
@@ -3961,9 +4023,9 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if self._ds2:
             if self._ecu_variant is None:
                 QMessageBox.information(
-                    self, "ECU Profile Required",
-                    "The exact MS41 family must be resolved before clearing adaptations "
-                    "because MS41.0 uses a different factory telegram.",
+                    self, ui_language.tr("ECU Profile Required"),
+                    ui_language.tr("The exact MS41 family must be resolved before clearing adaptations "
+                    "because MS41.0 uses a different factory telegram."),
                 )
                 return
             from PyQt5.QtWidgets import QInputDialog
@@ -3972,8 +4034,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 "Lambda / fuel trim adaptation", "Throttle adaptation",
             ]
             choice, ok = QInputDialog.getItem(
-                self, "Clear Adaptations",
-                "Select which adaptation to clear:", choices, 0, False
+                self, ui_language.tr("Clear Adaptations"),
+                ui_language.tr("Select which adaptation to clear:"), choices, 0, False
             )
             if not ok:
                 return
@@ -3991,9 +4053,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             sub1, sub2 = sub_map[choice]
 
             ans = QMessageBox.question(
-                self, "Confirm Clear Adaptations",
-                f"Clear '{choice}' from ECU memory?\n\n"
-                "The ECU will re-learn on the next drive cycle.\n\nProceed?",
+                self, ui_language.tr("Confirm Clear Adaptations"),
+                ui_language.tr("Clear '{0}' from ECU memory?\n\nThe ECU will re-learn on the next drive cycle.\n\nProceed?", choice),
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
             )
             if ans != QMessageBox.Yes:
@@ -4001,7 +4062,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
             def task(log_fn, progress_fn):
                 suffix = f" {sub2:02X}" if sub2 is not None else ""
-                log_fn(f"Clearing '{choice}' (DS2 0x43 sub={sub1:02X}{suffix})…")
+                log_fn(OperatorText("Clearing '{0}' (DS2 0x43 sub={1}{2})…", choice, f'{sub1:02X}', suffix))
                 self._ds2.clear_adaptations(sub1, sub2)
                 try:
                     return read_adaptations(self._ds2, self._ecu_id), None
@@ -4028,26 +4089,24 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             self._run_state_changing_task(task, on_success=done)
             return
 
-        QMessageBox.information(self, "Not Connected",
-            "Connect to the ECU over DS2 first.")
+        QMessageBox.information(self, ui_language.tr("Not Connected"),
+            ui_language.tr("Connect to the ECU over DS2 first."))
 
     def _on_write(self, mode: str):
         if self._is_ms42_ms43():
             return self._ms42_ms43_choose_write(mode)
-        label   = "Full ROM (256KB)" if mode == "full" else "Tune (24KB)"
+        label   = "Full ROM (256 KB)" if mode == "full" else "Tune (24 KB) or full ROM (256 KB)"
         path, _ = QFileDialog.getOpenFileName(
-            self, f"Open {label} for writing", "", "Binary Files (*.bin);;All Files (*)"
+            self, ui_language.tr('Open {0} for writing', label), "", ui_language.file_filters("Binary Files (*.bin);;All Files (*)")
         )
         if not path:
             return
 
-        expected = MS41ECU.FULL_ROM_SIZE if mode == "full" else MS41ECU.TUNE_SIZE
+        allowed = (MS41ECU.FULL_ROM_SIZE,) if mode == "full" else (MS41ECU.TUNE_SIZE, MS41ECU.FULL_ROM_SIZE)
         size     = os.path.getsize(path)
-        if size != expected:
-            QMessageBox.critical(self, "Size Mismatch",
-                f"Expected {expected:,} bytes, got {size:,} bytes.\n\n"
-                f"Ensure you are loading a "
-                f"{'full 256 KB ROM' if mode == 'full' else '24 KB tune region'} file.")
+        if size not in allowed:
+            QMessageBox.critical(self, ui_language.tr("Size Mismatch"),
+                ui_language.tr('Expected {0}, got {1} bytes.', label, f'{size:,}'))
             return
 
         with open(path, "rb") as f:
@@ -4062,16 +4121,15 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             else:
                 self._ds2_write_tune(data, os.path.basename(path))
         else:
-            QMessageBox.information(self, "Not Connected",
-                "Connect to the ECU over DS2 first.")
+            QMessageBox.information(self, ui_language.tr("Not Connected"),
+                ui_language.tr("Connect to the ECU over DS2 first."))
 
     def _check_ms41_flash_image(self, data):
         for value, description in ((0xFF, "0xFF"), (0, "zero")):
             ratio = data.count(value) / len(data)
             if ratio > 0.95:
-                QMessageBox.critical(self, "Invalid File",
-                    f"This file is {ratio:.0%} {description} bytes and is not a valid ROM.\n\n"
-                    "Flash aborted.")
+                QMessageBox.critical(self, ui_language.tr("Invalid File"),
+                    ui_language.tr('This file is {0} {1} bytes and is not a valid ROM.\n\nFlash aborted.', f'{ratio:.0%}', description))
                 return False
         return True
 
@@ -4101,7 +4159,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         """Hand this editor result to the connected family's normal Flash writer."""
         reason = self._edited_image_flash_reason(image, family, original=original)
         if reason:
-            QMessageBox.information(self, "Flash Unavailable", reason)
+            QMessageBox.information(self, ui_language.tr("Flash Unavailable"), ui_language.tr(reason))
             return
         if family != "MS41":
             mode = "full" if len(image) == ms42_ms43_image.FULL_SIZE else "tune"
@@ -4119,13 +4177,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
         Raises DS2Error on any mismatch (→ surfaces via the task's on_failure).
 
-        kind='tune' compares the full 24 KB (that IS the written region).
-
-        kind='full' compares ONLY the DS2 regions the write actually touches —
-        program-low 0x2000-0x6000, tune 0x10000-0x16000, program-high
-        0x20000-0x40000 — exactly as the factory tool does.  The boot block and
-        the gaps (0x6000-0xFFFF, 0x16000-0x1FFFF) are deliberately left as-is by
-        the write, so comparing them here would raise spurious failures.
+        A tune compares the 24 KB input. A full write compares both program
+        windows and the entire 64 KB tune sector, including erased FF bytes.
         """
         log_fn("Verifying — reading back and comparing byte-for-byte…")
         if kind == "full":
@@ -4133,21 +4186,15 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             if len(rb) != len(image):
                 raise DS2Error(
                     f"Verify FAILED: read back {len(rb)} bytes, expected {len(image)}")
-            # Compare in DS2 (chip) coordinates over the written windows only.
-            BLK = 0x4000
-            def _to_ds2(buf):
-                out = bytearray(len(buf))
-                for blk in range(len(buf) // BLK):
-                    out[(blk ^ 1) * BLK:((blk ^ 1) + 1) * BLK] = buf[blk * BLK:(blk + 1) * BLK]
-                return out
-            exp, got = _to_ds2(image), _to_ds2(rb)
-            windows = ((0x002000, 0x006000), (0x010000, 0x016000), (0x020000, 0x040000))
-            diffs = [a for lo, hi in windows for a in range(lo, hi) if exp[a] != got[a]]
-            if diffs:
-                f = diffs[0]
+            from ds2_fast_plans import legacy_full_write_mismatches
+            mismatches = legacy_full_write_mismatches(image, rb)
+            first = next(mismatches, None)
+            if first is not None:
+                address, expected, actual = first
+                count = 1 + sum(1 for _ in mismatches)
                 raise DS2Error(
-                    f"Verify FAILED: {len(diffs)} byte(s) differ in the written regions — "
-                    f"first at DS2 0x{f:06X} (wrote 0x{exp[f]:02X}, read 0x{got[f]:02X}).")
+                    f"Verify FAILED: {count} byte(s) differ in the written regions — "
+                    f"first at DS2 0x{address:06X} (wrote 0x{expected:02X}, read 0x{actual:02X}).")
             log_fn("Verify OK — program + tune regions read back byte-for-byte.", "ok")
             return
 
@@ -4161,17 +4208,14 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             raise DS2Error(
                 f"Verify FAILED: {len(diffs)} byte(s) differ after write — first at "
                 f"0x{f:05X} (wrote 0x{image[f]:02X}, read 0x{rb[f]:02X}).")
-        log_fn(f"Verify OK — {len(image)//1024} KB read back byte-for-byte.", "ok")
+        log_fn(OperatorText('Verify OK — {0} KB read back byte-for-byte.', len(image) // 1024), "ok")
 
     def _show_flash_complete(self, title: str, message: str):
         """Shared post-success instruction for every Flash-tab write route."""
         QMessageBox.information(
             self,
-            title,
-            f"{message}\n\n"
-            "Turn ignition OFF.\n"
-            "Wait at least 10 seconds.\n"
-            "Turn ignition ON.",
+            ui_language.tr(title),
+            ui_language.tr('{0}\n\nTurn ignition OFF.\nWait at least 10 seconds.\nTurn ignition ON.', message),
         )
 
     def _prewrite_battery_notice(self):
@@ -4187,23 +4231,17 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 raise DS2Error("application diagnostics are not active")
             voltage = self._ds2.read_battery_voltage()
         except Exception as error:
-            self._log(f"Pre-write {label.lower()} unavailable: {error}", "warn")
-            return (
-                f"{label}: unavailable — confirm stable battery support. "
-                "Programming remains available."
-            )
-        if voltage < LOW_BATTERY_WARNING_V:
-            self._log(
-                f"Pre-write {label.lower()} LOW: {voltage:.2f} V "
-                f"(< {LOW_BATTERY_WARNING_V:.1f} V).",
-                "warn",
-            )
-            return (
-                f"{label}: {voltage:.2f} V — LOW\n"
-                "Use a stable battery support supply. This warning does not block programming."
-            )
-        self._log(f"Pre-write {label.lower()}: {voltage:.2f} V.", "info")
-        return f"{label}: {voltage:.2f} V"
+            self._log(OperatorText('Pre-write {0} unavailable: {1}', label.lower(), error), "warn")
+            voltage = None
+        else:
+            if voltage < LOW_BATTERY_WARNING_V:
+                self._log(
+                    OperatorText('Pre-write {0} LOW: {1} V (< {2} V).', label.lower(), f'{voltage:.2f}', f'{LOW_BATTERY_WARNING_V:.1f}'),
+                    "warn",
+                )
+            else:
+                self._log(OperatorText('Pre-write {0}: {1} V.', label.lower(), f'{voltage:.2f}'), "info")
+        return ecu_info.prewrite_voltage_notice(getattr(self._ds2, "family", None), voltage)
 
     def _finish_flash_success(self, title: str, message: str):
         """Persist the terminal success result before opening the modal instructions."""
@@ -4216,6 +4254,11 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             return self._ms42_ms43_write(data, filename, "tune")
         if self._task_busy:
             return
+        if len(data) == MS41ECU.FULL_ROM_SIZE:
+            data = MS41ECU.tune_from_full(data)
+            if not self._check_ms41_flash_image(data):
+                return
+            self._log("Using only the 24 KiB calibration from the selected full ROM.")
         image = bytearray(data)
 
         retained_recovery = self._softbsl_entry_mode() == "retained"
@@ -4224,7 +4267,6 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
         # ── Program / calibration compatibility guard ────────────────────────
         # A partial calibration that does not match the live program can brick the ECU.
-        from ms41 import MS41ECU
         file_variant = MS41ECU.detect_variant(image)      # cal-region identity of the tune file
         raw_file_compatibility_id = MS41ECU.read_calibration_compatibility_id(image)
         # Prefer the program-confirmed variant (set after a full ROM read); fall back
@@ -4276,7 +4318,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 coding_family = self._live_coding_family()
                 prepared = MS41ECU.graft_coding_family(image, coding_family)
             except Exception as error:
-                self._log(f"Tune compatibility preparation failed: {error}", "error")
+                self._log(OperatorText('Tune compatibility preparation failed: {0}', error), "error")
                 confirmed_mismatch = (
                     "The connected ECU coding family could not be read safely, so "
                     "tune compatibility cannot be confirmed.")
@@ -4285,8 +4327,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 image = prepared
                 if family_changed:
                     self._log(
-                        "Calibration coding family normalized to live boot family "
-                        f"{coding_family.decode('ascii')}.",
+                        OperatorText('Calibration coding family normalized to live boot family {0}.', coding_family.decode('ascii')),
                         "warn",
                     )
                 if self.chk_correct_cksum.isChecked() or family_changed:
@@ -4299,10 +4340,10 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 for d in cs_details:
                     self._log(d)
                 if not ok:
-                    ans = QMessageBox.warning(self, "Checksum Not Valid",
-                        "The tune file checksum is not valid after correction.\n\n"
+                    ans = QMessageBox.warning(self, ui_language.tr("Checksum Not Valid"),
+                        ui_language.tr("The tune file checksum is not valid after correction.\n\n"
                         "Flashing a tune with a bad checksum may prevent the ECU from booting.\n\n"
-                        "Proceed anyway?",
+                        "Proceed anyway?"),
                         QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
                     if ans != QMessageBox.Yes:
                         self._log("DS2 write cancelled — checksum not valid.", "warn")
@@ -4324,17 +4365,14 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                               "cannot confirm this tune belongs to the connected ECU.")
 
         if confirmed_mismatch:
-            QMessageBox.critical(self, "Tune / ECU Mismatch — Flash Blocked",
-                f"{confirmed_mismatch}\n\n"
-                "A calibration from the wrong MS41 variant can leave the ECU unbootable "
-                "and require recovery.\n\n"
-                "Flash blocked. Load a tune file that matches the connected ECU program.")
-            self._log(f"Tune write BLOCKED — {confirmed_mismatch.splitlines()[0]}", "error")
+            QMessageBox.critical(self, ui_language.tr("Tune / ECU Mismatch — Flash Blocked"),
+                ui_language.tr('{0}\n\nA calibration from the wrong MS41 variant can leave the ECU unbootable and require recovery.\n\nFlash blocked. Load a tune file that matches the connected ECU program.', confirmed_mismatch))
+            self._log(OperatorText('Tune write BLOCKED — {0}', confirmed_mismatch.splitlines()[0]), "error")
             return
 
         if uncertain_warn:
-            ans = QMessageBox.warning(self, "ECU Variant Uncertain",
-                f"{uncertain_warn}\n\nProceed anyway?",
+            ans = QMessageBox.warning(self, ui_language.tr("ECU Variant Uncertain"),
+                ui_language.tr('{0}\n\nProceed anyway?', uncertain_warn),
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if ans != QMessageBox.Yes:
                 self._log("Tune write cancelled — ECU variant uncertain.", "warn")
@@ -4363,18 +4401,10 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             transport = "DS2 at 9600 baud"
         battery_notice = self._prewrite_battery_notice()
         ans = QMessageBox.question(
-            self, "Confirm Calibration Write",
-            f"Writing the 24 KB calibration/tune partition.\n\n"
-            f"File : {filename}\n\n"
-            f"Transport: {transport}\n"
-            f"Pre-write backup: {'single read' if backup_before_write else 'disabled'}\n"
-            f"Read-back verification: {'enabled' if verify_write else 'disabled'}\n"
-            f"{battery_notice}\n\n"
-            f"• This will ERASE the existing tune sector, then write the new data.\n"
-            f"• Keep ignition ON throughout. Engine must be OFF.\n"
-            f"• Do NOT disconnect the adapter or cut power during write.\n"
-            f"• If interrupted, the ECU may require re-flashing to recover.\n\n"
-            f"Proceed?",
+            self, ui_language.tr("Confirm Calibration Write"),
+            ui_language.tr('Writing the 24 KB calibration/tune partition.\n\nFile : {0}\n\nTransport: {1}\nPre-write backup: {2}\nRead-back verification: {3}\n{4}\n\n• This will ERASE the existing tune sector, then write the new data.\n• Keep ignition ON throughout. Engine must be OFF.\n• Do NOT disconnect the adapter or cut power during write.\n• If interrupted, the ECU may require re-flashing to recover.\n\nProceed?', filename, ui_language.operator_message(transport),
+                           ui_language.tr('full 256 KiB ECU image' if backup_before_write else 'disabled'),
+                           ui_language.tr('enabled' if verify_write else 'disabled'), ui_language.operator_message(battery_notice)),
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         )
         if ans != QMessageBox.Yes:
@@ -4386,11 +4416,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
         def task(log_fn, progress_fn):
             if backup_before_write:
-                log_fn("Optional backup selected: reading the current 24 KB tune once…")
-                backup_data = self._read_image_auto("tune", log_fn, progress_fn)
-                backup_entry_box[0] = self._backup_save_bytes(
-                    bytearray(backup_data), "tune", source="ECU read (pre-write)")
-                log_fn(f"Pre-write backup saved: {backup_entry_box[0].filename}", "ok")
+                backup_entry_box[0] = self._backup_ms41_before_write(log_fn, progress_fn)
             log_fn("Starting partial (24 KB) write sequence…")
             self._write_tune_auto(
                 image_bytes,
@@ -4420,20 +4446,19 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             if backup_entry_box[0] is not None:
                 self._session_backup_read = True
                 self._refresh_backup_table()
-            if isinstance(error_msg, StockWriteNotStarted):
-                self._log(f"Calibration write not started: {error_msg}", "warn")
-                QMessageBox.warning(self, "Calibration Write Not Started", str(error_msg))
+            if (isinstance(error_msg, MS41WriteNotStarted)
+                    or backup_before_write and backup_entry_box[0] is None):
+                self._log(OperatorText('Calibration write not started: {0}', error_msg), "warn")
+                QMessageBox.warning(self, ui_language.tr("Calibration Write Not Started"), ui_language.tr(str(error_msg)))
                 return
-            self._log(f"Calibration write failed: {error_msg}", "error")
+            self._log(OperatorText('Calibration write failed: {0}', error_msg), "error")
             if self._offer_active_flash_recovery(
                     f"The calibration write failed after erase began:\n{error_msg}"):
                 return
             if retained_recovery and not self._calguard_boot_session_active():
                 self._disconnect()
-            QMessageBox.critical(self, "Calibration Write Failed",
-                f"The calibration write failed:\n{error_msg}\n\n"
-                "If the write was interrupted mid-way, the ECU may have a partially "
-                "erased tune sector. Re-flash before cycling ignition.")
+            QMessageBox.critical(self, ui_language.tr("Calibration Write Failed"),
+                ui_language.tr('The calibration write failed:\n{0}\n\nIf the write was interrupted mid-way, the ECU may have a partially erased tune sector. Re-flash before cycling ignition.', error_msg))
 
         self._run_state_changing_task(
             task, on_success=on_success, on_failure=on_failure)
@@ -4448,11 +4473,11 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         ):
             QMessageBox.critical(
                 self,
-                "TOP Full Write Requires Soft-BSL",
-                "A TOP-bank full write cannot use the resident DS2 flash driver because "
+                ui_language.tr("TOP Full Write Requires Soft-BSL"),
+                ui_language.tr("A TOP-bank full write cannot use the resident DS2 flash driver because "
                 "TOP file 0x0000-0xFFFF is one fused 64 KB SA7 erase sector containing "
                 "that running driver. Use Automatic with the installed Soft-BSL RAM agent. "
-                "Tune-only writes remain available over DS2.",
+                "Tune-only writes remain available over DS2."),
             )
             self._log(
                 "Full write blocked before erase — TOP geometry requires Soft-BSL.",
@@ -4508,13 +4533,9 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         # (e.g. MS41.1 program + MS41.3 cal).  These will brick the ECU.
         hybrid_err = MS41ECU.check_hybrid(image)
         if hybrid_err:
-            QMessageBox.critical(self, "Hybrid ROM — Flash Blocked",
-                "This ROM image contains mismatched program and calibration data:\n\n"
-                f"  {hybrid_err}\n\n"
-                "Flashing a hybrid ROM will brick the ECU.  The flash has been blocked.\n\n"
-                "Use a ROM where program and calibration were prepared from the "
-                "same MS41 variant, or a factory stock image.")
-            self._log(f"Full write BLOCKED — hybrid ROM detected: {hybrid_err}", "error")
+            QMessageBox.critical(self, ui_language.tr("Hybrid ROM — Flash Blocked"),
+                ui_language.tr('This ROM image contains mismatched program and calibration data:\n\n  {0}\n\nFlashing a hybrid ROM will brick the ECU.  The flash has been blocked.\n\nUse a ROM where program and calibration were prepared from the same MS41 variant, or a factory stock image.', hybrid_err))
+            self._log(OperatorText('Full write BLOCKED — hybrid ROM detected: {0}', hybrid_err), "error")
             return
 
         # Resolve the transfer/boot policy before the conversion warning. DS2 and ordinary
@@ -4533,7 +4554,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if archived_prewrite_image is not None:
             backup_description = "reused full read (already archived in Bins)"
         elif backup_before_write:
-            backup_description = "single read"
+            backup_description = "full 256 KiB ECU image"
         else:
             backup_description = "disabled"
         boot_checkbox_requested = bool(
@@ -4544,10 +4565,10 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         file_half = softbsl_service.marker(image)
         if top_full and require_boot_write and not boot_checkbox_requested:
             QMessageBox.critical(
-                self, "Write Boot Required for This Edit",
-                "This operation explicitly changes boot-region bytes. Enable Write Boot "
+                self, ui_language.tr("Write Boot Required for This Edit"),
+                ui_language.tr("This operation explicitly changes boot-region bytes. Enable Write Boot "
                 "to apply those changes. With Write Boot off, TOP keeps its current boot "
-                "region and those edits would not be applied.")
+                "region and those edits would not be applied."))
             return
         cached_full = getattr(self, "_last_full_read", None)
         if (not top_full and cached_full is not None
@@ -4555,12 +4576,12 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             require_boot_write = True
         if require_boot_write and (not fast_route or (recovery_direct and not top_full)):
             QMessageBox.critical(
-                self, "Soft-BSL Boot Write Required",
-                "This operation changes bytes inside the ECU's boot/parameter region "
+                self, ui_language.tr("Soft-BSL Boot Write Required"),
+                ui_language.tr("This operation changes bytes inside the ECU's boot/parameter region "
                 "(file 0x4000-0x5FFF). DS2 cannot write that region.\n\n"
                 "Use Automatic mode with a detected Soft-BSL installation and an FTDI "
                 "D2XX-capable adapter, then retry. "
-                "Hardware BSL remains the recovery alternative.")
+                "Hardware BSL remains the recovery alternative."))
             self._log("Full write blocked — the requested operation requires an armed "
                       "Soft-BSL boot-region write.", "error")
             return
@@ -4571,9 +4592,9 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         target_half = "T" if top_full else (file_half or "B")
         if top_full and will_write_boot and file_half != "T":
             QMessageBox.critical(
-                self, "TOP Boot Image Required",
-                "Write Boot is enabled on TOP. Select a prepared TOP image, or turn "
-                "Write Boot off to preserve the ECU's current boot region.")
+                self, ui_language.tr("TOP Boot Image Required"),
+                ui_language.tr("Write Boot is enabled on TOP. Select a prepared TOP image, or turn "
+                "Write Boot off to preserve the ECU's current boot region."))
             return
         if not self._check_full_write_transport(image, transfer_route):
             return
@@ -4583,8 +4604,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 softbsl_service.validate_flash_image_family(
                     image, connected_chip_family, write_bootloader=will_write_boot)
         except softbsl_service.FlashFamilyMismatchError as error:
-            QMessageBox.critical(self, "Flash-Chip Family Mismatch", str(error))
-            self._log(f"Full write blocked — {error}", "error")
+            QMessageBox.critical(self, ui_language.tr("Flash-Chip Family Mismatch"), ui_language.operator_message(error))
+            self._log(OperatorText('Full write blocked — {0}', error), "error")
             return
 
         preserve_requested = (
@@ -4599,11 +4620,11 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             identity_source, identity_info = self._identity_graft_source()
             if identity_source is None:
                 QMessageBox.critical(
-                    self, "ECU Identity Preservation Unavailable",
-                    "Preserve ECU identity / AIF history is checked, but no valid live snapshot "
+                    self, ui_language.tr("ECU Identity Preservation Unavailable"),
+                    ui_language.tr("Preserve ECU identity / AIF history is checked, but no valid live snapshot "
                     "is available. Reconnect and retry so the production identity and programming history can be "
                     "read, or explicitly uncheck identity preservation if you intend to write "
-                    "the identity contained in the selected ROM file.")
+                    "the identity contained in the selected ROM file."))
                 self._log("Full write blocked — boot-region identity preservation was requested "
                           "but no valid ECU identity snapshot is available.", "error")
                 return
@@ -4636,10 +4657,10 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 top_warnings.append(
                     f"Variant conversion: {ecu_variant} → {file_variant}. {risk_note}")
         elif file_variant is None:
-            ans = QMessageBox.warning(self, "Unrecognised ROM",
-                "This file is not recognised as a valid MS41 ROM.\n\n"
+            ans = QMessageBox.warning(self, ui_language.tr("Unrecognised ROM"),
+                ui_language.tr("This file is not recognised as a valid MS41 ROM.\n\n"
                 "Flashing an invalid ROM can leave the ECU unbootable and require "
-                "hardware-BSL recovery.\n\nProceed?",
+                "hardware-BSL recovery.\n\nProceed?"),
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if ans != QMessageBox.Yes:
                 return
@@ -4661,24 +4682,14 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 boot_note = "The ECU's existing boot/parameter region will be preserved."
 
             title, risk_note = self._conversion_warning_policy()
-            ans = QMessageBox.warning(self, title,
-                f"Connected ECU : {ecu_variant}"
-                f"{f' (program {ecu_program_id})' if ecu_program_id else ''}\n"
-                f"ROM file      : {file_variant}"
-                f"{f' (program {file_program_id})' if file_program_id else ''}\n\n"
-                f"This will convert the ECU from {ecu_variant} to {file_variant}. "
-                "A full ROM flash rewrites both the program code and the calibration, "
-                "so the ECU will boot as a different variant after the write.\n\n"
-                f"{boot_note}\n{identity_note}\n\n"
-                f"{risk_note}\n\n"
-                "Proceed with the conversion?",
+            ans = QMessageBox.warning(self, ui_language.tr(title),
+                ui_language.tr('Connected ECU : {0}{1}\nROM file      : {2}{3}\n\nThis will convert the ECU from {4} to {5}. A full ROM flash rewrites both the program code and the calibration, so the ECU will boot as a different variant after the write.\n\n{6}\n{7}\n\n{8}\n\nProceed with the conversion?', ecu_variant, f' (program {ecu_program_id})' if ecu_program_id else '', file_variant, f' (program {file_program_id})' if file_program_id else '', ecu_variant, file_variant, boot_note, identity_note, risk_note),
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if ans != QMessageBox.Yes:
-                self._log(f"Full write cancelled — conversion {ecu_variant} → "
-                          f"{file_variant} not confirmed.", "warn")
+                self._log(OperatorText('Full write cancelled — conversion {0} → {1} not confirmed.', ecu_variant, file_variant), "warn")
                 return
             self._log(
-                f"Variant conversion confirmed: {ecu_variant} → {file_variant}.",
+                OperatorText('Variant conversion confirmed: {0} → {1}.', ecu_variant, file_variant),
                 "ok",
             )
 
@@ -4692,13 +4703,11 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             except Exception as error:
                 QMessageBox.critical(
                     self,
-                    "Invalid Boot Coding Family",
-                    "The selected image's boot/parameter region does not contain a valid "
-                    "three-digit coding-family value at file 0x5CF4. The boot-region "
-                    f"write was blocked before erase.\n\n{error}",
+                    ui_language.tr("Invalid Boot Coding Family"),
+                    ui_language.tr("The selected image's boot/parameter region does not contain a valid three-digit coding-family value at file 0x5CF4. The boot-region write was blocked before erase.\n\n{0}", error),
                 )
                 self._log(
-                    f"Full write blocked — target boot coding family is invalid: {error}",
+                    OperatorText('Full write blocked — target boot coding family is invalid: {0}', error),
                     "error",
                 )
                 return
@@ -4723,29 +4732,24 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             except Exception as error:
                 QMessageBox.critical(
                     self,
-                    "Coding Family Unavailable",
-                    "The connected ECU's three-byte coding-family value could not be "
-                    "read. It is required because this write preserves the existing "
-                    "boot/parameter region. Nothing was erased.\n\n"
-                    f"{error}",
+                    ui_language.tr("Coding Family Unavailable"),
+                    ui_language.tr("The connected ECU's three-byte coding-family value could not be read. It is required because this write preserves the existing boot/parameter region. Nothing was erased.\n\n{0}", error),
                 )
                 self._log(
-                    f"Full write blocked — coding-family graft failed: {error}",
+                    OperatorText('Full write blocked — coding-family graft failed: {0}', error),
                     "error",
                 )
                 return
             family_changed = prepared != image
             image = prepared
             self._log(
-                "Boot-preserving coding family grafted from live DS2 0x1CF4: "
-                f"{coding_family.decode('ascii')}.",
+                OperatorText('Boot-preserving coding family grafted from live DS2 0x1CF4: {0}.', coding_family.decode('ascii')),
                 "ok",
             )
 
         if preserve_boot_identity and not top_full:
             image = identity.graft_identity(image, identity_source)
-            self._log(f"Identity and AIF history grafted from the connected ECU "
-                      f"(serial {identity_info.serial or '?'}).", "ok")
+            self._log(OperatorText('Identity and AIF history grafted from the connected ECU (serial {0}).', identity_info.serial or '?'), "ok")
 
         if self.chk_correct_cksum.isChecked() or family_changed:
             image, cdet = correct_checksums(image)
@@ -4760,10 +4764,10 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         elif not ok:
             ans = QMessageBox.warning(
                 self,
-                "Checksum Not Valid",
-                "The ROM image checksum is not valid after correction.\n\n"
+                ui_language.tr("Checksum Not Valid"),
+                ui_language.tr("The ROM image checksum is not valid after correction.\n\n"
                 "Flashing a ROM with a bad checksum may prevent the ECU from booting.\n\n"
-                "Proceed anyway?",
+                "Proceed anyway?"),
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No,
             )
@@ -4775,12 +4779,11 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if hybrid_err:
             QMessageBox.critical(
                 self,
-                "Hybrid ROM — Flash Blocked",
-                "The prepared conversion image became internally inconsistent:\n\n"
-                f"  {hybrid_err}\n\nNothing was erased.",
+                ui_language.tr("Hybrid ROM — Flash Blocked"),
+                ui_language.tr('The prepared conversion image became internally inconsistent:\n\n  {0}\n\nNothing was erased.', hybrid_err),
             )
             self._log(
-                f"Full write blocked — prepared conversion is hybrid: {hybrid_err}",
+                OperatorText('Full write blocked — prepared conversion is hybrid: {0}', hybrid_err),
                 "error",
             )
             return
@@ -4798,7 +4801,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             if cached_full is not None:                          # authoritative, free (a slice)
                 blk = self._boot_region_flash_block(image, cached_full)
                 if blk:
-                    QMessageBox.critical(self, "Boot-Region Patch — Flash Blocked", blk)
+                    QMessageBox.critical(self, ui_language.tr("Boot-Region Patch — Flash Blocked"), ui_language.tr(blk))
                     self._log("Full write blocked — image changes boot-region bytes the ECU lacks "
                               "(from the cached full read).", "error")
                     return
@@ -4813,8 +4816,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         elif will_write_boot:
             warning = self._bootloader_write_file_warning(image)
             if warning and QMessageBox.warning(
-                    self, "Boot-Region Write — File Check",
-                    f"{warning}\n\nProceed anyway?",
+                    self, ui_language.tr("Boot-Region Write — File Check"),
+                    ui_language.tr('{0}\n\nProceed anyway?', warning),
                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                 self._log("Full ROM write cancelled — boot-region file check declined.", "warn")
                 return
@@ -4828,9 +4831,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 "Changes to other bytes in this sector also require rewriting boot"
                 if target_half == "T" else "the ECU's boot/parameter region")
             text, ok = QInputDialog.getText(
-                self, "BRICK-CLASS — Boot-Region Write",
-                f"This will overwrite {boot_scope} via the RAM-resident Soft-BSL "
-                f"agent. {recovery_text}\n\nType  WRITE BOOT  to proceed:")
+                self, ui_language.tr("BRICK-CLASS — Boot-Region Write"),
+                ui_language.tr('This will overwrite {0} via the RAM-resident Soft-BSL agent. {1}\n\nType  WRITE BOOT  to proceed:', ui_language.tr(boot_scope), ui_language.tr(recovery_text)))
             if not ok or text.strip() != "WRITE BOOT":
                 self._log("Full ROM write cancelled — boot-region confirmation declined.", "warn")
                 return
@@ -4879,26 +4881,23 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             if top_warnings:
                 top_note += "\n\n".join(top_warnings) + "\n\n"
         battery_notice = self._prewrite_battery_notice()
-        confirmation = (
-            f"Writing a full 256 KB ROM image.\n\n"
-            f"File    : {filename}\n"
-            f"Variant : {file_variant or 'Unknown'}\n\n"
-            f"Transport: {transport}\n"
-            f"Pre-write backup: {backup_description}\n"
-            f"Read-back verification: {'enabled' if verify_write else 'disabled'}\n"
-            f"Boot/parameter region - {boot_region}: {boot_action}.\n"
-            f"{battery_notice}\n\n"
-            f"Identity: {identity_action}.\n\n"
-            f"{top_note}"
-            f"• Program and calibration sectors will be erased and rewritten.\n"
-            f"• Keep ignition ON throughout. Engine must be OFF.\n"
-            f"• Do NOT disconnect the adapter or cut power during write.\n"
-            "\n"
-            f"Proceed?")
+        confirmation = ui_language.tr(
+            "Writing a full 256 KB ROM image.\n\n"
+            "File    : {0}\nVariant : {1}\n\nTransport: {2}\n"
+            "Pre-write backup: {3}\nRead-back verification: {4}\n"
+            "Boot/parameter region - {5}: {6}.\n{7}\n\nIdentity: {8}.\n\n{9}"
+            "• Program and calibration sectors will be erased and rewritten.\n"
+            "• Keep ignition ON throughout. Engine must be OFF.\n"
+            "• Do NOT disconnect the adapter or cut power during write.\n\nProceed?",
+            filename, file_variant or ui_language.tr("Unknown"), ui_language.operator_message(transport),
+            ui_language.tr(backup_description), ui_language.tr("enabled" if verify_write else "disabled"),
+            ui_language.tr(boot_region), ui_language.tr(boot_action), ui_language.operator_message(battery_notice),
+            ui_language.tr(identity_action), ui_language.operator_message(top_note),
+        )
         if live_config:
             ans = self._confirm_edited_write("Confirm Full ROM Write", confirmation, image, filename)
         else:
-            ans = QMessageBox.question(self, "Confirm Full ROM Write", confirmation,
+            ans = QMessageBox.question(self, ui_language.tr("Confirm Full ROM Write"), confirmation,
                                        QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if ans != QMessageBox.Yes:
             return
@@ -4921,8 +4920,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             if gate_needs_live_read:
                 ranges = patch_service.boot_patch_read_ranges(image_bytes)
                 total = sum(hi - lo for lo, hi in ranges)
-                log_fn(f"Boot-region gate: reading {total} required patch bytes "
-                       f"across {len(ranges)} sparse range(s) before erase…")
+                log_fn(OperatorText('Boot-region gate: reading {0} required patch bytes across {1} sparse range(s) before erase…', total, len(ranges)))
                 try:
                     # BOTTOM reads only the required patch edits. Each range stays
                     # within one 16 KB XOR-mapped block; read_memory_range caps frames.
@@ -4955,11 +4953,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                     "Using the unmodified full ECU read already archived in Bins as the "
                     "pre-write recovery image; no duplicate backup read is needed.", "ok")
             elif backup_before_write:
-                log_fn("Optional backup selected: reading the current full ROM once…")
-                backup_data = self._read_image_auto("full", log_fn, progress_fn)
-                backup_entry_box[0] = self._backup_save_bytes(
-                    bytearray(backup_data), "full", source="ECU read (pre-write)")
-                log_fn(f"Pre-write backup saved: {backup_entry_box[0].filename}", "ok")
+                backup_entry_box[0] = self._backup_ms41_before_write(log_fn, progress_fn)
             log_fn("Starting full ROM write sequence…")
             if fast_route:
                 if retained_recovery:
@@ -4994,8 +4988,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                         restore_after_success=False)
             elif native_route:
                 log_fn(
-                    f"Using stock native DS2 with direct {transfer_rates.get_high_baud()} entry and a short "
-                    "high-rate stability check.", "ok")
+                    OperatorText('Using stock native DS2 with direct {0} entry and a short high-rate stability check.', transfer_rates.get_high_baud()), "ok")
                 self._native_fast_write_with_fallback(
                     "full",
                     image_bytes,
@@ -5025,8 +5018,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                     return
                 # reason set = the SA1 read failed (fail-safe block); reason None = the read
                 # succeeded and the bytes are genuinely absent, so no "couldn't read" caveat.
-                QMessageBox.critical(self, "Boot-Region Patch — Flash Blocked",
-                                     self._boot_block_message(msg.ids, no_evidence=False, reason=msg.reason))
+                QMessageBox.critical(self, ui_language.tr("Boot-Region Patch — Flash Blocked"),
+                                     ui_language.tr(self._boot_block_message(msg.ids, no_evidence=False, reason=msg.reason)))
                 self._log("Full write blocked — required boot-region bytes are absent (confirmed by "
                           "a live sparse read); nothing was erased or written.", "error")
                 return
@@ -5043,9 +5036,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             if softbsl_missing_after_write:
                 missing_text = ", ".join(softbsl_missing_after_write)
                 self._log(
-                    "The written image no longer contains a complete Soft-BSL entry "
-                    f"path ({missing_text}). Disconnected so the next connection "
-                    "detects the ECU's actual transfer route.", "warn")
+                    OperatorText("The written image no longer contains a complete Soft-BSL entry path ({0}). Disconnected so the next connection detects the ECU's actual transfer route.", missing_text), "warn")
             # Every full write can change program identity and the next entry path.
             # A fresh Connect must detect the firmware that is now installed.
             self._disconnect()
@@ -5054,20 +5045,20 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             if backup_entry_box[0] is not None:
                 self._session_backup_read = True
                 self._refresh_backup_table()
-            if isinstance(error_msg, StockWriteNotStarted):
-                self._log(f"Full ROM write not started: {error_msg}", "warn")
-                QMessageBox.warning(self, "Full ROM Write Not Started", str(error_msg))
+            if (isinstance(error_msg, MS41WriteNotStarted)
+                    or backup_before_write and archived_prewrite_image is None
+                    and backup_entry_box[0] is None):
+                self._log(OperatorText('Full ROM write not started: {0}', error_msg), "warn")
+                QMessageBox.warning(self, ui_language.tr("Full ROM Write Not Started"), ui_language.tr(str(error_msg)))
                 return
-            self._log(f"Full ROM write failed: {error_msg}", "error")
+            self._log(OperatorText('Full ROM write failed: {0}', error_msg), "error")
             if self._offer_active_flash_recovery(
                     f"The full write failed after erase began:\n{error_msg}"):
                 return
             if retained_recovery and not self._calguard_boot_session_active():
                 self._disconnect()
-            QMessageBox.critical(self, "Full ROM Write Failed",
-                f"The full ROM write failed:\n{error_msg}\n\n"
-                "If write was interrupted mid-way the ECU may be in a partially "
-                "erased state. Review the log and recover or re-flash before cycling ignition.")
+            QMessageBox.critical(self, ui_language.tr("Full ROM Write Failed"),
+                ui_language.tr('The full ROM write failed:\n{0}\n\nIf write was interrupted mid-way the ECU may be in a partially erased state. Review the log and recover or re-flash before cycling ignition.', error_msg))
 
         self._run_state_changing_task(
             task, on_success=on_success, on_failure=on_failure)
@@ -5092,49 +5083,46 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         ctrl = QHBoxLayout()
         ctrl.setSpacing(max(4, self.fontMetrics().horizontalAdvance(" ")))
         group_gap = self.fontMetrics().height()
-        self.btn_logger_definition = QPushButton("Logger: Bundled")
+        self.btn_logger_definition = ui_language.caption(QPushButton("Logger: Bundled"))
         logger_menu = QMenu(self.btn_logger_definition)
         logger_menu.setToolTipsVisible(True)
         self.act_logger_definition = logger_menu.addAction("")
         self.act_logger_definition.setEnabled(False)
         logger_menu.addSeparator()
-        self.btn_logger_import = logger_menu.addAction("Import XML…", self._on_import_logger_definition)
-        self.btn_logger_reset = logger_menu.addAction("Use Bundled", self._on_reset_logger_definition)
+        self.btn_logger_import = ui_language.menu_action(logger_menu, "Import XML…", self._on_import_logger_definition)
+        self.btn_logger_reset = ui_language.menu_action(logger_menu, "Use Bundled", self._on_reset_logger_definition)
         self.btn_logger_definition.setMenu(logger_menu)
         ctrl.addWidget(self.btn_logger_definition)
-        self.btn_live_open_log = QPushButton("Open CSV…")
+        self.btn_live_open_log = ui_language.caption(QPushButton("Open CSV…"))
         self.btn_live_open_log.clicked.connect(self._on_open_live_log)
         ctrl.addWidget(self.btn_live_open_log)
         ctrl.addSpacing(group_gap)
-        ctrl.addWidget(QLabel("Interval:"))
+        ctrl.addWidget(ui_language.caption(QLabel("Interval:")))
         self.spin_interval = ConfigSpinBox()
         self.spin_interval.setRange(0, 5000)
         self.spin_interval.setSingleStep(100)
         self.spin_interval.setValue(self._live_settings().value("live/interval_ms", 0, type=int))
-        self.spin_interval.setSpecialValueText("Maximum rate")
+        ui_language.bind(self.spin_interval, "specialValueText", "Maximum rate")
         self.spin_interval.setSuffix(" ms")
         self.spin_interval.setMinimumWidth(140)
-        self.spin_interval.setToolTip(
-            "Minimum start-to-start poll period, including acquisition time. "
+        ui_language.bind(self.spin_interval, "toolTip", "Minimum start-to-start poll period, including acquisition time. "
             "Maximum rate adds no artificial delay; USB/ECU response time sets the rate.")
         self.spin_interval.valueChanged.connect(
             lambda value: self._live_settings().setValue("live/interval_ms", value))
         ctrl.addWidget(self.spin_interval)
-        ctrl.addWidget(QLabel("Mode:"))
+        ctrl.addWidget(ui_language.caption(QLabel("Mode:")))
         self.cb_live_mode = ConfigComboBox()
-        self.cb_live_mode.addItem("Auto", "auto")
-        self.cb_live_mode.addItem("Telegram", "telegram")
-        self.cb_live_mode.addItem("Standard DS2", "ds2")
-        self.cb_live_mode.setToolTip(
-            "Auto chooses the smaller read plan for your channels and falls back to standard DS2. "
+        ui_language.choice(self.cb_live_mode, "Auto", "auto")
+        ui_language.choice(self.cb_live_mode, "Telegram", "telegram")
+        ui_language.choice(self.cb_live_mode, "Standard DS2", "ds2")
+        ui_language.bind(self.cb_live_mode, "toolTip", "Auto chooses the smaller read plan for your channels and falls back to standard DS2. "
             "Telegram requires the batch to work. Standard uses grouped RAM reads. "
             "All modes use the selected logger definition.")
         ctrl.addWidget(self.cb_live_mode)
         ctrl.addSpacing(group_gap)
-        self.chk_live_log = QCheckBox("Log to CSV")
+        self.chk_live_log = ui_language.caption(QCheckBox("Log to CSV"))
         self.chk_live_log.setChecked(True)
-        self.chk_live_log.setToolTip(
-            "Record every completed sample to logs/. Graphs also work with logging off.")
+        ui_language.bind(self.chk_live_log, "toolTip", "Record every completed sample to logs/. Graphs also work with logging off.")
         ctrl.addWidget(self.chk_live_log)
         ctrl.addSpacing(group_gap)
         ctrl.addStretch(1)
@@ -5155,12 +5143,11 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             lambda value: self._live_settings().setValue("live/instrument_size", value))
         self.live_view.selection_buttons[1].clicked.connect(
             lambda: self._on_live_selection_changed(clear_all=True))
-        self.live_view.channels.setToolTip(
-            "Select channels to read, log and display. Your selection is remembered for this "
+        ui_language.bind(self.live_view.channels, "toolTip", "Select channels to read, log and display. Your selection is remembered for this "
             "ECU and logger definition. Stop polling to change channels.")
         lay.addWidget(self.live_view, 1)
 
-        self.tabs.addTab(tab, "  Live Data  ")
+        ui_language.tab(self.tabs, tab, "  Live Data  ")
         self._refresh_logger_definition()
         self._set_live_buttons_enabled(False)
         self._set_roughness_buttons_enabled()
@@ -5182,7 +5169,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         except (OSError, ValueError, RuntimeError) as error:
             self._live_definition_path = None
             self._live_definition_key = None
-            self.btn_logger_definition.setText("Logger: Unavailable")
+            ui_language.bind(self.btn_logger_definition, "text", "Logger: Unavailable")
             definition_info = definition_details = f"Unavailable: {error}"
             self._refresh_live_channels(force=True)
         self.act_logger_definition.setText(self.btn_logger_definition.fontMetrics().elidedText(
@@ -5199,11 +5186,17 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
     def _live_logger_id(self):
         return logger_ecu_id(self._ecu_id, self._ecu_program_variant)
 
+    def _has_live_measurement(self, channel_ids):
+        status_ids = MS413_PROFILE_STATUS_IDS if self._live_logger_id() == "SHINDE1" else ()
+        return any(key not in status_ids for key in channel_ids)
+
     def _refresh_live_channels(self, force=False):
         """Restore favorites by parameter ID; RAM addresses stay definition-owned."""
         if self._poller is not None:
             return
         variant = self._ecu_program_variant or self._ecu_variant or "unknown"
+        if self._is_ms42_ms43():
+            variant = f"{variant}/{self._ecu_cal_id or 'unknown'}"
         context = (f"live/channels/{self._ecu_id}/{variant}/{self._live_definition_key}"
                    if self._ecu_id and self._live_definition_key else None)
         if context == self._live_channel_context and not force:
@@ -5218,20 +5211,20 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             self.live_view.definition_path = path
             self.live_view.family = self._ds2.family
             if path is None:
-                self.btn_logger_definition.setText(f"Logger: {self._ds2.family} BMW")
-                self.btn_logger_definition.setToolTip("Built-in BMW measurement definitions")
-                self.act_logger_definition.setText(f"{self._ds2.family} BMW measurement definitions")
+                ui_language.bind(self.btn_logger_definition, "text", 'Logger: {0} BMW', self._ds2.family)
+                ui_language.bind(self.btn_logger_definition, "toolTip", "Built-in BMW measurement definitions")
+                ui_language.bind(self.act_logger_definition, "text", '{0} BMW measurement definitions', self._ds2.family)
             try:
                 catalog = family_catalog(self._ds2.family, path, self._ecu_cal_id)
             except (OSError, ValueError, RuntimeError) as error:
                 catalog = ()
                 self.lbl_live_status.setText(str(error))
-                self._log(f"Live Data definition unavailable: {error}", "warn")
+                self._log(OperatorText('Live Data definition unavailable: {0}', error), "warn")
         else:
             self.live_view.family = None
             self.live_view.definition_path = self._live_definition_path
             if self._live_definition_key == "bundled":
-                self.btn_logger_definition.setText("Logger: Bundled")
+                ui_language.bind(self.btn_logger_definition, "text", "Logger: Bundled")
                 self.btn_logger_definition.setToolTip(str(self._live_definition_path))
                 self.act_logger_definition.setText(Path(self._live_definition_path).name)
             catalog = (selection_catalog(self._live_logger_id(), self._live_definition_path)
@@ -5252,6 +5245,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
     def _set_live_catalog(self, catalog, clear=False):
         self._live_catalog = tuple(catalog)
+        self.live_view.channel_ids = {name: key for key, name, _unit in self._live_catalog}
         previous = self.live_view.blockSignals(True)
         try:
             rows = [(name, unit) for _key, name, unit in self._live_catalog]
@@ -5296,13 +5290,13 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if self._poller or getattr(self, "_task_busy", False):
             return
         path, _ = QFileDialog.getOpenFileName(
-            self, "Import Logger Definition", "", "XML Files (*.xml)")
+            self, ui_language.tr("Import Logger Definition"), "", ui_language.file_filters("XML Files (*.xml)"))
         if not path:
             return
         try:
             self._logger_registry.import_file(path)
         except (OSError, ValueError, RuntimeError) as error:
-            QMessageBox.warning(self, "Logger Definition Rejected", str(error))
+            QMessageBox.warning(self, ui_language.tr("Logger Definition Rejected"), ui_language.operator_message(error))
             return
         self._refresh_logger_definition()
 
@@ -5312,14 +5306,14 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         try:
             self._logger_registry.reset_to_bundled()
         except (OSError, ValueError, RuntimeError) as error:
-            QMessageBox.warning(self, "Logger Definition Unavailable", str(error))
+            QMessageBox.warning(self, ui_language.tr("Logger Definition Unavailable"), ui_language.operator_message(error))
             return
         self._refresh_logger_definition()
 
     def _on_open_live_log(self):
         from live_data_view import show_log
         path, _ = QFileDialog.getOpenFileName(
-            self, "Open Live Data Log", LOG_DIR, "CSV Logs (*.csv)")
+            self, ui_language.tr("Open Live Data Log"), LOG_DIR, ui_language.file_filters("CSV Logs (*.csv)"))
         if path:
             show_log(self, path)
 
@@ -5346,7 +5340,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                     self._live_logger_id(), self._live_definition_path)}
             valid_ids.update(key for key, _name, _unit in self._live_catalog)
             selected_ids = tuple(key for key in self._live_selected_ids if key in valid_ids)
-            if not any(not key.startswith("BS_PROFILE_") for key in selected_ids):
+            if not self._has_live_measurement(selected_ids):
                 raise ValueError("Select at least one measurement channel.")
             if self.chk_live_log.isChecked():
                 os.makedirs(LOG_DIR, exist_ok=True)
@@ -5370,7 +5364,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             self._live_sample_sequence = 0
             poller.start(log_path=log_path)
         except (OSError, ValueError, RuntimeError) as error:
-            QMessageBox.warning(self, "Cannot Start Live Data", str(error))
+            QMessageBox.warning(self, ui_language.tr("Cannot Start Live Data"), ui_language.operator_message(error))
             return
         self._poller = poller
         self._live_log_basename = os.path.basename(log_path) if log_path else ""
@@ -5381,7 +5375,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self.btn_live_stop.setEnabled(True)
         rate_label = f"{interval_ms} ms" if interval_ms else "maximum rate"
         self.lbl_live_status.setText(f"{self.cb_live_mode.currentText()} · {rate_label}")
-        self._log(f"Live Data started ({self.cb_live_mode.currentText()}, {rate_label})", "ok")
+        self._log(OperatorText('Live Data started ({0}, {1})', self.cb_live_mode.currentText(), rate_label), "ok")
 
     def _append_live_samples(self):
         if self._poller.profile_ready:
@@ -5401,7 +5395,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self._live_sample_sequence = sequence
         self.live_view.append_samples(channels, samples, dropped)
         if dropped:
-            self._log(f"Live Data display missed {dropped} samples; the CSV is unaffected.", "warn")
+            self._log(OperatorText('Live Data display missed {0} samples; the CSV is unaffected.', dropped), "warn")
 
     def _on_live_stop(self):
         was_polling = self._poller is not None
@@ -5422,7 +5416,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self._live_log_basename = ""
         self.lbl_live_status.setText(f"Stopped — Error: {error}" if error else stop_msg)
         if error:
-            self._log(f"Live Data: {error}", "warn")
+            self._log(OperatorText('Live Data: {0}', error), "warn")
         elif was_polling:
             self._log("Live data polling stopped", "info")
 
@@ -5431,7 +5425,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             return
         self._append_live_samples()
         for error in self._poller.pop_errors():
-            self._log(f"Live Data: {error}", "warn")
+            self._log(OperatorText('Live Data: {0}', error), "warn")
         mode = {"telegram": "Telegram", "standard": "Standard DS2"}.get(
             self._poller.acquisition_mode, "Preparing channels")
         file_info = (f" · {self._live_log_basename} [{self._poller.csv_rows:,} rows]"
@@ -5454,7 +5448,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             enabled and self._poller is None and self._roughness_poller is None
             and (self._is_ms42_ms43() or self._live_definition_path is not None)
             and not self._actuator_cleanup_pending and not self._ms42_ms43_link_unavailable()
-            and bool(self.live_view.selected_channels()))
+            and self._has_live_measurement(
+                key for key, _, _ in self._live_catalog if key in self._live_selected_ids))
         self.btn_live_stop.setEnabled(self._poller is not None)
         self._set_actuator_buttons_enabled()
 
@@ -5487,12 +5482,12 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             self._roughness_started_at = time.monotonic()
             poller.start()
         except (ValueError, RuntimeError) as error:
-            QMessageBox.warning(self, "Cylinder Roughness", str(error))
+            QMessageBox.warning(self, ui_language.tr("Cylinder Roughness"), ui_language.operator_message(error))
             return
         self._roughness_poller = poller
         self._roughness_stopping = False
         self.roughness_view.reset()
-        self.lbl_roughness_status.setText("Starting BMW roughness check…")
+        ui_language.bind(self.lbl_roughness_status, "text", "Starting BMW roughness check…")
         self._roughness_timer.start()
         self._set_live_buttons_enabled(True)
         self._set_roughness_buttons_enabled()
@@ -5511,15 +5506,14 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self._roughness_timer.stop()
         if not poller.stop(timeout=0):
             if poller.is_running:
-                self.lbl_roughness_status.setText("Stopping · Ending the BMW roughness session…")
+                ui_language.bind(self.lbl_roughness_status, "text", "Stopping · Ending the BMW roughness session…")
                 self._roughness_timer.start()
             else:
                 self._consume_roughness_readings(poller)
                 for error in poller.pop_errors():
                     self._log(error, "warn")
                 self.roughness_view.set_unavailable()
-                self.lbl_roughness_status.setText(
-                    "ECU Stop unconfirmed · Select Retry Stop before another ECU operation.")
+                ui_language.bind(self.lbl_roughness_status, "text", "ECU Stop unconfirmed · Select Retry Stop before another ECU operation.")
             self._set_roughness_buttons_enabled()
             return False
         self._consume_roughness_readings(poller)
@@ -5555,7 +5549,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             last_error = error
         if not poller.is_running or self._roughness_stopping:
             if self._on_roughness_stop() and last_error:
-                self.lbl_roughness_status.setText(f"Stopped — {last_error}")
+                ui_language.bind(self.lbl_roughness_status, "text", 'Stopped — {0}', last_error)
             return
         reading = poller.latest_reading()
         if reading is not None:
@@ -5567,7 +5561,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             }[reading.state]
             rpm = f" · {reading.rpm:.0f} rpm" if reading.rpm is not None else ""
             elapsed = max(0., reading.timestamp - self._roughness_started_at)
-            self.lbl_roughness_status.setText(f"{state}{rpm} · Last read {elapsed:.1f} s")
+            ui_language.bind(self.lbl_roughness_status, "text", '{0}{1} · Last read {2} s', state, rpm, f'{elapsed:.1f}')
         elif last_error:
             self.roughness_view.set_unavailable()
 
@@ -5586,33 +5580,30 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self.btn_reset_adapt = self._op_btn(
             "Reset Adaptations", "#4a3a00", self._on_reset_adaptations
         )
-        self.btn_reset_adapt.setToolTip(
-            "Clear ECU learned adaptations over DS2 (command 0x43).\n"
+        ui_language.bind(self.btn_reset_adapt, "toolTip", "Clear ECU learned adaptations over DS2 (command 0x43).\n"
             "Choose which adaptation to clear in the next dialog.\n"
-            "The ECU will re-learn on the next drive cycle."
-        )
+            "The ECU will re-learn on the next drive cycle.")
         self.btn_reset_adapt.setMaximumWidth(200)
         self.btn_reset_adapt.setEnabled(False)
         controls.addWidget(self.btn_reset_adapt)
         controls.addStretch()
-        self.lbl_adapt_status = QLabel("Not read")
+        self.lbl_adapt_status = ui_language.caption(QLabel("Not read"))
         self.lbl_adapt_status.setStyleSheet("color:#888; font-style:italic;")
         controls.addWidget(self.lbl_adapt_status)
         lay.addLayout(controls)
 
-        note = QLabel(
+        note = ui_language.caption(QLabel(
             "Reads stored fuel, throttle, and knock adaptations directly from the connected "
-            "ECU. No external definition file is required.")
+            "ECU. No external definition file is required."))
         note.setWordWrap(True)
         note.setStyleSheet("color:#999; padding:2px 4px;")
         lay.addWidget(note)
 
-        fuel_group = QGroupBox("Fuel and Throttle Adaptations")
+        fuel_group = ui_language.caption(QGroupBox("Fuel and Throttle Adaptations"), "title")
         fuel_group.setStyleSheet(_SECTION_GB)
         fuel_layout = QVBoxLayout(fuel_group)
         self.adapt_fuel_table = _CompactTableWidget(3, 4)
-        self.adapt_fuel_table.setHorizontalHeaderLabels(
-            ["Adaptation", "Bank 1", "Bank 2", "Unit"])
+        ui_language.headers(self.adapt_fuel_table, ["Adaptation", "Bank 1", "Bank 2", "Unit"])
         self.adapt_fuel_table.verticalHeader().setVisible(False)
         self.adapt_fuel_table.verticalHeader().setDefaultSectionSize(26)
         self.adapt_fuel_table.setFixedHeight(112)
@@ -5630,14 +5621,16 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 ("Additive Fuel Adaptation (.IdleFT)", "ms"),
                 ("Multiplicative Fuel Adaptation (LTFT)", "%"),
                 ("Throttle Position Adaptation", "%"))):
-            self.adapt_fuel_table.setItem(row, 0, QTableWidgetItem(name))
+            label = QTableWidgetItem(ui_language.tr(name))
+            label.setData(Qt.UserRole + 32, name)
+            self.adapt_fuel_table.setItem(row, 0, label)
             self.adapt_fuel_table.setItem(row, 1, QTableWidgetItem("—"))
             self.adapt_fuel_table.setItem(row, 2, QTableWidgetItem("—"))
             self.adapt_fuel_table.setItem(row, 3, QTableWidgetItem(unit))
         fuel_layout.addWidget(self.adapt_fuel_table)
         lay.addWidget(fuel_group)
 
-        knock_group = QGroupBox("Knock Adaptation (° correction)")
+        knock_group = ui_language.caption(QGroupBox("Knock Adaptation (° correction)"), "title")
         knock_group.setStyleSheet(_SECTION_GB)
         knock_layout = QVBoxLayout(knock_group)
         self.adapt_knock_tabs = QTabWidget()
@@ -5662,12 +5655,12 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                     item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                     table.setItem(row, column, item)
             self._adapt_knock_tables.append(table)
-            self.adapt_knock_tabs.addTab(table, f"Table {index + 1}")
+            ui_language.tab(self.adapt_knock_tabs, table, "Table {0}", index + 1)
         knock_layout.addWidget(self.adapt_knock_tabs)
         lay.addWidget(knock_group, 1)
         self._ms41_adaptation_groups = (fuel_group, knock_group)
         self._ms42_ms43_adapt_values = QTableWidget(0, 3)
-        self._ms42_ms43_adapt_values.setHorizontalHeaderLabels(["Adaptation", "Value", "Unit"])
+        ui_language.headers(self._ms42_ms43_adapt_values, ["Adaptation", "Value", "Unit"])
         self._ms42_ms43_adapt_values.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self._ms42_ms43_adapt_values.verticalHeader().hide()
         self._ms42_ms43_adapt_values.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -5675,7 +5668,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self._ms42_ms43_adapt_values.hide()
         lay.addWidget(self._ms42_ms43_adapt_values, 1)
 
-        self.tabs.addTab(tab, "  Adaptations  ")
+        ui_language.tab(self.tabs, tab, "  Adaptations  ")
 
     def _on_read_adaptations(self):
         if not self._ds2:
@@ -5683,14 +5676,14 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         ecu_id = self._ecu_id
         if not ecu_id:
             QMessageBox.warning(
-                self, "ECU ID Required",
-                "Reconnect to identify the ECU before reading adaptations.")
+                self, ui_language.tr("ECU ID Required"),
+                ui_language.tr("Reconnect to identify the ECU before reading adaptations."))
             return
 
-        self.lbl_adapt_status.setText("Reading…")
+        ui_language.bind(self.lbl_adapt_status, "text", "Reading…")
 
         def task(log_fn, progress_fn):
-            log_fn(f"Reading adaptations for ECU ID {ecu_id}…", "info")
+            log_fn(OperatorText('Reading adaptations for ECU ID {0}…', ecu_id), "info")
             progress_fn(0, 1, "Reading adaptations")
             if self._is_ms42_ms43():
                 from ms42_ms43_live import read_adaptations as family_adaptations
@@ -5711,8 +5704,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                       "warn" if errors else "ok")
 
         def failed(error):
-            self.lbl_adapt_status.setText("Read failed")
-            QMessageBox.critical(self, "Adaptation Read Failed", str(error))
+            ui_language.bind(self.lbl_adapt_status, "text", "Read failed")
+            QMessageBox.critical(self, ui_language.tr("Adaptation Read Failed"), ui_language.operator_message(error))
 
         self._run_task(task, on_success=done, on_failure=failed)
 
@@ -5727,6 +5720,9 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 for column, value in enumerate(values):
                     text = "—" if value is None else f"{value:.2f}" if isinstance(value, float) else str(value)
                     item = QTableWidgetItem(text)
+                    if column == 0:
+                        item.setData(Qt.UserRole + 32, text)
+                        item.setText(ui_language.tr(text))
                     if column == 1:
                         item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                     self._ms42_ms43_adapt_values.setItem(row, column, item)
@@ -5743,8 +5739,15 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                     item.setText(text)
                     item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
 
-        for index, label in enumerate(result.get("knock_labels", [f"Table {i + 1}" for i in range(6)])):
-            self.adapt_knock_tabs.setTabText(index, label)
+        labels = result.get("knock_labels", ())
+        for index in range(self.adapt_knock_tabs.count()):
+            if index >= len(labels):
+                ui_language.tab_title(self.adapt_knock_tabs, index, "Table {0}", index + 1)
+            elif labels[index] == f"Ignition slot {index + 1}":
+                ui_language.tab_title(self.adapt_knock_tabs, index, "Ignition slot {0}", index + 1)
+            else:
+                self.adapt_knock_tabs.widget(index).setProperty("_i18n_tab", None)
+                self.adapt_knock_tabs.setTabText(index, labels[index])
 
         load_headers = [f"{value:.0f}" for value in result["load"]]
         rpm_headers = [f"{value:.0f}" for value in result["rpm"]]
@@ -5766,20 +5769,18 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         btn_load.setMaximumWidth(220)
         btn_bar.addWidget(btn_load)
         btn_bar.addSpacing(16)
-        btn_bar.addWidget(QLabel("Definition:"))
+        btn_bar.addWidget(ui_language.caption(QLabel("Definition:")))
         self.cb_analyzer_definition = QComboBox()
         self.cb_analyzer_definition.setMinimumWidth(220)
-        self.cb_analyzer_definition.setToolTip(
-            "Registered definitions are copied to your BimmerStein user-data folder."
-        )
+        ui_language.bind(self.cb_analyzer_definition, "toolTip", "Registered definitions are copied to your BimmerStein user-data folder.")
         self.cb_analyzer_definition.currentIndexChanged.connect(
             self._on_analyzer_definition_changed
         )
         btn_bar.addWidget(self.cb_analyzer_definition, 1)
-        self.btn_analyzer_load_definition = QPushButton("Load Definition...")
+        self.btn_analyzer_load_definition = ui_language.caption(QPushButton("Load Definition..."))
         self.btn_analyzer_load_definition.clicked.connect(self._on_load_definition)
         btn_bar.addWidget(self.btn_analyzer_load_definition)
-        self.btn_analyzer_delete_definition = QPushButton("Delete")
+        self.btn_analyzer_delete_definition = ui_language.caption(QPushButton("Delete"))
         self.btn_analyzer_delete_definition.clicked.connect(self._on_delete_definition)
         btn_bar.addWidget(self.btn_analyzer_delete_definition)
         lay.addLayout(btn_bar)
@@ -5790,7 +5791,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             QGroupBox::title { subcontrol-origin:margin; left:10px; padding:0 4px; }
         """
         # Summary group
-        summary_group = QGroupBox("File Summary")
+        summary_group = ui_language.caption(QGroupBox("File Summary"), "title")
         summary_group.setStyleSheet(_gb_style)
         summary_grid  = QGridLayout(summary_group)
         summary_grid.setColumnStretch(1, 1)
@@ -5809,12 +5810,12 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         summary_grid.setColumnStretch(3, 1)
         for index, (label, key) in enumerate(fields):
             row, column = divmod(index, 2)
-            lk = QLabel(f"{label}:")
+            lk = ui_language.caption(QLabel(f"{label}:"))
             lk.setStyleSheet("font-weight:bold; color:#aaa; min-width:140px;")
             lv = QLabel("—")
             lv.setStyleSheet("color:#e0e0e0;")
             lv.setWordWrap(True)
-            lv.setTextFormat(Qt.RichText)
+            lv.setTextFormat(Qt.RichText if key == "isn" else Qt.PlainText)
             summary_grid.addWidget(lk, row, column * 2, Qt.AlignTop)
             summary_grid.addWidget(lv, row, column * 2 + 1, Qt.AlignTop)
             self._analyzer_labels[key] = lv
@@ -5822,7 +5823,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         lay.addWidget(summary_group)
 
         # Checksum detail
-        cs_detail_label = QLabel("Checksum detail:")
+        cs_detail_label = ui_language.caption(QLabel("Checksum detail:"))
         cs_detail_label.setStyleSheet("color:#888; font-size:9pt; padding-top:2px;")
         lay.addWidget(cs_detail_label)
         self.analyzer_cs_detail = _CompactTextEdit()
@@ -5835,26 +5836,26 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         lay.addWidget(self.analyzer_cs_detail)
 
         # Parameters supplied by the selected calibration definition.
-        scalar_group = QGroupBox("Parameters")
+        scalar_group = ui_language.caption(QGroupBox("Parameters"), "title")
         scalar_group.setStyleSheet(_gb_style)
         scalar_lay   = QVBoxLayout(scalar_group)
 
         filt_row = QHBoxLayout()
-        filt_lbl = QLabel("Filter:")
+        filt_lbl = ui_language.caption(QLabel("Filter:"))
         filt_lbl.setStyleSheet("color:#aaa;")
         filt_row.addWidget(filt_lbl)
         self.analyzer_filter = QLineEdit()
-        self.analyzer_filter.setPlaceholderText("type to filter by name or category…")
+        ui_language.bind(self.analyzer_filter, "placeholderText", "type to filter by name or category…")
         self.analyzer_filter.textChanged.connect(self._apply_analyzer_filter)
         filt_row.addWidget(self.analyzer_filter)
-        self.chk_scalars_only = QCheckBox("Scalars only")
+        self.chk_scalars_only = ui_language.caption(QCheckBox("Scalars only"))
         self.chk_scalars_only.setStyleSheet("color:#aaa;")
         self.chk_scalars_only.stateChanged.connect(self._apply_analyzer_filter)
         filt_row.addWidget(self.chk_scalars_only)
         self.lbl_param_count = QLabel("")
         self.lbl_param_count.setStyleSheet("color:#888;")
         filt_row.addWidget(self.lbl_param_count)
-        self.btn_analyzer_parameters_window = QPushButton("Open in Window...")
+        self.btn_analyzer_parameters_window = ui_language.caption(QPushButton("Open in Window..."))
         self.btn_analyzer_parameters_window.setEnabled(False)
         self.btn_analyzer_parameters_window.clicked.connect(
             self._open_analyzer_parameters_window
@@ -5867,7 +5868,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         scalar_lay.addWidget(self.scalar_table)
 
         # Warnings box
-        self.analyzer_warns_group = QGroupBox("⚠  Warnings")
+        self.analyzer_warns_group = ui_language.caption(QGroupBox("⚠  Warnings"), "title")
         self.analyzer_warns_group.setStyleSheet(
             _gb_style.replace("color:#aaa", "color:#e8c46a")
               .replace("border:1px solid #444", "border:1px solid #806000")
@@ -5886,7 +5887,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         scalar_lay.addWidget(self.analyzer_warns_group)
         lay.addWidget(scalar_group, 1)
 
-        self.tabs.addTab(tab, "  ROM Analyzer  ")
+        ui_language.tab(self.tabs, tab, "  ROM Analyzer  ")
         self._refresh_analyzer_definitions()
 
     def _refresh_analyzer_definitions(self, selected_name=None):
@@ -5895,7 +5896,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self.cb_analyzer_definition.blockSignals(True)
         try:
             self.cb_analyzer_definition.clear()
-            self.cb_analyzer_definition.addItem("No definition selected", None)
+            ui_language.choice(self.cb_analyzer_definition, "No definition selected", None)
             for name in names:
                 self.cb_analyzer_definition.addItem(name, name)
             index = self.cb_analyzer_definition.findData(active)
@@ -5909,12 +5910,12 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         try:
             self._definition_registry.set_active(name)
         except DefinitionRegistryError as exc:
-            QMessageBox.critical(self, "Definition Selection Failed", str(exc))
+            QMessageBox.critical(self, ui_language.tr("Definition Selection Failed"), ui_language.operator_message(exc))
             self._refresh_analyzer_definitions()
             return
         self.btn_analyzer_delete_definition.setEnabled(name is not None)
         self._log(
-            f"ROM Analyzer definition: {name or 'none selected'}",
+            OperatorText('ROM Analyzer definition: {0}', name or 'none selected'),
             "ok" if name else "warn",
         )
         self._reanalyze_loaded_file()
@@ -5922,9 +5923,9 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
     def _on_load_definition(self):
         path, _ = QFileDialog.getOpenFileName(
             self,
-            "Select Calibration Definition",
+            ui_language.tr("Select Calibration Definition"),
             "",
-            "Calibration Definitions (*.xml *.xdf);;All Files (*)",
+            ui_language.file_filters("Calibration Definitions (*.xml *.xdf);;All Files (*)"),
         )
         if not path:
             return
@@ -5934,10 +5935,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             except DefinitionConflictError as conflict:
                 answer = QMessageBox.question(
                     self,
-                    "Replace Registered Definition?",
-                    f"A different definition named '{conflict.destination.name}' is already "
-                    "registered. Replace the registered copy?\n\n"
-                    "The original source file will not be changed.",
+                    ui_language.tr("Replace Registered Definition?"),
+                    ui_language.tr("A different definition named '{0}' is already registered. Replace the registered copy?\n\nThe original source file will not be changed.", conflict.destination.name),
                     QMessageBox.Yes | QMessageBox.Cancel,
                     QMessageBox.Cancel,
                 )
@@ -5946,7 +5945,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 result = self._definition_registry.import_file(path, replace=True)
             self._definition_registry.set_active(result.path.name)
         except DefinitionRegistryError as exc:
-            QMessageBox.critical(self, "Definition Could Not Be Loaded", str(exc))
+            QMessageBox.critical(self, ui_language.tr("Definition Could Not Be Loaded"), ui_language.operator_message(exc))
             return
 
         self._refresh_analyzer_definitions(result.path.name)
@@ -5955,7 +5954,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             if result.identical
             else "The definition was copied into the application registry."
         )
-        self._log(f"Definition ready: {result.path.name}. {detail}", "ok")
+        self._log(OperatorText('Definition ready: {0}. {1}', result.path.name, detail), "ok")
         self._reanalyze_loaded_file()
 
     def _on_delete_definition(self):
@@ -5964,9 +5963,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             return
         answer = QMessageBox.question(
             self,
-            "Delete Registered Definition?",
-            f"Delete '{name}' from BimmerStein ECU Tool?\n\n"
-            "Only the registered copy will be deleted. The original source file is untouched.",
+            ui_language.tr("Delete Registered Definition?"),
+            ui_language.tr("Delete '{0}' from BimmerStein ECU Tool?\n\nOnly the registered copy will be deleted. The original source file is untouched.", name),
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
@@ -5975,10 +5973,10 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         try:
             self._definition_registry.delete(name)
         except DefinitionRegistryError as exc:
-            QMessageBox.critical(self, "Definition Could Not Be Deleted", str(exc))
+            QMessageBox.critical(self, ui_language.tr("Definition Could Not Be Deleted"), ui_language.operator_message(exc))
             return
         self._refresh_analyzer_definitions()
-        self._log(f"Deleted registered definition: {name}", "ok")
+        self._log(OperatorText('Deleted registered definition: {0}', name), "ok")
         self._reanalyze_loaded_file()
 
     def _reanalyze_loaded_file(self):
@@ -6002,8 +6000,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         window = self._analyzer_parameters_window
         if window is None:
             return
-        source_name = os.path.basename(self._analyzer_loaded_path) or "Loaded data"
-        definition_name = self.cb_analyzer_definition.currentData() or "None selected"
+        source_name = os.path.basename(self._analyzer_loaded_path) or ui_language.tr("Loaded data")
+        definition_name = self.cb_analyzer_definition.currentData() or ui_language.tr("None selected")
         window.set_analysis(
             getattr(self, "_analyzer_params", []),
             getattr(self, "_analyzer_counts", (0, 0)),
@@ -6013,7 +6011,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
     def _on_analyze_file(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "Select ROM or Tune File", "", "Binary Files (*.bin);;All Files (*)"
+            self, ui_language.tr("Select ROM or Tune File"), "", ui_language.file_filters("Binary Files (*.bin);;All Files (*)")
         )
         if not path:
             return
@@ -6021,7 +6019,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             with open(path, "rb") as f:
                 data = f.read()
         except OSError as exc:
-            QMessageBox.critical(self, "File Could Not Be Loaded", str(exc))
+            QMessageBox.critical(self, ui_language.tr("File Could Not Be Loaded"), ui_language.operator_message(exc))
             return
         self._show_analysis(data, path)
 
@@ -6032,44 +6030,58 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                        if profile else {})
             result = analyze_rom(data, self._definition_registry.active_path(), **options)
         except ValueError as error:
-            QMessageBox.warning(self, "Image Analysis Unavailable", str(error))
+            QMessageBox.warning(self, ui_language.tr("Image Analysis Unavailable"), ui_language.operator_message(error))
             return
         self._analyzer_loaded_data = bytes(data)
         self._analyzer_loaded_path = path
+        self._analyzer_result = result
+        self._render_analyzer_summary(result)
 
-        self._analyzer_labels["file_type"].setText(result.file_type)
-        self._analyzer_labels["variant"].setText(
-            result.variant if result.variant else "Unknown / Not MS41"
+        self._analyzer_params = result.params
+        self._analyzer_counts = (result.n_scalars, result.n_maps)
+        self.btn_analyzer_parameters_window.setEnabled(True)
+        self._apply_analyzer_filter()
+        self._sync_analyzer_parameters_window()
+        self._log(
+            OperatorText('Analyzed: {0} — {1}, {2}, {3} scalars + {4} maps', os.path.basename(path), result.file_type, result.matched_label or 'no def', result.n_scalars, result.n_maps),
+            "ok" if result.matched_label else "warn"
         )
-        self._analyzer_field_names["ecu_id"].setText("Hardware ID:" if profile else "ECU ID:")
-        self._analyzer_field_names["cal_id"].setText("Software ID:" if profile else "CAL ID:")
-        self._analyzer_labels["ecu_id"].setText(result.ecu_id or "Not found")
-        cal_display = (result.cal_id if profile else f"{result.cal_id[:2]}  ({result.cal_id})") if result.cal_id else "Not found"
+
+    def _render_analyzer_summary(self, result):
+        data = self._analyzer_loaded_data
+        profile = ms42_ms43_image.image_profile(data)
+        self._analyzer_labels["file_type"].setText(ui_language.operator_message(result.file_type))
+        self._analyzer_labels["variant"].setText(
+            result.variant or ui_language.tr("Unknown / Not MS41")
+        )
+        ui_language.bind(self._analyzer_field_names["ecu_id"], "text", "Hardware ID:" if profile else "ECU ID:")
+        ui_language.bind(self._analyzer_field_names["cal_id"], "text", "Software ID:" if profile else "CAL ID:")
+        self._analyzer_labels["ecu_id"].setText(result.ecu_id or ui_language.tr("Not found"))
+        cal_display = (result.cal_id if profile else f"{result.cal_id[:2]}  ({result.cal_id})") if result.cal_id else ui_language.tr("Not found")
         self._analyzer_labels["cal_id"].setText(cal_display)
         if profile:
             file_identity = result.identity or {}
             if len(data) != ms42_ms43_image.FULL_SIZE:
-                self._analyzer_labels["vin"].setText("N/A (tune file)")
-                isn_text = "N/A (tune file)"
+                ui_language.bind(self._analyzer_labels["vin"], "text", "N/A (tune file)")
+                isn_text = ui_language.tr("N/A (tune file)")
             else:
-                self._analyzer_labels["vin"].setText(file_identity.get("vin") or "Not programmed / not found")
+                self._analyzer_labels["vin"].setText(file_identity.get("vin") or ui_language.tr("Not programmed / not found"))
                 isn_text = (file_identity.get("isn") or
-                            file_identity.get("isn_status", "Unavailable").replace("_", " ").capitalize())
+                            ui_language.tr(file_identity.get("isn_status", "Unavailable").replace("_", " ").capitalize()))
         else:
             # MS41 per-unit identity uses its own full-ROM offsets.
             vin = MS41ECU.vin_from_image(data)
             self._analyzer_labels["vin"].setText(
-                vin if vin else ("N/A (tune file)" if "24 KB" in result.file_type
-                                 else "Not programmed / not found"))
+                vin if vin else ui_language.tr("N/A (tune file)" if "24 KB" in result.file_type else "Not programmed / not found"))
             id_info = identity.decode_identity(bytes(data))
             if "24 KB" in result.file_type:
-                isn_text = "N/A (tune file)"
+                isn_text = ui_language.tr("N/A (tune file)")
             elif id_info.serial:
                 isn_text = ecu_info.format_full_isn_html(id_info.serial, id_info.isn4 or "")
             else:
-                isn_text = "Not programmed / not found"
+                isn_text = ui_language.tr("Not programmed / not found")
         self._analyzer_labels["isn"].setText(isn_text)
-        self._analyzer_labels["matched"].setText(result.matched_label or "No match")
+        self._analyzer_labels["matched"].setText(result.matched_label or ui_language.tr("No match"))
         # Checksum verification state (enabled = stock, disabled = tune workaround)
         state_map = {
             "enabled":  ("ENABLED (stock)",  "#5f5"),
@@ -6093,42 +6105,26 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         elif result.variant == "MS41.3":
             # MS41.3 enforces boot and calibration checksums; its stock program
             # checksum gate is disabled.
-            cs_text = (
-                "boot/calibration checks enforced · program check "
-                f"{result.checksum.upper()}"
-            )
+            cs_text = ui_language.tr("boot/calibration checks enforced · program check {0}",
+                                     ui_language.tr(result.checksum.upper()))
             if result.checksum == "disabled":
-                cs_text += " (stock MS41.3 policy)"
+                cs_text += " " + ui_language.tr("(stock MS41.3 policy)")
                 cs_color = "#e8c46a"
             else:
                 cs_color = "#f47171"
         else:
             cs_text, cs_color = state_map.get(result.checksum, (result.checksum, "#888"))
-        self._analyzer_labels["checksum"].setText(cs_text)
+        self._analyzer_labels["checksum"].setText(ui_language.tr(cs_text))
         self._analyzer_labels["checksum"].setStyleSheet(
             f"color:{cs_color}; font-weight:bold;"
         )
-        self.analyzer_cs_detail.setPlainText("\n".join(result.cs_details))
-
-        # Store full param list and render (with current filter)
-        self._analyzer_params = result.params
-        self._analyzer_counts = (result.n_scalars, result.n_maps)
-        self.btn_analyzer_parameters_window.setEnabled(True)
-        self._apply_analyzer_filter()
-        self._sync_analyzer_parameters_window()
+        self.analyzer_cs_detail.setPlainText("\n".join(_analyzer_checksum_detail(line) for line in result.cs_details))
 
         if result.warnings:
-            self.analyzer_warns.setPlainText("\n".join(result.warnings))
+            self.analyzer_warns.setPlainText("\n".join(ui_language.operator_message(line) for line in result.warnings))
             self.analyzer_warns_group.setVisible(True)
         else:
             self.analyzer_warns_group.setVisible(False)
-
-        self._log(
-            f"Analyzed: {os.path.basename(path)} — {result.file_type}, "
-            f"{result.matched_label or 'no def'}, "
-            f"{result.n_scalars} scalars + {result.n_maps} maps",
-            "ok" if result.matched_label else "warn"
-        )
 
     def _apply_analyzer_filter(self):
         params = getattr(self, "_analyzer_params", [])
@@ -6139,7 +6135,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         )
         _populate_analyzer_table(self.scalar_table, rows)
         ns, nm = getattr(self, "_analyzer_counts", (0, 0))
-        self.lbl_param_count.setText(f"showing {len(rows)} of {len(params)}  ({ns} scalars, {nm} maps)")
+        ui_language.bind(self.lbl_param_count, "text", 'showing {0} of {1}  ({2} scalars, {3} maps)', len(rows), len(params), ns, nm)
 
     # ── ECU Config tab ───────────────────────────────────────────────────
 
@@ -6156,44 +6152,41 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self._config_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         config_body = QWidget()
         lay = QVBoxLayout(config_body)
+        lay.setContentsMargins(6, 4, 6, 4)
         self._config_scroll.setWidget(config_body)
         tab_lay.addWidget(self._config_scroll)
 
-        note = QLabel(
+        note = ui_language.caption(QLabel(
             "Load a full ROM or 24 KB partial to edit its feature flags, or read "
             "the settings from the connected ECU. "
             "Options follow the matching CAL-ID. Program-region switches require a full ROM."
-        )
+        ))
         note.setWordWrap(True)
         note.setStyleSheet("color:#aaa; padding:2px;")
         lay.addWidget(note)
 
         # ── FILE operations row (active only when a file is loaded) ───────────
         file_row = QHBoxLayout()
-        file_tag = QLabel("FILE")
+        file_tag = ui_language.caption(QLabel("FILE"))
         file_tag.setStyleSheet("color:#7ec8e3; font-weight:bold; min-width:38px;")
-        file_tag.setToolTip("Edit a full ROM or partial image from disk.")
+        ui_language.bind(file_tag, "toolTip", "Edit a full ROM or partial image from disk.")
         self.btn_config_load = self._op_btn("Load ROM / Partial…", "#1e5080", self._on_config_load)
-        self.btn_config_load.setMaximumWidth(180)
         self.btn_config_close = self._op_btn("Close File", "#3d3d3d", self._on_config_close)
-        self.btn_config_close.setMaximumWidth(110)
         self.btn_config_close.setEnabled(False)
-        self.btn_config_close.setToolTip("Close the loaded file and switch back to ECU operations.")
+        ui_language.bind(self.btn_config_close, "toolTip", "Close the loaded file and switch back to ECU operations.")
         self.btn_config_copy_ecu = self._op_btn("Copy flags from ECU", "#3d3d3d", self._on_config_copy_from_ecu)
-        self.btn_config_copy_ecu.setMaximumWidth(180)
         self.btn_config_copy_ecu.setEnabled(False)
-        self.btn_config_copy_ecu.setToolTip(
-            "Read the connected ECU's current feature flags into the dropdowns,\n"
+        ui_language.bind(self.btn_config_copy_ecu, "toolTip", "Read the connected ECU's current feature flags into the dropdowns,\n"
             "keeping the loaded file as the save target. Copies flags only — not maps.")
         file_row.addWidget(file_tag)
         file_row.addWidget(self.btn_config_load)
         file_row.addWidget(self.btn_config_close)
         file_row.addWidget(self.btn_config_copy_ecu)
-        self.lbl_config_file = _ElidedLabel("No file loaded")
-        self.lbl_config_file.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.lbl_config_file.setStyleSheet("color:#888; font-style:italic;")
-        file_row.addWidget(self.lbl_config_file, 1)
+        file_row.addStretch()
         lay.addLayout(file_row)
+        self.lbl_config_file = ui_language.caption(_ElidedLabel("No file loaded"))
+        self.lbl_config_file.setStyleSheet("color:#888; font-style:italic;")
+        lay.addWidget(self.lbl_config_file)
 
         self._config_file_actions = QWidget()
         output_row = QHBoxLayout(self._config_file_actions)
@@ -6201,7 +6194,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self.btn_config_save = self._op_btn("Apply && Save…", "#3d6b35", self._on_config_save)
         self.btn_config_flash = self._op_btn(
             "Flash without saving…", "#7a1f1f", self._on_config_flash)
-        self.btn_config_flash.setToolTip("Review or export the configured image before flashing.")
+        ui_language.bind(self.btn_config_flash, "toolTip", "Review or export the configured image before flashing.")
         output_row.addSpacing(file_tag.sizeHint().width() + file_row.spacing())
         output_row.addWidget(self.btn_config_save)
         output_row.addWidget(self.btn_config_flash)
@@ -6210,29 +6203,29 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
         # ── ECU operations row (active only when NO file is loaded) ───────────
         self._config_live_actions = QWidget()
-        ecu_row = QHBoxLayout(self._config_live_actions)
-        ecu_row.setContentsMargins(0, 0, 0, 0)
-        ecu_tag = QLabel("ECU")
+        live_layout = QHBoxLayout(self._config_live_actions)
+        live_layout.setContentsMargins(0, 0, 0, 0)
+        ecu_row = QHBoxLayout()
+        ecu_row.setAlignment(Qt.AlignLeft)
+        live_layout.addLayout(ecu_row)
+        ecu_tag = ui_language.caption(QLabel("ECU"))
         ecu_tag.setStyleSheet("color:#c8a85f; font-weight:bold; min-width:38px;")
-        ecu_tag.setToolTip("Read or write the connected ECU's feature flags directly.")
+        ui_language.bind(ecu_tag, "toolTip", "Read or write the connected ECU's feature flags directly.")
         self.btn_config_read_ecu = self._op_btn("Read from ECU", "#1e5080", self._on_config_read_ecu)
         self.btn_config_read_ecu.setMaximumWidth(160)
         self.btn_config_read_ecu.setEnabled(False)
-        self.btn_config_read_ecu.setToolTip(
-            "Read control bytes 4–8 and supported program switches directly from the ECU.\n"
+        ui_language.bind(self.btn_config_read_ecu, "toolTip", "Read control bytes 4–8 and supported program switches directly from the ECU.\n"
             "A matching current-session full read remains a fallback if a small program-byte\n"
             "read fails; a full ROM read is otherwise deferred until a program change is written.")
         self.btn_config_get_file = self._op_btn("Get flags from file…", "#3d3d3d", self._on_config_get_from_file)
         self.btn_config_get_file.setMaximumWidth(180)
         self.btn_config_get_file.setEnabled(False)
-        self.btn_config_get_file.setToolTip(
-            "Load the feature flags from a ROM/partial file into the dropdowns,\n"
+        ui_language.bind(self.btn_config_get_file, "toolTip", "Load the feature flags from a ROM/partial file into the dropdowns,\n"
             "then Write to ECU. Copies flags only — not maps or the full tune.")
         self.btn_config_write_ecu = self._op_btn("Write to ECU", "#7a1f1f", self._on_config_write_ecu)
         self.btn_config_write_ecu.setMaximumWidth(150)
         self.btn_config_write_ecu.setEnabled(False)
-        self.btn_config_write_ecu.setToolTip(
-            "Apply the selected configuration to the connected ECU. Calibration-only\n"
+        ui_language.bind(self.btn_config_write_ecu, "toolTip", "Apply the selected configuration to the connected ECU. Calibration-only\n"
             "changes use a 24 KB partial write. If a program-region setting changed,\n"
             "the app reuses a current-session full backup or reads and archives the\n"
             "full 256 KB ROM, patches it, then routes it through the guarded full writer.")
@@ -6240,10 +6233,20 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         ecu_row.addWidget(self.btn_config_read_ecu)
         ecu_row.addWidget(self.btn_config_get_file)
         ecu_row.addWidget(self.btn_config_write_ecu)
-        self.chk_config_keep = QCheckBox("Keep a copy in Bins")
-        self.chk_config_keep.setToolTip("Save the configured image in Bins / Configured before writing.")
-        ecu_row.addWidget(self.chk_config_keep)
-        ecu_row.addStretch()
+        copies = QHBoxLayout()
+        live_layout.addLayout(copies)
+        self.chk_config_backup = ui_language.caption(QCheckBox("Back up original ECU image"))
+        ui_language.bind(self.chk_config_backup, "toolTip", "Save the full image from the ECU in Bins before writing. "
+            "This is the Back up before write option on the Flash tab.")
+        self.chk_config_backup.setChecked(self.chk_backup_before_write.isChecked())
+        self.chk_config_backup.toggled.connect(self.chk_backup_before_write.setChecked)
+        self.chk_backup_before_write.toggled.connect(self.chk_config_backup.setChecked)
+        self.chk_config_backup.hide()
+        copies.addWidget(self.chk_config_backup)
+        self.chk_config_keep = ui_language.caption(QCheckBox("Save edited copy in Bins"))
+        ui_language.bind(self.chk_config_keep, "toolTip", "Save the configured image in Bins / Configured before writing.")
+        copies.addWidget(self.chk_config_keep)
+        copies.addStretch()
         lay.addWidget(self._config_live_actions)
 
         self._config_saved_actions = SavedImageActions(self)
@@ -6258,35 +6261,33 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
         def _add_feature_group(title, features):
             columns = 1 if any(feat.is_program_feature for feat in features) else 2
-            group = QGroupBox(title)
+            group = ui_language.caption(QGroupBox(title), "title")
             group.setStyleSheet(_SECTION_GB)
             grid = QGridLayout(group)
             grid.setContentsMargins(8, 10, 8, 6)
             grid.setVerticalSpacing(1)
-            grid.setColumnStretch(1, 1)
-            label_width = 0
             for index, feat in enumerate(features):
                 row, column = divmod(index, columns)
-                lk = QLabel(feat.name + ":")
+                lk = ui_language.bind(QLabel(), "text", feat.name + ":")
+                lk.setWordWrap(True)
                 lk.setStyleSheet("font-weight:bold; color:#cfcfcf;")
-                lk.setToolTip(feat.note)
-                cb = ConfigComboBox()
+                ui_language.bind(lk, "toolTip", feat.note)
+                cb = ConfigValueCombo()
                 options = feat.options_for(None, None)
                 if options:
                     cb.addItems([label for label, _ in options])
                 elif feat.is_profile_specific:
                     cb.addItem("(firmware profile required)")
                 cb.setEnabled(False)
-                cb.setMinimumWidth(200)
+                cb.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+                cb.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
                 cb.setFixedHeight(config_combo_height)
-                cb.setToolTip(feat.note)
-                grid.addWidget(lk, row, column * 2, Qt.AlignLeft)
-                label_width = max(label_width, lk.sizeHint().width())
-                grid.addWidget(cb, row, column * 2 + 1, Qt.AlignLeft | Qt.AlignVCenter)
+                ui_language.bind(cb, "toolTip", feat.note)
+                grid.addWidget(lk, row, column * 2)
+                grid.addWidget(cb, row, column * 2 + 1)
+                grid.setColumnStretch(column * 2, 1)
                 grid.setColumnStretch(column * 2 + 1, 1)
                 self._config_combos[feat.name] = cb
-            for column in range(columns):
-                grid.setColumnMinimumWidth(column * 2, label_width + 8)
             self._config_section_groups[title] = group
             lay.addWidget(group)
 
@@ -6299,16 +6300,16 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             [f for f in ecu_config.FEATURES if f.is_program_feature],
         )
 
-        self.chk_config_fix = QCheckBox("Recompute image checksums (recommended)")
+        self.chk_config_fix = ui_language.caption(QCheckBox("Recompute image checksums (recommended)"))
         self.chk_config_fix.setChecked(True)
         self.chk_config_fix.setStyleSheet("color:#aaa; padding:4px;")
         lay.addWidget(self.chk_config_fix)
 
-        tnote = QLabel(
+        tnote = ui_language.caption(QLabel(
             "Transmission changes preserve knock detection. For ID12/ID60 experimental "
             "O2 disable, select O2 Feedback Program Gate = Feedback Disabled, then "
             "Oxygen Sensors = Disabled (Experimental). Both settings are required."
-        )
+        ))
         tnote.setWordWrap(True)
         tnote.setStyleSheet("color:#777; padding:2px; font-size:10px;")
         lay.addWidget(tnote)
@@ -6326,15 +6327,14 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self._config_live_values_read = False
         self._config_live_baseline = {}
         self._config_live_program_placeholder = "(full ROM read on write)"
-        self._config_combos[
-            "O2 Feedback Program Gate (Experimental)"
-        ].currentTextChanged.connect(self._on_config_o2_program_gate_changed)
-        self._config_tab_index = self.tabs.addTab(tab, "  ECU Config  ")
+        gate = self._config_combos["O2 Feedback Program Gate (Experimental)"]
+        gate.currentIndexChanged.connect(lambda _: self._on_config_o2_program_gate_changed(gate.currentData()))
+        self._config_tab_index = ui_language.tab(self.tabs, tab, "  ECU Config  ")
         self._update_config_buttons()
 
     def _on_config_load(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "Load full ROM or partial", "", "Binary Files (*.bin);;All Files (*)"
+            self, ui_language.tr("Load full ROM or partial"), "", ui_language.file_filters("Binary Files (*.bin);;All Files (*)")
         )
         if not path:
             return
@@ -6364,7 +6364,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
     def _invalidate_current_full_read(self, reason=None):
         """Stop treating the archived full read as an exact image of the live ECU."""
         if getattr(self, "_last_full_read", None) is not None and reason:
-            self._log(f"Current-session full-read cache invalidated: {reason}", "debug")
+            self._log(OperatorText('Current-session full-read cache invalidated: {0}', reason), "debug")
         self._last_full_read = None
         self._last_full_read_key = None
 
@@ -6379,7 +6379,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
     def _config_program_baseline(self):
         """Snapshot only program-region selections used to choose the write route."""
         return {
-            feat.name: self._config_combos[feat.name].currentText()
+            feat.name: self._config_combos[feat.name].currentData()
             for feat in self._ecu_config_mod.FEATURES
             if feat.is_program_feature and feat.name in self._config_combos
         }
@@ -6393,7 +6393,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             self, "_config_live_program_placeholder", "(full ROM read on write)")
         changed = {}
         for name, original in baseline.items():
-            current = self._config_combos[name].currentText()
+            current = self._config_combos[name].currentData()
             if current != original and current != placeholder:
                 changed[name] = (original, current)
         return changed
@@ -6406,9 +6406,9 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         placeholder = self._config_live_program_placeholder
         cb.blockSignals(True)
         try:
-            if cb.findText(placeholder) < 0:
-                cb.insertItem(0, placeholder)
-            cb.setCurrentText(placeholder)
+            if cb.findData(placeholder) < 0:
+                cb.insertItem(0, ui_language.tr(placeholder), placeholder)
+            cb.select_source(placeholder)
             cb.setEnabled(True)
         finally:
             cb.blockSignals(False)
@@ -6432,7 +6432,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             cb = self._config_combos.get(feat.name)
             if cb is None:
                 continue
-            previous = cb.currentText() if preserve else ""
+            previous = cb.currentData() if preserve else ""
             cb.blockSignals(True)
             cb.clear()
 
@@ -6465,8 +6465,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 cb.setEnabled(False)
             else:
                 cb.addItems([label for label, _ in options])
-                if previous and cb.findText(previous) >= 0:
-                    cb.setCurrentText(previous)
+                if previous and cb.findData(previous) >= 0:
+                    cb.select_source(previous)
                 cb.setEnabled(True)
             cb.blockSignals(False)
 
@@ -6475,7 +6475,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self._config_target_size = target_size
         self._config_o2_gate_present = program_gate_present
         self._config_o2_pre_experimental_choice = (
-            self._config_combos["Oxygen Sensors"].currentText()
+            self._config_combos["Oxygen Sensors"].currentData()
             if program_gate_present else None
         )
 
@@ -6499,30 +6499,30 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             return
         experimental = "Disabled (Experimental)"
         custom_disabled = "Custom (0x04)"
-        existing = oxygen.findText(experimental)
+        existing = oxygen.findData(experimental)
         was_present = getattr(self, "_config_o2_gate_present", False)
 
         oxygen.blockSignals(True)
         try:
             if present:
                 if not was_present:
-                    self._config_o2_pre_experimental_choice = oxygen.currentText()
+                    self._config_o2_pre_experimental_choice = oxygen.currentData()
                 if existing < 0:
                     oxygen.addItem(experimental)
-                if oxygen.currentText() == custom_disabled:
-                    oxygen.setCurrentText(experimental)
-                    custom_index = oxygen.findText(custom_disabled)
+                if oxygen.currentData() == custom_disabled:
+                    oxygen.select_source(experimental)
+                    custom_index = oxygen.findData(custom_disabled)
                     if custom_index >= 0:
                         oxygen.removeItem(custom_index)
             elif existing >= 0:
-                if oxygen.currentText() == experimental:
+                if oxygen.currentData() == experimental:
                     fallback = self._config_o2_pre_experimental_choice
                     if not fallback:
                         fallback = custom_disabled
-                    if oxygen.findText(fallback) < 0:
+                    if oxygen.findData(fallback) < 0:
                         oxygen.addItem(fallback)
-                    oxygen.setCurrentText(fallback)
-                oxygen.removeItem(oxygen.findText(experimental))
+                    oxygen.select_source(fallback)
+                oxygen.removeItem(oxygen.findData(experimental))
         finally:
             oxygen.blockSignals(False)
 
@@ -6534,26 +6534,30 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             return ""
         return "\n\nNot copied:\n" + "\n".join(f"  - {line}" for line in skipped)
 
-    def _load_config_from_path(self, path):
+    def _load_config_from_path(self, path, data=None):
         """Load a ROM/partial file into the editor and enter FILE mode.
 
         Shared by the Load button and the Backups tab's "Edit Config" button.
         """
-        with open(path, "rb") as f:
-            data = bytearray(f.read())
+        try:
+            data = bytearray(Path(path).read_bytes() if data is None else data)
+        except OSError as error:
+            QMessageBox.warning(self, ui_language.tr("Configuration Unavailable"), ui_language.operator_message(error))
+            return False
         if ms42_ms43_image.image_profile(data) is not None:
             try:
                 self._ms42_ms43_config_load(path, data)
             except ValueError as error:
-                QMessageBox.warning(self, "Configuration Unavailable", str(error))
-            return
+                QMessageBox.warning(self, ui_language.tr("Configuration Unavailable"), ui_language.operator_message(error))
+                return False
+            return True
         profile = self._ecu_config_mod.detect_control_bit_profile(data)
         cfg = self._ecu_config_mod.read_config(data, profile=profile)
         if cfg is None:
-            QMessageBox.critical(self, "Unsupported File",
-                "Control Bits are in the calibration region — load a 256 KB full ROM "
-                "or a 24 KB partial.")
-            return
+            QMessageBox.critical(self, ui_language.tr("Unsupported File"),
+                ui_language.tr("Control Bits are in the calibration region — load a 256 KB full ROM "
+                "or a 24 KB partial."))
+            return False
         self._ms42_ms43_config_file_identity = None
         self._config_source_loaded(path)
         self._config_data = data
@@ -6576,33 +6580,35 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 # Not present in this image, or profile-specific and unsafe to decode.
                 continue
             cur = cfg.get(name, "")
-            idx = cb.findText(cur)
+            idx = cb.findData(cur)
             if idx >= 0:
                 cb.setCurrentIndex(idx)
             else:
                 # current value isn't one of the known options — add it so nothing is lost
                 cb.addItem(cur)
-                cb.setCurrentText(cur)
+                cb.select_source(cur)
         if program_gate_present:
-            oxygen_text = self._config_combos["Oxygen Sensors"].currentText()
+            oxygen_text = self._config_combos["Oxygen Sensors"].currentData()
             self._config_o2_pre_experimental_choice = (
                 "Custom (0x04)"
                 if oxygen_text == "Disabled (Experimental)" else oxygen_text
             )
-        kind = "Full ROM" if len(data) == MS41ECU.FULL_ROM_SIZE else "Partial"
-        profile_label = profile or "Unknown CAL-ID family"
-        self.lbl_config_file.setText(
-            f"{os.path.basename(path)}  ({profile_label}, {kind})")
+        kind = OperatorText("Full ROM" if len(data) == MS41ECU.FULL_ROM_SIZE else "Partial")
+        profile_label = profile or OperatorText("Unknown CAL-ID family")
+        ui_language.bind(self.lbl_config_file, "text",
+                         OperatorText("{0}  ({1}, {2})", os.path.basename(path), profile_label, kind))
         self.lbl_config_file.setStyleSheet("color:#7ec8e3; font-style:normal;")
         self._update_config_buttons()
         self._log(
-            f"Config loaded: {os.path.basename(path)} ({profile_label}, {kind})", "ok")
+            OperatorText('Config loaded: {0} ({1}, {2})', os.path.basename(path), profile_label, kind), "ok")
+        return True
 
     def _config_source_loaded(self, path):
         self._config_saved_actions.clear()
         library = Path(self._backup_mgr.folder_path(""))
         self._config_file_in_bins = Path(path).resolve().is_relative_to(library.resolve())
-        self.btn_config_save.setText("Save to Bins…" if self._config_file_in_bins else "Apply && Save…")
+        ui_language.bind(self.btn_config_save, "text",
+                         "Save to Bins…" if self._config_file_in_bins else "Apply && Save…")
 
     def _on_config_close(self):
         """Close the loaded file and return to ECU mode."""
@@ -6617,10 +6623,10 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self._configure_config_combos(
             self._live_control_bit_profile(), target_size=None, preserve=False,
             program_variant=self._live_config_program_variant())
-        self.lbl_config_file.setText("No file loaded")
+        ui_language.bind(self.lbl_config_file, "text", "No file loaded")
         self.lbl_config_file.setStyleSheet("color:#888; font-style:italic;")
         self._update_config_buttons()
-        self._log(f"Closed config file: {name} — ECU operations re-enabled.", "ok")
+        self._log(OperatorText('Closed config file: {0} — ECU operations re-enabled.', name), "ok")
 
     def _update_config_buttons(self):
         file_loaded = self._config_data is not None
@@ -6688,19 +6694,19 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if (feat.profile_abs_addrs is not None
                 and feat.addr(0, target_size, profile, program_variant) is None):
             return False
-        if cb.findText(label) < 0:
+        if cb.findData(label) < 0:
             cb.addItem(label)
-        cb.setCurrentText(label)
+        cb.select_source(label)
         cb.setEnabled(True)
-        idx = cb.findText("(not in partial)")
+        idx = cb.findData("(not in partial)")
         if idx >= 0:
             cb.removeItem(idx)
-        idx = cb.findText("(firmware profile required)")
+        idx = cb.findData("(firmware profile required)")
         if idx >= 0:
             cb.removeItem(idx)
         for placeholder in ("(CAL ID required)", "(full ROM file required)",
                             "(program/CAL mismatch)"):
-            idx = cb.findText(placeholder)
+            idx = cb.findData(placeholder)
             if idx >= 0:
                 cb.removeItem(idx)
         return True
@@ -6724,13 +6730,13 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         def task(log_fn, progress_fn):
             log_fn("Reading ECU control bytes 4–8 (DS2 0x10004–0x10008)…")
             raw = self._ds2.read_mem(CAL_DS2_BASE + 4, 5)   # bytes 4,5,6,7,8
-            log_fn(f"Control bytes: {raw.hex(' ').upper()}")
+            log_fn(OperatorText('Control bytes: {0}', raw.hex(' ').upper()))
             # Program CRC switch: file 0x605C = DS2 0x205C (file block 1 → DS2 block 0)
             prog_crc_byte = None
             try:
                 pb = self._ds2.read_mem(0x205C, 1)
                 prog_crc_byte = pb[0]
-                log_fn(f"Program CRC byte (DS2 0x205C): 0x{prog_crc_byte:02X}")
+                log_fn(OperatorText('Program CRC byte (DS2 0x205C): 0x{0}', f'{prog_crc_byte:02X}'))
             except Exception:
                 pass
             o2_gate_byte = None
@@ -6740,11 +6746,10 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                     pb = self._ds2.read_mem(gate_ds2_addr, 1)
                     o2_gate_byte = pb[0]
                     log_fn(
-                        f"O2 feedback program gate (file 0x{gate_file_addr:05X}, "
-                        f"DS2 0x{gate_ds2_addr:05X}): 0x{o2_gate_byte:02X}")
+                        OperatorText('O2 feedback program gate (file 0x{0}, DS2 0x{1}): 0x{2}', f'{gate_file_addr:05X}', f'{gate_ds2_addr:05X}', f'{o2_gate_byte:02X}'))
                 except Exception as error:
                     log_fn(
-                        f"O2 feedback program gate could not be read directly: {error}",
+                        OperatorText('O2 feedback program gate could not be read directly: {0}', error),
                         "warn")
             return raw, prog_crc_byte, o2_gate_byte
 
@@ -6904,13 +6909,13 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
         self._config_live_values_read = True
         self._config_live_baseline = self._config_program_baseline()
-        self.lbl_config_file.setText(f"Live ECU values ({source_note})")
+        ui_language.bind(self.lbl_config_file, "text", 'Live ECU values ({0})', source_note)
         self.lbl_config_file.setStyleSheet("color:#c8a85f; font-style:normal;")
         self._log("Control bytes read from ECU:", "ok")
         for line in updated:
             self._log(line)
         for line in skipped:
-            self._log(f"  Not decoded: {line}", "warn")
+            self._log(OperatorText('  Not decoded: {0}', line), "warn")
         if live_gate_byte is not None:
             self._log(
                 "O2 feedback program gate populated from its live DS2 program byte.",
@@ -6951,14 +6956,14 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             for line in updated:
                 self._log(line)
             for line in skipped:
-                self._log(f"  Not copied: {line}", "warn")
-            message = (
-                f"Imported {len(updated)} feature flag(s) from the connected ECU.\n\n"
-                "These overwrite the dropdowns only — maps and the rest of the file are "
-                "untouched. Use Apply & Save to write the edited file to disk."
-                + self._config_transfer_details(skipped))
+                self._log(OperatorText('  Not copied: {0}', line), "warn")
+            message = ui_language.tr(
+                "Imported {0} feature flag(s) from the connected ECU.\n\n"
+                "Only the dropdown selections have changed. Select {1} to save the edited file.",
+                len(updated), self.btn_config_save.text().replace("&&", "&"))
+            message += ui_language.operator_message(self._config_transfer_details(skipped))
             show = QMessageBox.warning if skipped else QMessageBox.information
-            show(self, "Flags Copied from ECU", message)
+            show(self, ui_language.tr("Flags Copied from ECU"), message)
 
         self._run_task(self._ecu_read_config_task(), on_success=on_success)
 
@@ -6966,8 +6971,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if self._is_ms42_ms43():
             return self._ms42_ms43_config_get_file()
         path, _ = QFileDialog.getOpenFileName(
-            self, "Get feature flags from ROM / partial file", "",
-            "Binary Files (*.bin);;All Files (*)")
+            self, ui_language.tr("Get feature flags from ROM / partial file"), "",
+            ui_language.file_filters("Binary Files (*.bin);;All Files (*)"))
         if not path:
             return
         with open(path, "rb") as f:
@@ -6976,9 +6981,9 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         target_profile = self._live_control_bit_profile()
         cfg = self._ecu_config_mod.read_config(data, profile=source_profile)
         if cfg is None:
-            QMessageBox.critical(self, "Unsupported File",
-                "Control Bits are in the calibration region — pick a 256 KB full ROM "
-                "or a 24 KB partial.")
+            QMessageBox.critical(self, ui_language.tr("Unsupported File"),
+                ui_language.tr("Control Bits are in the calibration region — pick a 256 KB full ROM "
+                "or a 24 KB partial."))
             return
         live_full_mode = getattr(self, "_config_live_values_read", False)
         target_size = MS41ECU.FULL_ROM_SIZE if live_full_mode else None
@@ -7018,14 +7023,13 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                     continue
             if self._set_config_combo(feat.name, label, target_profile):
                 updated.append(f"  {feat.name}: {label}")
-        self.lbl_config_file.setText(
-            f"Flags from {os.path.basename(path)}  →  Write to ECU")
+        ui_language.bind(self.lbl_config_file, "text", 'Flags from {0}  →  Write to ECU', os.path.basename(path))
         self.lbl_config_file.setStyleSheet("color:#c8a85f; font-style:normal;")
-        self._log(f"Imported feature flags from file: {os.path.basename(path)}", "ok")
+        self._log(OperatorText('Imported feature flags from file: {0}', os.path.basename(path)), "ok")
         for line in updated:
             self._log(line)
         for line in skipped:
-            self._log(f"  Not copied: {line}", "warn")
+            self._log(OperatorText('  Not copied: {0}', line), "warn")
         message = (
             f"Imported {len(updated)} feature flag(s) from:\n{os.path.basename(path)}\n\n"
             "This copies the on/off flags ONLY — not maps or file contents. Use "
@@ -7061,8 +7065,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 self._save_config_to_bins(image, family, original, checksum_context=context)
                 return
             path, _ = QFileDialog.getSaveFileName(
-                self, "Save configured image", str(base.with_name(name)),
-                "Binary Files (*.bin);;All Files (*)")
+                self, ui_language.tr("Save configured image"), str(base.with_name(timestamped_bin_name(Path(name).stem))),
+                ui_language.file_filters("Binary Files (*.bin);;All Files (*)"))
             if not path:
                 return
             library = Path(self._backup_mgr.folder_path("")).resolve()
@@ -7075,12 +7079,12 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             self._config_saved_actions.show_file(
                 path, image, lambda data, filename: self._review_config_image(
                     data, filename, family, original, temporary=False))
-            self._log(f"Configured image saved: {path}", "ok")
+            self._log(OperatorText('Configured image saved: {0}', path), "ok")
         except (OSError, ValueError, BackupIndexError) as error:
-            QMessageBox.warning(self, "Configured Image Unavailable", str(error))
+            QMessageBox.warning(self, ui_language.tr("Configured Image Unavailable"), ui_language.operator_message(error))
 
     def _ms41_config_file_image(self):
-        changes = {name: cb.currentText() for name, cb in self._config_combos.items()}
+        changes = {name: cb.currentData() for name, cb in self._config_combos.items()}
         patched, log = self._ecu_config_mod.apply_config(
             self._config_data, changes, profile=self._config_profile)
         for message in log:
@@ -7135,13 +7139,13 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if self._is_ms42_ms43():
             return self._ms42_ms43_config_write()
         if self._ds2 is None:
-            QMessageBox.information(self, "Not Connected",
-                "Connect to the ECU over DS2 first.")
+            QMessageBox.information(self, ui_language.tr("Not Connected"),
+                ui_language.tr("Connect to the ECU over DS2 first."))
             return
 
         program_changes = self._config_live_program_changes()
         needs_full = bool(program_changes)
-        if (self._config_combos["Oxygen Sensors"].currentText()
+        if (self._config_combos["Oxygen Sensors"].currentData()
                 == "Disabled (Experimental)"):
             # This calibration choice is only valid together with a full-ROM
             # program gate, even when that gate was already disabled at read time.
@@ -7151,14 +7155,29 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             if not self._check_full_write_transport(b"", self._auto_transfer_route()):
                 return
             requested_changes = {
-                name: cb.currentText()
+                name: cb.currentData()
                 for name, cb in self._config_combos.items()
             }
             cached_full = self._current_full_read_for_connection()
+
+            def archive_source(data):
+                try:
+                    entry = self._verified_ms41_read_backup(data) if cached_full is not None else None
+                    if entry is None:
+                        entry = self._record_full_ecu_read(
+                            data, source="ECU read (pre-config-full-write)")
+                except Exception as error:
+                    self._log(OperatorText('Could not archive the original ECU image: {0}', error), "error")
+                    QMessageBox.critical(
+                        self, ui_language.tr("Full ROM Archive Failed"),
+                        ui_language.tr('The original full ECU image could not be saved in Bins.\n\n{0}', error))
+                    return False
+                self._log(OperatorText('Full ECU image available in Bins: {0}', entry.filename), "ok")
+                return True
+
             if cached_full is not None:
-                self._log(
-                    "Config program edit: reusing this connection's archived full read; "
-                    "no additional ECU read is required.", "ok")
+                if not archive_source(cached_full):
+                    return
                 self._config_write_apply_full(
                     bytearray(cached_full),
                     requested_changes=requested_changes)
@@ -7169,16 +7188,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 change_names = ["Oxygen Sensors = Disabled (Experimental)"]
             details = "\n".join(f"  • {name}" for name in change_names)
             if QMessageBox.warning(
-                    self, "Full ROM Read Required",
-                    "This configuration changes the program region and cannot be "
-                    "written as a 24 KB calibration-only update.\n\n"
-                    f"Full-write trigger:\n{details}\n\n"
-                    "BimmerStein ECU Tool will:\n"
-                    "  1. Read the ECU's current full 256 KB ROM.\n"
-                    "  2. Archive that unmodified image in Bins.\n"
-                    "  3. Patch only the selected configuration fields.\n"
-                    "  4. Pass the result to the normal guarded full-ROM writer.\n\n"
-                    "Continue with the full read?",
+                    self, ui_language.tr("Full ROM Read Required"),
+                    ui_language.tr("This configuration changes the program region and cannot be written as a 24 KB calibration-only update.\n\nFull-write trigger:\n{0}\n\nBimmerStein ECU Tool will:\n  1. Read the ECU's current full 256 KB ROM.\n  2. Archive that unmodified image in Bins.\n  3. Patch only the selected configuration fields.\n  4. Pass the result to the normal guarded full-ROM writer.\n\nContinue with the full read?", details),
                     QMessageBox.Yes | QMessageBox.No,
                     QMessageBox.No) != QMessageBox.Yes:
                 self._log("Config full-ROM read cancelled.", "warn")
@@ -7189,21 +7200,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 return bytes(self._read_image_auto("full", log_fn, progress_fn))
 
             def full_read_success(data):
-                try:
-                    entry = self._record_full_ecu_read(
-                        data, source="ECU read (pre-config-full-write)")
-                except Exception as error:
-                    self._log(
-                        f"Config full write aborted — the source ROM could not be archived: "
-                        f"{error}", "error")
-                    QMessageBox.critical(
-                        self, "Full ROM Archive Failed",
-                        "The ECU read completed, but its unmodified full image could not "
-                        f"be archived in Bins:\n\n{error}\n\n"
-                        "Nothing was patched or written.")
+                if not archive_source(data):
                     return
-                self._log(
-                    f"Unmodified pre-write full ROM archived: {entry.filename}", "ok")
                 # Let the read worker restore the GUI's idle state before the full
                 # writer starts its own guarded worker/port handoff.
                 source_image = bytes(data)
@@ -7227,8 +7225,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
         if len(full_rom) != MS41ECU.FULL_ROM_SIZE:
             QMessageBox.critical(
-                self, "ECU Config Read Failed",
-                f"Expected a 256 KB full ROM, got {len(full_rom):,} bytes.")
+                self, ui_language.tr("ECU Config Read Failed"),
+                ui_language.tr('Expected a 256 KB full ROM, got {0} bytes.', f'{len(full_rom):,}'))
             return
 
         profile = self._live_control_bit_profile()
@@ -7246,36 +7244,31 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if mismatches:
             detail = "\n".join(f"  • {line}" for line in mismatches)
             QMessageBox.critical(
-                self, "Live Full ROM Mismatch — Write Blocked",
-                "The full image selected as the live configuration base does not match "
-                f"the connected ECU:\n\n{detail}\n\nNothing was written.")
+                self, ui_language.tr("Live Full ROM Mismatch — Write Blocked"),
+                ui_language.tr('The full image selected as the live configuration base does not match the connected ECU:\n\n{0}\n\nNothing was written.', detail))
             self._log(
                 "Config full write blocked — the full-read identity does not match the "
                 "connected ECU.", "error")
             return
 
         changes = (dict(requested_changes) if requested_changes is not None else {
-            name: cb.currentText() for name, cb in self._config_combos.items()
+            name: cb.currentData() for name, cb in self._config_combos.items()
         })
         patched, change_log = ecu_config.apply_config(
             full_rom, changes, profile=profile)
         if patched == full_rom:
             QMessageBox.information(
-                self, "No Changes",
-                "The selected configuration already matches the full ECU image — "
-                "nothing to write.")
+                self, ui_language.tr("No Changes"),
+                ui_language.tr("The selected configuration already matches the full ECU image — "
+                "nothing to write."))
             return
 
         actual_changes = [line for line in change_log if line != "No changes."]
         preview = "\n".join(f"  • {line}" for line in actual_changes)
         top_full = getattr(self, "_ecu_softbsl_marker", None) == "T"
         if not top_full and QMessageBox.warning(
-                self, "Confirm Full-ROM Config Patch",
-                "These configuration changes will be applied to the ECU's archived "
-                f"full read:\n\n{preview}\n\n"
-                "This requires a full ROM flash. The normal checksum, flash-family, "
-                "boot-region, backup, transport, and verification safeguards will run "
-                "next. Continue?",
+                self, ui_language.tr("Confirm Full-ROM Config Patch"),
+                ui_language.tr("These configuration changes will be applied to the ECU's archived full read:\n\n{0}\n\nThis requires a full ROM flash. The normal checksum, flash-family, boot-region, backup, transport, and verification safeguards will run next. Continue?", preview),
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No) != QMessageBox.Yes:
             self._log("Config full write cancelled after preview.", "warn")
@@ -7312,17 +7305,17 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         """Build the patched tune, preview the diff, then partial-write it back."""
         import ecu_config
         if len(partial) != MS41ECU.TUNE_SIZE:
-            QMessageBox.critical(self, "ECU Config Read Failed",
-                f"Expected a 24 KB tune from the ECU, got {len(partial):,} bytes.")
+            QMessageBox.critical(self, ui_language.tr("ECU Config Read Failed"),
+                ui_language.tr('Expected a 24 KB tune from the ECU, got {0} bytes.', f'{len(partial):,}'))
             return
 
         profile = self._live_control_bit_profile()
-        changes = {name: cb.currentText() for name, cb in self._config_combos.items()}
+        changes = {name: cb.currentData() for name, cb in self._config_combos.items()}
         patched, _log = ecu_config.apply_config(partial, changes, profile=profile)
         diff = self._config_diff(partial, patched, profile=profile)
         if not diff:
-            QMessageBox.information(self, "No Changes",
-                "The selected control bits already match the ECU — nothing to write.")
+            QMessageBox.information(self, ui_language.tr("No Changes"),
+                ui_language.tr("The selected control bits already match the ECU — nothing to write."))
             return
 
         # Config bytes are covered by the calibration checksum — recompute it.
@@ -7330,24 +7323,13 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         for d in cdet:
             self._log(d)
 
-        # Optional pre-write backup of the tune we just read (already in memory).
-        ans = QMessageBox.question(self, "Back Up First?",
-            "Back up the ECU's current tune before writing this change?",
+        ans = QMessageBox.question(self, ui_language.tr("Back Up First?"),
+            ui_language.tr("Save the ECU's full 256 KiB image in Bins before writing this change?"),
             QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel, QMessageBox.Yes)
         if ans == QMessageBox.Cancel:
             self._log("Config write cancelled.", "warn")
             return
-        if ans == QMessageBox.Yes:
-            try:
-                entry = self._backup_save_bytes(partial, "tune",
-                                                source="ECU read (pre-config-write)")
-                self._refresh_backup_table()
-                self._log(f"Pre-write backup saved: {entry.filename}", "ok")
-            except Exception as e:
-                if QMessageBox.question(self, "Backup Failed",
-                    f"Could not save a backup:\n{e}\n\nWrite anyway?",
-                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
-                    return
+        backup_before_write = ans == QMessageBox.Yes
 
         lines = "".join(
             f"  • {f}: {ol} → {nl}   (Byte {byte}: 0x{old:02X} → 0x{new:02X})\n"
@@ -7371,8 +7353,13 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self._invalidate_current_full_read("calibration configuration write started")
 
         verify_write = self.chk_verify.isChecked()
+        backup_entry = None
 
         def task(log_fn, progress_fn):
+            nonlocal backup_entry
+            if backup_before_write:
+                backup_entry = self._backup_ms41_before_write(
+                    log_fn, progress_fn, source="ECU read (pre-config-write)")
             log_fn("Writing config-modified tune to ECU…")
             self._write_tune_auto(
                 image,
@@ -7383,20 +7370,25 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             return "Config written to ECU — cycle ignition to apply."
 
         def on_success(msg):
+            if backup_entry is not None:
+                self._session_backup_read = True
+                self._refresh_backup_table()
             self._finish_flash_success("Config Written", msg)
 
         def on_failure(err):
-            if isinstance(err, StockWriteNotStarted):
-                self._log(f"Config write not started: {err}", "warn")
-                QMessageBox.warning(self, "ECU Config Write Not Started", str(err))
+            if backup_entry is not None:
+                self._session_backup_read = True
+                self._refresh_backup_table()
+            if isinstance(err, MS41WriteNotStarted) or backup_before_write and backup_entry is None:
+                self._log(OperatorText('Config write not started: {0}', err), "warn")
+                QMessageBox.warning(self, ui_language.tr("ECU Config Write Not Started"), ui_language.tr(str(err)))
                 return
-            self._log(f"Config write FAILED: {err}", "error")
+            self._log(OperatorText('Config write FAILED: {0}', err), "error")
             if self._offer_active_flash_recovery(
                     f"The config/tune write failed after erase began:\n{err}"):
                 return
-            QMessageBox.critical(self, "ECU Config Write Failed",
-                f"Config write failed:\n{err}\n\nIf interrupted mid-write, re-flash "
-                f"the tune before cycling ignition.")
+            QMessageBox.critical(self, ui_language.tr("ECU Config Write Failed"),
+                ui_language.tr('Config write failed:\n{0}\n\nIf interrupted mid-write, re-flash the tune before cycling ignition.', err))
 
         self._run_state_changing_task(
             task, on_success=on_success, on_failure=on_failure)
@@ -7432,19 +7424,19 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         outer.addWidget(self._ms41_eeprom_body)
         self._ms42_ms43_build_data(outer, _PanelSplitter("ecu_data", Qt.Vertical, [360, 160]))
 
-        note = QLabel(
+        note = ui_language.caption(QLabel(
             "Load one exact <b>512-byte physical 24C04</b> image, inspect or edit "
             "it, then write that loaded image through the ECU Agent or CH341A. "
             "Every write saves an immutable before-image and verifies the complete "
             "physical readback."
-        )
+        ))
         note.setWordWrap(True)
         note.setStyleSheet("color:#aaa; padding:6px;")
         lay.addWidget(note)
 
-        image_group = QGroupBox("Loaded EEPROM Image")
+        image_group = ui_language.caption(QGroupBox("Loaded EEPROM Image"), "title")
         image_lay = QVBoxLayout(image_group)
-        self.lbl_eeprom_image_status = QLabel("No EEPROM image loaded.")
+        self.lbl_eeprom_image_status = ui_language.caption(QLabel("No EEPROM image loaded."))
         self.lbl_eeprom_image_status.setWordWrap(True)
         image_lay.addWidget(self.lbl_eeprom_image_status)
         image_row = QHBoxLayout()
@@ -7454,7 +7446,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             self.cb_eeprom_layout.addItem(variant, variant)
         self.cb_eeprom_layout.currentIndexChanged.connect(
             self._on_eeprom_layout_changed)
-        self.chk_eeprom_layout_override = QCheckBox("Manual override")
+        self.chk_eeprom_layout_override = ui_language.caption(QCheckBox("Manual override"))
         self.chk_eeprom_layout_override.toggled.connect(
             self._on_eeprom_layout_override_changed)
         self.btn_eeprom_open = self._op_btn(
@@ -7471,12 +7463,12 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             image_row.addWidget(button)
         image_row.addStretch()
         image_row.addWidget(self.chk_eeprom_layout_override)
-        image_row.addWidget(QLabel("MS41 layout:"))
+        image_row.addWidget(ui_language.caption(QLabel("MS41 layout:")))
         image_row.addWidget(self.cb_eeprom_layout)
         image_lay.addLayout(image_row)
         lay.addWidget(image_group)
 
-        agent_group = QGroupBox("ECU Agent")
+        agent_group = ui_language.caption(QGroupBox("ECU Agent"), "title")
         agent_lay = QVBoxLayout(agent_group)
         self.lbl_eeprom_ram_status = QLabel()
         self.lbl_eeprom_ram_status.setWordWrap(True)
@@ -7497,20 +7489,20 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             agent_row.addWidget(button)
         agent_row.addStretch()
         agent_lay.addLayout(agent_row)
-        agent_note = QLabel(
+        agent_note = ui_language.caption(QLabel(
             "The installed Soft-BSL entry uploads the normal speed-loader stage, "
             "then the EEPROM agent. It tries the selected fast D2XX path first and "
             "falls back to a complete 9600-baud entry before any EEPROM byte write."
-        )
+        ))
         agent_note.setWordWrap(True)
         agent_note.setStyleSheet("color:#aaa;")
         agent_lay.addWidget(agent_note)
         lay.addWidget(agent_group)
 
-        ch341a_group = QGroupBox("CH341A Programmer")
+        ch341a_group = ui_language.caption(QGroupBox("CH341A Programmer"), "title")
         ch341a_lay = QVBoxLayout(ch341a_group)
-        self.lbl_ch341a_status = QLabel(
-            "Not checked. Detect enumerates USB devices without reading the EEPROM.")
+        self.lbl_ch341a_status = ui_language.caption(QLabel(
+            "Not checked. Detect enumerates USB devices without reading the EEPROM."))
         self.lbl_ch341a_status.setWordWrap(True)
         self.lbl_ch341a_status.setStyleSheet("color:#e8c46a;")
         ch341a_lay.addWidget(self.lbl_ch341a_status)
@@ -7535,12 +7527,12 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             ch341a_row.addWidget(button)
         ch341a_row.addStretch()
         ch341a_lay.addLayout(ch341a_row)
-        ch341a_note = QLabel(
+        ch341a_note = ui_language.caption(QLabel(
             "Keep the ECU unpowered and isolated. Every write requires a saved "
             "before-image and an exact full-device readback. Restore Pre-Seed State "
             "uses the captured original bytes; it never guesses between 00 01 02 "
             "and 03 04 05."
-        )
+        ))
         ch341a_note.setWordWrap(True)
         ch341a_note.setStyleSheet("color:#aaa;")
         ch341a_lay.addWidget(ch341a_note)
@@ -7558,7 +7550,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self._ch341a_restore_confirm = _GuiConfirm(
             self, "Restore Pre-Seed EEPROM State?", "RESTORE PRE-SEED")
         self._eeprom_tab_index = self.tabs.count()
-        self.tabs.addTab(tab, "  EEPROM  ")
+        ui_language.tab(self.tabs, tab, "  EEPROM  ")
         self._update_eeprom_buttons()
 
     def _choose_eeprom_path(self, title, prefix):
@@ -7568,7 +7560,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             self,
             title,
             os.path.join(EEPROM_BACKUP_DIR, f"{prefix}_{stamp}.bin"),
-            "EEPROM Images (*.bin);;All Files (*)",
+            ui_language.file_filters("EEPROM Images (*.bin);;All Files (*)"),
         )
         if not path:
             return None
@@ -7577,8 +7569,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if os.path.exists(path):
             QMessageBox.warning(
                 self,
-                "File Already Exists",
-                "EEPROM captures are never overwritten. Choose a new filename.",
+                ui_language.tr("File Already Exists"),
+                ui_language.tr("EEPROM captures are never overwritten. Choose a new filename."),
             )
             return None
         return path
@@ -7679,9 +7671,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             return True
         return QMessageBox.question(
             self,
-            "Replace Modified EEPROM Image?",
-            f"The loaded EEPROM image contains unsaved edits. {action} will "
-            "replace it.\n\nContinue?",
+            ui_language.tr("Replace Modified EEPROM Image?"),
+            ui_language.tr('The loaded EEPROM image contains unsaved edits. {0} will replace it.\n\nContinue?', action),
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         ) == QMessageBox.Yes
@@ -7710,13 +7701,13 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 return None
             fallback = f"The original durable capture remains at:\n{path}"
             self._log(
-                f"EEPROM Bins indexing failed: {error}. {fallback}",
+                OperatorText('EEPROM Bins indexing failed: {0}. {1}', error, fallback),
                 "error",
             )
             QMessageBox.warning(
                 self,
-                "EEPROM Bins Save Failed",
-                f"Could not add the EEPROM image to Bins:\n{error}\n\n{fallback}",
+                ui_language.tr("EEPROM Bins Save Failed"),
+                ui_language.tr('Could not add the EEPROM image to Bins:\n{0}\n\n{1}', error, fallback),
             )
             return None
 
@@ -7728,11 +7719,11 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         try:
             image = Path(path).read_bytes()
         except OSError as error:
-            self._log(f"Could not reopen EEPROM safety image {path}: {error}", "error")
+            self._log(OperatorText('Could not reopen EEPROM safety image {0}: {1}', path, error), "error")
             QMessageBox.warning(
                 self,
-                "EEPROM Safety Image Unavailable",
-                f"Could not reopen the durable EEPROM capture:\n{path}\n\n{error}",
+                ui_language.tr("EEPROM Safety Image Unavailable"),
+                ui_language.tr('Could not reopen the durable EEPROM capture:\n{0}\n\n{1}', path, error),
             )
             return None
         return self._catalogue_eeprom_safety_image(
@@ -7900,7 +7891,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             ch341a_text += (
                 " EEPROM state is uncertain after a write attempt. Perform and save "
                 "a new full Read EEPROM before any further mutation.")
-        self.lbl_ch341a_status.setText(ch341a_text)
+        ui_language.bind(self.lbl_ch341a_status, "text", ch341a_text)
         self.lbl_ch341a_status.setStyleSheet(
             "color:#f47171;" if self._ch341a_write_uncertain else
             "color:#72d572;" if ch341a_ready else "color:#e8c46a;")
@@ -7930,7 +7921,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             status = f"The matching {program_variant} Soft-BSL hook was not detected."
         else:
             status = f"Ready for {program_variant} EEPROM access."
-        self.lbl_eeprom_ram_status.setText(status)
+        ui_language.bind(self.lbl_eeprom_ram_status, "text", status)
 
         self.btn_eeprom_write.setToolTip(
             "Open or load a 512-byte image with the matching ECU layout first."
@@ -7943,15 +7934,14 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             if not self._ch341a_write_uncertain else
             "A previous mutation has an uncertain result. Read and save the complete "
             "EEPROM before writing again.")
-        self.btn_ch341a_restore.setToolTip(
-            "After reconnecting or restarting, Read EEPROM to recover the exact "
+        ui_language.bind(self.btn_ch341a_restore, "toolTip", "After reconnecting or restarting, Read EEPROM to recover the exact "
             "saved pre-seed image. No progression is inferred.")
     def _on_eeprom_load(self):
         path, _ = QFileDialog.getOpenFileName(
             self,
-            "Open EEPROM or ECU Data File",
+            ui_language.tr("Open EEPROM or ECU Data File"),
             EEPROM_BACKUP_DIR,
-            "ECU Data (*.bin *.json);;EEPROM Images (*.bin);;Identity Snapshots (*.json);;All Files (*)",
+            ui_language.file_filters("ECU Data (*.bin *.json);;EEPROM Images (*.bin);;Identity Snapshots (*.json);;All Files (*)"),
         )
         if not path:
             return
@@ -7969,8 +7959,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         except Exception as error:
             QMessageBox.critical(
                 self,
-                "Invalid EEPROM Image",
-                f"The selected file cannot be used:\n{error}",
+                ui_language.tr("Invalid EEPROM Image"),
+                ui_language.tr('The selected file cannot be used:\n{0}', error),
             )
 
     def _on_eeprom_save(self):
@@ -7983,16 +7973,16 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             saved = eeprom_ram.save_capture(path, self._eeprom_image)
         except Exception as error:
             QMessageBox.critical(
-                self, "EEPROM Save Failed", f"Could not save the image:\n{error}")
+                self, ui_language.tr("EEPROM Save Failed"), ui_language.tr('Could not save the image:\n{0}', error))
             return
-        self._log(f"EEPROM image saved to {saved}", "ok")
+        self._log(OperatorText('EEPROM image saved to {0}', saved), "ok")
         self._show_eeprom_image(
             self._eeprom_image,
             str(saved),
             variant=self._eeprom_variant,
         )
         QMessageBox.information(
-            self, "EEPROM Image Saved", f"Saved an exact 512-byte copy to:\n{saved}")
+            self, ui_language.tr("EEPROM Image Saved"), ui_language.tr('Saved an exact 512-byte copy to:\n{0}', saved))
 
     def _run_eeprom_task(
             self, task, on_success, on_failure=None, *,
@@ -8082,7 +8072,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                             capture, candidates))
                 except (OSError, ch341a_eeprom_service.SeedRefused) as error:
                     self._log(
-                        f"Seeded EEPROM detected; Restore unavailable: {error}",
+                        OperatorText('Seeded EEPROM detected; Restore unavailable: {0}', error),
                         "warn")
                 else:
                     if self._ch341a_preseed_capture is None:
@@ -8091,8 +8081,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                             "was found; Restore remains unavailable.", "warn")
                     else:
                         self._log(
-                            "Exact pre-seed backup recovered: "
-                            f"{self._ch341a_preseed_capture.path}", "ok")
+                            OperatorText('Exact pre-seed backup recovered: {0}', self._ch341a_preseed_capture.path), "ok")
             self._ch341a_status = replace(
                 self._ch341a_status, devices=(capture.device,))
             self._ch341a_capture = capture
@@ -8102,7 +8091,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 variant=capture.variant)
             for warning in capture.warnings:
                 self._log(warning, "warn")
-            self._log(f"Stable CH341A EEPROM read archived as {entry.filename}", "ok")
+            self._log(OperatorText('Stable CH341A EEPROM read archived as {0}', entry.filename), "ok")
             self._offer_additional_read_copy(
                 capture.image, entry, "EEPROM", "CH341A EEPROM Read Complete")
             self._update_eeprom_buttons()
@@ -8150,13 +8139,11 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 variant=result.after.variant)
             changed = ", ".join(
                 f"0x{offset:03X}" for offset in result.changed_offsets)
-            self._log(f"CH341A Seed ECU verified; changed only {changed}.", "ok")
+            self._log(OperatorText('CH341A Seed ECU verified; changed only {0}.', changed), "ok")
             QMessageBox.information(
                 self,
-                "Seed ECU Verified",
-                f"Changed and verified only {changed}.\n\n"
-                f"Before-image:\n{result.before.path}\n\n"
-                f"Verified after-image:\n{result.after.path}",
+                ui_language.tr("Seed ECU Verified"),
+                ui_language.tr('Changed and verified only {0}.\n\nBefore-image:\n{1}\n\nVerified after-image:\n{2}', changed, result.before.path, result.after.path),
             )
 
         self._run_eeprom_task(
@@ -8211,14 +8198,14 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 "ok")
             QMessageBox.information(
                 self,
-                "EEPROM Already Matches" if no_change
-                else "CH341A EEPROM Write Verified",
-                ("The connected EEPROM already matches the loaded 512-byte image; "
+                ui_language.tr("EEPROM Already Matches" if no_change
+                else "CH341A EEPROM Write Verified"),
+                ui_language.tr(("The connected EEPROM already matches the loaded 512-byte image; "
                  "no write was sent.\n\n"
                  if no_change else
                  "Verified the exact 512-byte target.\n\n")
                 + f"Before-image:\n{result.before.path}\n\n"
-                + f"Verified image:\n{result.after.path}")
+                + f"Verified image:\n{result.after.path}"))
 
         self._run_eeprom_task(
             task, on_success, on_failure=self._on_ch341a_failure,
@@ -8264,9 +8251,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 variant=result.after.variant)
             self._log("CH341A pre-seed state restored and verified.", "ok")
             QMessageBox.information(
-                self, "Pre-Seed State Restored",
-                f"Restored {result.after.marker.hex(' ')} from the exact saved "
-                f"pre-seed image.\n\nVerified after-image:\n{result.after.path}")
+                self, ui_language.tr("Pre-Seed State Restored"),
+                ui_language.tr('Restored {0} from the exact saved pre-seed image.\n\nVerified after-image:\n{1}', result.after.marker.hex(' '), result.after.path))
 
         self._run_eeprom_task(
             task, on_success, on_failure=self._on_ch341a_failure,
@@ -8287,8 +8273,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             self._log(str(error), "warn")
             QMessageBox.information(
                 self,
-                "CH341A EEPROM Write Cancelled",
-                f"{error}\n\nSaved before-image:\n{error.before.path}",
+                ui_language.tr("CH341A EEPROM Write Cancelled"),
+                ui_language.tr('{0}\n\nSaved before-image:\n{1}', error, error.before.path),
             )
             return
         if isinstance(error, (
@@ -8318,22 +8304,22 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             evidence = [f"Before-image: {error.before.path}"]
             if error.after is not None:
                 evidence.append(f"After-image: {error.after.path}")
-            self._log(f"CH341A EEPROM verification failed: {error}", "error")
+            self._log(OperatorText('CH341A EEPROM verification failed: {0}', error), "error")
             QMessageBox.critical(
                 self,
-                "CH341A EEPROM VERIFICATION FAILED",
-                f"{error}\n\n" + "\n".join(evidence)
+                ui_language.tr("CH341A EEPROM VERIFICATION FAILED"),
+                ui_language.tr(f"{error}\n\n" + "\n".join(evidence)
                 + "\n\nDo not assume the EEPROM state. Inspect both captures before "
-                "attempting recovery.",
+                "attempting recovery."),
             )
             return
         self._ch341a_capture = None
         self._update_eeprom_buttons()
-        self._log(f"CH341A EEPROM operation failed: {error}", "error")
+        self._log(OperatorText('CH341A EEPROM operation failed: {0}', error), "error")
         QMessageBox.critical(
             self,
-            "CH341A EEPROM Operation Failed",
-            f"{error}\n\nNo write was sent unless a saved before-image exists.",
+            ui_language.tr("CH341A EEPROM Operation Failed"),
+            ui_language.tr('{0}\n\nNo write was sent unless a saved before-image exists.', error),
         )
 
     def _on_eeprom_read(self):
@@ -8365,7 +8351,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             self._show_eeprom_image(
                 capture.image, f"Bins: {entry.filename}", capture,
                 capture.preflight.program_variant)
-            self._log(f"Physical EEPROM read archived as {entry.filename}", "ok")
+            self._log(OperatorText('Physical EEPROM read archived as {0}', entry.filename), "ok")
             self._offer_additional_read_copy(
                 capture.image, entry, "EEPROM", "EEPROM Read Complete")
 
@@ -8427,15 +8413,15 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 if no_change else "EEPROM image written and verified.", "ok")
             QMessageBox.information(
                 self,
-                "EEPROM Already Matches" if no_change else "EEPROM Write Verified",
-                ("The connected EEPROM already matches the loaded 512-byte image; "
+                ui_language.tr("EEPROM Already Matches" if no_change else "EEPROM Write Verified"),
+                ui_language.tr(("The connected EEPROM already matches the loaded 512-byte image; "
                  "no write was sent.\n\n"
                  if no_change else
                  "All changed bytes were written with compare-before-write ordering "
                  "and the exact 512-byte target was read back.\n\n")
                 + f"Before backup:\n{path}"
                 + ("" if no_change else
-                   f"\n\nVerified after-image:\n{after_path}"),
+                   f"\n\nVerified after-image:\n{after_path}")),
             )
 
         def on_failure(error):
@@ -8458,8 +8444,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if not port:
             QMessageBox.critical(
                 self,
-                "EEPROM Recovery Port Missing",
-                "The retained EEPROM session has no associated serial port.",
+                ui_language.tr("EEPROM Recovery Port Missing"),
+                ui_language.tr("The retained EEPROM session has no associated serial port."),
             )
             return
         expected_identity = bytes(self._last_ident_raw)
@@ -8510,9 +8496,9 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             self._log("EEPROM retained-session recovery completed.", "ok")
             QMessageBox.information(
                 self,
-                "EEPROM Recovery Complete",
-                "The pending image write was resolved and physically verified. "
-                "Read the EEPROM again before making another change.",
+                ui_language.tr("EEPROM Recovery Complete"),
+                ui_language.tr("The pending image write was resolved and physically verified. "
+                "Read the EEPROM again before making another change."),
             )
 
         def on_failure(error):
@@ -8529,24 +8515,22 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self._update_eeprom_buttons()
         recovery = self._active_eeprom_recovery()
         if recovery is not None:
-            self._log(f"EEPROM write needs retained-session recovery: {error}", "error")
+            self._log(OperatorText('EEPROM write needs retained-session recovery: {0}', error), "error")
             QMessageBox.critical(
                 self,
-                "EEPROM WRITE UNCERTAIN — KEEP IGNITION ON",
-                f"{error}\n\nDo not disconnect the adapter or cycle ignition. "
-                "Use Resolve Pending Write; it first performs a read-only state query "
-                "and never blindly repeats a byte write.",
+                ui_language.tr("EEPROM WRITE UNCERTAIN — KEEP IGNITION ON"),
+                ui_language.tr('{0}\n\nDo not disconnect the adapter or cycle ignition. Use Resolve Pending Write; it first performs a read-only state query and never blindly repeats a byte write.', error),
             )
             return
         if isinstance(error, eeprom_ram.EepromCancelled):
             self._log(str(error), "warn")
-            QMessageBox.information(self, "EEPROM Write Cancelled", str(error))
+            QMessageBox.information(self, ui_language.tr("EEPROM Write Cancelled"), ui_language.operator_message(error))
             return
-        self._log(f"EEPROM operation failed: {error}", "error")
+        self._log(OperatorText('EEPROM operation failed: {0}', error), "error")
         QMessageBox.critical(
             self,
-            "EEPROM Operation Failed",
-            str(error),
+            ui_language.tr("EEPROM Operation Failed"),
+            ui_language.operator_message(error),
         )
 
     # ── Partial / Full tab ───────────────────────────────────────────────
@@ -8555,7 +8539,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         tab = QWidget()
         lay = QVBoxLayout(tab)
 
-        note = QLabel(
+        note = ui_language.caption(QLabel(
             "Convert between a full ROM and its calibration partial: "
             "<b>MS41: 256 / 24 KB</b>, <b>MS42: 512 / 32 KB</b>, "
             "<b>MS43: 512 / 64 KB</b>.<br>"
@@ -8563,7 +8547,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             "useful for editing with a compatible calibration editor.<br>"
             "• <b>Merge</b> puts an edited partial back into a compatible full ROM. "
             "Checksum correction follows the option below."
-        )
+        ))
         note.setWordWrap(True)
         note.setStyleSheet("color:#aaa; padding:6px;")
         lay.addWidget(note)
@@ -8580,12 +8564,12 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         row.addStretch()
         lay.addLayout(row)
 
-        self.chk_merge_fix = QCheckBox("Correct checksums when merging (recommended)")
+        self.chk_merge_fix = ui_language.caption(QCheckBox("Correct checksums when merging"))
         self.chk_merge_fix.setChecked(True)
         self.chk_merge_fix.setStyleSheet("color:#aaa; padding:4px;")
         lay.addWidget(self.chk_merge_fix)
 
-        info = QLabel(
+        info = ui_language.caption(QLabel(
             "For MS41, the partial is the CPU/DS2-order tune partition (DS2 0x10000–0x15FFF), "
             "descrambled from the full ROM — byte-identical to a live tune read, so it edits "
             "with a compatible calibration editor and writes back to the ECU. (file = CPU XOR 0x4000 per 16 KB, so it "
@@ -8595,17 +8579,17 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             "MS42/MS43 use their own calibration file ranges; program and calibration "
             "software IDs must match. Diagnostic reads retain their protected-byte limitations.\n"
             "These are offline file operations — no ECU connection required."
-        )
+        ))
         info.setWordWrap(True)
         info.setStyleSheet("color:#777; padding:6px; font-size:10px;")
         lay.addWidget(info)
         lay.addStretch()
 
-        self.tabs.addTab(tab, "  Partial / Full  ")
+        ui_language.tab(self.tabs, tab, "  Partial / Full  ")
 
     def _on_extract_partial(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "Select Full ROM (256 or 512 KB)", "", "Binary Files (*.bin);;All Files (*)"
+            self, ui_language.tr("Select Full ROM (256 or 512 KB)"), "", ui_language.file_filters("Binary Files (*.bin);;All Files (*)")
         )
         if not path:
             return
@@ -8614,8 +8598,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if ms42_ms43_image.image_profile(data):
             return self._ms42_ms43_extract(data, path)
         if len(data) != MS41ECU.FULL_ROM_SIZE:
-            QMessageBox.critical(self, "Wrong Size",
-                f"Expected a 256 KB full ROM, got {len(data):,} bytes.")
+            QMessageBox.critical(self, ui_language.tr("Wrong Size"),
+                ui_language.tr('Expected a 256 KB full ROM, got {0} bytes.', f'{len(data):,}'))
             return
         # CPU/DS2-order descramble matches ds2.read_partial.
         # A plain data[0x14000:0x1A000] drops the extended AlphaN + SS1v2 high-cal.
@@ -8624,23 +8608,23 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         calid   = MS41ECU.read_calid(data) or "????"
         stem    = os.path.splitext(os.path.basename(path))[0]
         out, _  = QFileDialog.getSaveFileName(
-            self, "Save 24 KB Partial", f"{stem}_partial.bin",
-            "Binary Files (*.bin);;All Files (*)"
+            self, ui_language.tr("Save 24 KB Partial"), timestamped_bin_name(f"{stem}_partial"),
+            ui_language.file_filters("Binary Files (*.bin);;All Files (*)")
         )
         if not out:
             return
-        with open(out, "wb") as f:
-            f.write(partial)
-        self._log(f"Extracted 24 KB partial ({variant}, CAL {calid}) "
-                  f"→ {os.path.basename(out)}", "ok")
-        QMessageBox.information(self, "Partial Extracted",
-            f"Saved 24 KB partial ({variant}, CAL ID {calid}).\n\n"
-            f"CPU/DS2-order tune partition (DS2 0x10000–0x15FFF), descrambled from the "
-            f"full ROM — identical to a live ECU tune read.")
+        try:
+            write_bin(out, partial)
+        except OSError as error:
+            QMessageBox.warning(self, ui_language.tr("File Not Saved"), ui_language.operator_message(error))
+            return
+        self._log(OperatorText('Extracted 24 KB partial ({0}, CAL {1}) → {2}', variant, calid, os.path.basename(out)), "ok")
+        QMessageBox.information(self, ui_language.tr("Partial Extracted"),
+            ui_language.tr('Saved 24 KB partial ({0}, CAL ID {1}).\n\nCPU/DS2-order tune partition (DS2 0x10000–0x15FFF), descrambled from the full ROM — identical to a live ECU tune read.', variant, calid))
 
     def _on_merge_partial(self):
         full_path, _ = QFileDialog.getOpenFileName(
-            self, "Select Donor Full ROM (256 or 512 KB)", "", "Binary Files (*.bin);;All Files (*)"
+            self, ui_language.tr("Select Donor Full ROM (256 or 512 KB)"), "", ui_language.file_filters("Binary Files (*.bin);;All Files (*)")
         )
         if not full_path:
             return
@@ -8649,43 +8633,41 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if ms42_ms43_image.image_profile(full):
             return self._ms42_ms43_merge(full, full_path)
         if len(full) != MS41ECU.FULL_ROM_SIZE:
-            QMessageBox.critical(self, "Wrong Size",
-                f"Donor must be a 256 KB full ROM, got {len(full):,} bytes.")
+            QMessageBox.critical(self, ui_language.tr("Wrong Size"),
+                ui_language.tr('Donor must be a 256 KB full ROM, got {0} bytes.', f'{len(full):,}'))
             return
         part_path, _ = QFileDialog.getOpenFileName(
-            self, "Select 24 KB PARTIAL to merge in", "", "Binary Files (*.bin);;All Files (*)"
+            self, ui_language.tr("Select 24 KB PARTIAL to merge in"), "", ui_language.file_filters("Binary Files (*.bin);;All Files (*)")
         )
         if not part_path:
             return
         with open(part_path, "rb") as f:
             partial = f.read()
         if len(partial) != MS41ECU.TUNE_SIZE:
-            QMessageBox.critical(self, "Wrong Size",
-                f"Partial must be 24 KB ({MS41ECU.TUNE_SIZE:,} bytes), got {len(partial):,}.")
+            QMessageBox.critical(self, ui_language.tr("Wrong Size"),
+                ui_language.tr('Partial must be 24 KB ({0} bytes), got {1}.', f'{MS41ECU.TUNE_SIZE:,}', f'{len(partial):,}'))
             return
 
         donor_error = MS41ECU.check_hybrid(full)
         if donor_error:
             QMessageBox.critical(
-                self, "Hybrid Donor — Merge Blocked",
-                f"The donor full ROM is internally inconsistent:\n\n{donor_error}")
+                self, ui_language.tr("Hybrid Donor — Merge Blocked"),
+                ui_language.tr('The donor full ROM is internally inconsistent:\n\n{0}', donor_error))
             return
 
         full_compat = MS41ECU.read_calibration_compatibility_id(full)
         part_compat = MS41ECU.read_calibration_compatibility_id(partial)
         if not part_compat:
             QMessageBox.critical(
-                self, "Invalid Partial — Merge Blocked",
-                "The partial Firmware Compatibility ID is missing or invalid.")
+                self, ui_language.tr("Invalid Partial — Merge Blocked"),
+                ui_language.tr("The partial Firmware Compatibility ID is missing or invalid."))
             self._log("Merge blocked — invalid partial compatibility ID.", "error")
             return
         if (full_compat and part_compat
                 and full_compat[-2:] != part_compat[-2:]):
             QMessageBox.critical(
-                self, "Firmware Compatibility Mismatch — Merge Blocked",
-                f"Donor compatibility family : ID{full_compat[-2:]}\n"
-                f"Partial compatibility family: ID{part_compat[-2:]}\n\n"
-                "These program/calibration families cannot be merged safely.")
+                self, ui_language.tr("Firmware Compatibility Mismatch — Merge Blocked"),
+                ui_language.tr('Donor compatibility family : ID{0}\nPartial compatibility family: ID{1}\n\nThese program/calibration families cannot be merged safely.', full_compat[-2:], part_compat[-2:]))
             self._log("Merge blocked — Firmware Compatibility ID mismatch.", "error")
             return
 
@@ -8697,37 +8679,44 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 merged, bytes(full[start:start + 3])
             )
         except ValueError as error:
-            QMessageBox.critical(self, "Invalid Donor Coding Family", str(error))
+            QMessageBox.critical(self, ui_language.tr("Invalid Donor Coding Family"), ui_language.operator_message(error))
             return
 
         hybrid_error = MS41ECU.check_hybrid(merged)
         if hybrid_error:
             QMessageBox.critical(
-                self, "Hybrid Result — Merge Blocked",
-                f"The prepared full ROM is internally inconsistent:\n\n{hybrid_error}")
-            self._log(f"Merge blocked — {hybrid_error}", "error")
+                self, ui_language.tr("Hybrid Result — Merge Blocked"),
+                ui_language.tr('The prepared full ROM is internally inconsistent:\n\n{0}', hybrid_error))
+            self._log(OperatorText('Merge blocked — {0}', hybrid_error), "error")
             return
 
         if self.chk_merge_fix.isChecked():
-            merged, cdet = correct_checksums(merged)
-            for d in cdet:
-                self._log(d)
+            try:
+                merged, details = correct_verified_checksums(merged)
+            except ValueError as error:
+                QMessageBox.critical(self, ui_language.tr("Merged checksums could not be verified"), ui_language.operator_message(error))
+                return
+            for detail in details:
+                self._log(detail)
+            checksum_note = "Checksums corrected and verified."
+        else:
+            checksum_note = "Merge checksum correction is off."
 
         stem   = os.path.splitext(os.path.basename(full_path))[0]
         out, _ = QFileDialog.getSaveFileName(
-            self, "Save merged FULL ROM", f"{stem}_merged.bin",
-            "Binary Files (*.bin);;All Files (*)"
+            self, ui_language.tr("Save merged FULL ROM"), timestamped_bin_name(f"{stem}_merged"),
+            ui_language.file_filters("Binary Files (*.bin);;All Files (*)")
         )
         if not out:
             return
-        with open(out, "wb") as f:
-            f.write(merged)
-        ok, _ = verify_checksum(merged)
-        self._log(f"Merged partial into full → {os.path.basename(out)} "
-                  f"(checksums {'OK' if ok else 'NOT verified'})", "ok" if ok else "warn")
-        QMessageBox.information(self, "Merge Complete",
-            f"Saved merged full ROM:\n{os.path.basename(out)}\n\n"
-            f"Checksums: {'valid' if ok else 'NOT fully valid — review log'}.")
+        try:
+            write_bin(out, merged)
+        except OSError as error:
+            QMessageBox.warning(self, ui_language.tr("File Not Saved"), ui_language.operator_message(error))
+            return
+        self._log(OperatorText('Merged partial into full → {0}. {1}', os.path.basename(out), checksum_note), "ok")
+        QMessageBox.information(self, ui_language.tr("Merge Complete"),
+            ui_language.tr('Saved merged full ROM:\n{0}\n\n{1}', os.path.basename(out), checksum_note))
 
     # ── Identity / EWS tab ───────────────────────────────────────────────
     def _build_identity_tab(self):
@@ -8736,7 +8725,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
         # VIN editing is deliberately independent from EWS alignment. Nothing
         # read by this group can arm the EWS write button.
-        vin_group = QGroupBox("VIN Editing")
+        vin_group = ui_language.caption(QGroupBox("VIN Editing"), "title")
         vin_group.setStyleSheet(_SECTION_GB)
         vin_lay = QVBoxLayout(vin_group)
         read_row = QHBoxLayout()
@@ -8744,18 +8733,17 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             "Read BOOT Identity", "#1e5080", self._on_identity_read_flash_ecu)
         self.btn_id_read_flash_ecu.setMaximumWidth(210)
         self.btn_id_read_flash_ecu.setEnabled(False)
-        self.btn_id_read_flash_ecu.setToolTip(
-            "Requires Soft-BSL. Reads 16 KB on BOTTOM or the complete fused 64 KB SA7 sector "
+        ui_language.bind(self.btn_id_read_flash_ecu, "toolTip", "Requires Soft-BSL. Reads 16 KB on BOTTOM or the complete fused 64 KB SA7 sector "
             "on 29F400 TOP, with automatic baud fallback. A full 256 KB backup can be created "
             "first and reused without a second ECU read.")
         read_row.addWidget(self.btn_id_read_flash_ecu)
-        self.lbl_identity_cache = QLabel("No BOOT identity data cached")
+        self.lbl_identity_cache = ui_language.caption(QLabel("No BOOT identity data cached"))
         self.lbl_identity_cache.setStyleSheet("color:#888; padding-left:8px;")
         read_row.addWidget(self.lbl_identity_cache)
         read_row.addStretch()
         vin_lay.addLayout(read_row)
 
-        self.identity_data_group = id_group = QGroupBox("BOOT Identity Data")
+        self.identity_data_group = id_group = ui_language.caption(QGroupBox("BOOT Identity Data"), "title")
         id_group.setStyleSheet(_SECTION_GB)
         identity_layout = QVBoxLayout(id_group)
         self.identity_splitter = _PanelSplitter("identity", Qt.Horizontal, [380, 480])
@@ -8771,7 +8759,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 ("Source", "source"), ("Part #", "part"),
                 ("DME Serial", "serial"), ("ISN (display only)", "isn"),
                 ("VIN", "vin")]):
-            lk = QLabel(f"{label}:")
+            lk = ui_language.caption(QLabel(f"{label}:"))
             lk.setStyleSheet("font-weight:bold; color:#aaa; min-width:120px;")
             lv = QLabel("—")
             lv.setStyleSheet("color:#e0e0e0;")
@@ -8781,7 +8769,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             grid.addWidget(lv, row, 1)
             self._id_labels[key] = lv
             self._id_field_names[key] = lk
-        self.identity_strings_label = strings_label = QLabel("Boot strings:")
+        self.identity_strings_label = strings_label = ui_language.caption(QLabel("Boot strings:"))
         strings_label.setStyleSheet("font-weight:bold; color:#aaa;")
         self.id_boot_strings = _CompactTextEdit()
         self.id_boot_strings.setReadOnly(True)
@@ -8798,15 +8786,15 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         vin_lay.addWidget(id_group, 1)
 
         edit_row = QHBoxLayout()
-        edit_row.addWidget(QLabel("Current VIN:"))
+        edit_row.addWidget(ui_language.caption(QLabel("Current VIN:")))
         self.id_vin_current = QLineEdit()
         self.id_vin_current.setReadOnly(True)
-        self.id_vin_current.setPlaceholderText("Read BOOT Identity first")
+        ui_language.bind(self.id_vin_current, "placeholderText", "Read BOOT Identity first")
         self.id_vin_current.setFont(QFont("Courier New", 10))
         edit_row.addWidget(self.id_vin_current)
-        edit_row.addWidget(QLabel("New VIN:"))
+        edit_row.addWidget(ui_language.caption(QLabel("New VIN:")))
         self.id_vin_custom = QLineEdit()
-        self.id_vin_custom.setPlaceholderText("17-character VIN")
+        ui_language.bind(self.id_vin_custom, "placeholderText", "17-character VIN")
         self.id_vin_custom.setMaxLength(17)
         self.id_vin_custom.setFont(QFont("Courier New", 10))
         self.id_vin_custom.textChanged.connect(self._update_identity_write_state)
@@ -8820,7 +8808,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self.id_vin_current.setMaximumWidth(300)
         self.id_vin_custom.setMaximumWidth(300)
         vin_lay.addLayout(edit_row)
-        self.lbl_vin_validation = QLabel("Read BOOT Identity to begin.")
+        self.lbl_vin_validation = ui_language.caption(QLabel("Read BOOT Identity to begin."))
         self.lbl_vin_validation.setStyleSheet("color:#888;")
         vin_lay.addWidget(self.lbl_vin_validation)
         self.vin_ews_splitter = _PanelSplitter("vin-ews", Qt.Vertical, [250, 170])
@@ -8828,8 +8816,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         lay.addWidget(self.vin_ews_splitter, 1)
 
         # EWS alignment owns its own fresh live ISN state.
-        self.ews_group = ews_group = QGroupBox(
-            "EWS2 Alignment  (write the DME's 4-digit ISN to the immobilizer, module 0x44)")
+        self.ews_group = ews_group = ui_language.caption(QGroupBox(
+            "EWS2 Alignment  (write the DME's 4-digit ISN to the immobilizer, module 0x44)"), "title")
         ews_group.setStyleSheet(_SECTION_GB)
         ews_lay = QVBoxLayout(ews_group)
         ews_read_row = QHBoxLayout()
@@ -8837,15 +8825,14 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             "Read ISN", "#2a5d3a", self._on_identity_read_ecu)
         self.btn_id_read_ecu.setMaximumWidth(150)
         self.btn_id_read_ecu.setEnabled(False)
-        self.btn_id_read_ecu.setToolTip(
-            "Read only the authoritative four-digit DME ISN. This fresh live value is the "
+        ui_language.bind(self.btn_id_read_ecu, "toolTip", "Read only the authoritative four-digit DME ISN. This fresh live value is the "
             "only source allowed to arm Send to EWS.")
         ews_read_row.addWidget(self.btn_id_read_ecu)
-        self.ews_isn_label = QLabel("DME ISN:")
+        self.ews_isn_label = ui_language.caption(QLabel("DME ISN:"))
         ews_read_row.addWidget(self.ews_isn_label)
         self.id_ews_isn = QLineEdit()
         self.id_ews_isn.setReadOnly(True)
-        self.id_ews_isn.setPlaceholderText("Not read")
+        ui_language.bind(self.id_ews_isn, "placeholderText", "Not read")
         self.id_ews_isn.setAlignment(Qt.AlignCenter)
         self.id_ews_isn.setFixedWidth(110)
         self.id_ews_isn.setFont(QFont("Courier New", 12, QFont.Bold))
@@ -8853,7 +8840,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             "background:#1a1a1a; color:#7ec8e3; border:1px solid #444; padding:3px;")
         ews_read_row.addWidget(self.id_ews_isn)
         ews_lay.addLayout(ews_read_row)
-        ews_lay.addWidget(QLabel("EWS Alignment log:"))
+        ews_lay.addWidget(ui_language.caption(QLabel("EWS Alignment log:")))
         self.id_ews_frames = _CompactTextEdit()
         self.id_ews_frames.setReadOnly(True)
         self.id_ews_frames.setFont(QFont("Courier New", 9))
@@ -8867,14 +8854,13 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             "Virginize ECU…", "#7a2d2d", self._ms42_ms43_virginize)
         self.btn_virginize.setEnabled(False)
         self.btn_virginize.setVisible(False)
-        self.btn_virginize.setToolTip(
-            "Reset MS42/MS43 ISN and pairing data, with optional VIN and programming history erasure. "
+        ui_language.bind(self.btn_virginize, "toolTip", "Reset MS42/MS43 ISN and pairing data, with optional VIN and programming history erasure. "
             "EWS alignment is not performed.")
         ews_read_row.addWidget(self.btn_virginize)
         ews_read_row.addStretch()
         self.vin_ews_splitter.addWidget(ews_group)
         self.vin_ews_splitter.setStretchFactor(1, 1)
-        self.tabs.addTab(tab, "  VIN / EWS  ")
+        ui_language.tab(self.tabs, tab, "  VIN / EWS  ")
 
     def _show_identity(self, data, source):
         """Show identity and retain the complete erase sector needed for this bank.
@@ -8953,8 +8939,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             "\n".join(f"0x{offset:05X}: {text}" for offset, text in strings)
             if strings else "No conservative printable strings found.")
         stamp = self._identity_cache_time.strftime("%H:%M:%S")
-        self.lbl_identity_cache.setText(
-            f"Cached from current ECU • {len(sector_data) // 1024} KB erase sector • {stamp}")
+        ui_language.bind(self.lbl_identity_cache, "text", 'Cached from current ECU • {0} KB erase sector • {1}', len(sector_data) // 1024, stamp)
         self.lbl_identity_cache.setStyleSheet("color:#9ece6a; padding-left:8px;")
         if info.notes:
             self._log("BOOT identity layout notes: " + "; ".join(info.notes), "warn")
@@ -8970,9 +8955,9 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self.id_boot_strings.clear()
         self.id_vin_current.clear()
         self.id_vin_custom.clear()
-        self.lbl_identity_cache.setText("No BOOT identity data cached")
+        ui_language.bind(self.lbl_identity_cache, "text", "No BOOT identity data cached")
         self.lbl_identity_cache.setStyleSheet("color:#888; padding-left:8px;")
-        self.lbl_vin_validation.setText("Read BOOT Identity to begin.")
+        ui_language.bind(self.lbl_vin_validation, "text", "Read BOOT Identity to begin.")
         self.lbl_vin_validation.setStyleSheet("color:#888;")
         self.btn_id_vin_apply.setEnabled(False)
         self.id_ews_isn.clear()
@@ -9057,16 +9042,17 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
     def _ask_identity_backup_choice(self):
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Question)
-        box.setWindowTitle("Create a Full FLASH Backup?")
-        box.setText(
-            "Before reading the BOOT identity data, would you like to create a complete "
+        ui_language.bind(box, "windowTitle", "Create a Full FLASH Backup?")
+        ui_language.bind(box, "text", "Before reading the BOOT identity data, would you like to create a complete "
             "256 KB FLASH backup?")
-        box.setInformativeText(
+        box.setInformativeText(ui_language.tr(
             "A full backup is recommended and will be saved in Bins. If you continue without "
             "one, Soft-BSL reads only the identity data needed for this bank: 16 KB on BOTTOM "
-            "or the complete 64 KB fused SA7 erase sector on 29F400 TOP.")
-        backup_btn = box.addButton("Create Full Backup", QMessageBox.AcceptRole)
-        continue_btn = box.addButton("Continue Without Full Backup", QMessageBox.ActionRole)
+            "or the complete 64 KB fused SA7 erase sector on 29F400 TOP.\n\n"
+            "Keep ignition ON and the engine stopped. The RAM read suspends normal ECU "
+            "operation and restarts the ECU when it finishes."))
+        backup_btn = box.addButton(ui_language.tr("Create Full Backup"), QMessageBox.AcceptRole)
+        continue_btn = box.addButton(ui_language.tr("Continue Without Full Backup"), QMessageBox.ActionRole)
         cancel_btn = box.addButton(QMessageBox.Cancel)
         box.setDefaultButton(backup_btn)
         box.exec_()
@@ -9084,13 +9070,13 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if self._is_ms42_ms43():
             return self._ms42_ms43_read_vin()
         if not self._ds2:
-            QMessageBox.warning(self, "Not Connected", "Connect to the ECU first.")
+            QMessageBox.warning(self, ui_language.tr("Not Connected"), ui_language.tr("Connect to the ECU first."))
             return
         if not self._fast_read_available():
             QMessageBox.critical(
-                self, "Soft-BSL Required",
-                "BOOT identity access requires an installed Soft-BSL loader and an active FTDI "
-                "D2XX connection. DS2 is not used for this VIN workflow.")
+                self, ui_language.tr("Soft-BSL Required"),
+                ui_language.tr("BOOT identity access requires an installed Soft-BSL loader and an active FTDI "
+                "D2XX connection. DS2 is not used for this VIN workflow."))
             return
 
         current_key = self._identity_connection_key()
@@ -9098,9 +9084,9 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if (cached_full is not None
                 and len(cached_full) == identity.FULL_ROM_SIZE
                 and getattr(self, "_last_full_read_key", None) == current_key):
-            self._show_identity(cached_full, "current-session full backup")
+            self._show_identity(cached_full, "current-session full ECU read")
             self._log(
-                "BOOT identity reused from the current connection's archived full backup; "
+                "BOOT identity reused from the current connection's full ECU read; "
                 "no additional ECU read was needed.", "ok")
             return
 
@@ -9130,7 +9116,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             label = ("complete 64 KB fused TOP SA7 sector"
                      if half == "T" else "16 KB BOOT identity window")
             log_fn(
-                f"Fast (Soft-BSL) read - {label}, high baud with automatic fallback.", "ok")
+                OperatorText('Fast (Soft-BSL) read - {0}, high baud with automatic fallback.', label), "ok")
             data = self._run_via_softbsl(
                 lambda port, pf, lf: softbsl_service.read_identity_data(
                     port, "high", pf, lf, chip_family=chip_family, half=half),
@@ -9147,21 +9133,18 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                     entry = self._record_full_ecu_read(
                         data, source="ECU read (VIN editor)")
                 except Exception as error:
-                    self._log(f"VIN-editor full backup archive failed: {error}", "error")
+                    self._log(OperatorText('VIN-editor full backup archive failed: {0}', error), "error")
                     QMessageBox.critical(
-                        self, "Full Backup Could Not Be Saved",
-                        f"The complete FLASH was read, but it could not be persisted in Bins:\n"
-                        f"{error}\n\nBOOT identity loading was cancelled so the operation is not "
-                        "presented as backed up. Retry and choose whether to continue without one.")
+                        self, ui_language.tr("Full Backup Could Not Be Saved"),
+                        ui_language.tr('The complete FLASH was read, but it could not be persisted in Bins:\n{0}\n\nBOOT identity loading was cancelled so the operation is not presented as backed up. Retry and choose whether to continue without one.', error))
                     return
                 self._show_identity(data, entry.filename)
                 self._log(
-                    f"Full FLASH backup archived as {entry.filename}; BOOT identity borrowed from it.",
+                    OperatorText('Full FLASH backup archived as {0}; BOOT identity borrowed from it.', entry.filename),
                     "ok")
                 QMessageBox.information(
-                    self, "Full Backup and BOOT Read Complete",
-                    f"The complete 256 KB FLASH was archived in Bins as:\n{entry.filename}\n\n"
-                    "BOOT identity data was loaded from that backup without a second ECU read.")
+                    self, ui_language.tr("Full Backup and BOOT Read Complete"),
+                    ui_language.tr('The complete 256 KB FLASH was archived in Bins as:\n{0}\n\nBOOT identity data was loaded from that backup without a second ECU read.', entry.filename))
             else:
                 self._show_identity(data, "live ECU • cached only")
                 self._log(
@@ -9174,7 +9157,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if self._is_ms42_ms43():
             return self._ms42_ms43_ews()
         if not self._ds2:
-            QMessageBox.warning(self, "Not Connected", "Connect to the ECU first.")
+            QMessageBox.warning(self, ui_language.tr("Not Connected"), ui_language.tr("Connect to the ECU first."))
             return
         connection_key = self._identity_connection_key()
 
@@ -9184,7 +9167,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
         def on_done(isn):
             self._set_isn(isn, connection_key)
-            self._log(f"EWS workflow: fresh DME ISN {isn} read for the current connection.", "ok")
+            self._log(OperatorText('EWS workflow: fresh DME ISN {0} read for the current connection.', isn), "ok")
 
         self._run_task(task, on_success=on_done)
 
@@ -9196,23 +9179,23 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         cache_key = self._identity_cache_key
         if not cache_key or cache_key != self._identity_connection_key():
             QMessageBox.critical(
-                self, "BOOT Cache Does Not Match",
-                "The cached BOOT data does not belong to the current ECU connection. "
-                "Read BOOT Identity again before writing.")
+                self, ui_language.tr("BOOT Cache Does Not Match"),
+                ui_language.tr("The cached BOOT data does not belong to the current ECU connection. "
+                "Read BOOT Identity again before writing."))
             self._update_identity_write_state()
             return
         half = getattr(self, "_ecu_softbsl_marker", None)
         chip_family = self._fast_chip_family()
         if chip_family not in ("amd", "intel") or not self._fast_read_available():
             QMessageBox.critical(
-                self, "Safe Sector Writer Unavailable",
-                "Writing VIN requires a detected AMD/Intel flash family, the installed Soft-BSL "
-                "loader, and an active FTDI D2XX connection. Plain DS2 cannot erase this sector.")
+                self, ui_language.tr("Safe Sector Writer Unavailable"),
+                ui_language.tr("Writing VIN requires a detected AMD/Intel flash family, the installed Soft-BSL "
+                "loader, and an active FTDI D2XX connection. Plain DS2 cannot erase this sector."))
             return
         if half == "T" and chip_family != "amd":
             QMessageBox.critical(
-                self, "TOP Geometry Mismatch",
-                "The TOP-bank VIN workflow requires AMD/29F400 coarse 64 KB SA7 geometry.")
+                self, ui_language.tr("TOP Geometry Mismatch"),
+                ui_language.tr("The TOP-bank VIN workflow requires AMD/29F400 coarse 64 KB SA7 geometry."))
             return
 
         new_vin = self.id_vin_custom.text().strip().upper()
@@ -9220,7 +9203,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         try:
             target_boot = bytes(identity.set_boot_vin(self._identity_boot_data, new_vin))
         except ValueError as error:
-            QMessageBox.warning(self, "Invalid VIN", str(error))
+            QMessageBox.warning(self, ui_language.tr("Invalid VIN"), ui_language.operator_message(error))
             return
         if new_vin == current_vin:
             return
@@ -9233,9 +9216,9 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                                if half == "T" else identity.IDENTITY_SECTOR_OFF)
         if len(original_sector) != expected_sector_size or sector_off != expected_sector_off:
             QMessageBox.critical(
-                self, "Incomplete BOOT Cache",
-                "The cached erase sector does not match the active bank geometry. "
-                "Read BOOT Identity again before writing.")
+                self, ui_language.tr("Incomplete BOOT Cache"),
+                ui_language.tr("The cached erase sector does not match the active bank geometry. "
+                "Read BOOT Identity again before writing."))
             return
         target_sector = bytearray(original_sector)
         boot_rel = identity.VIN_OFF - identity.BOOT_DATA_OFF
@@ -9247,9 +9230,9 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                    if old != new]
         if not changed or any(index < vin_lo or index >= vin_hi for index in changed):
             QMessageBox.critical(
-                self, "VIN Write Construction Blocked",
-                "The proposed sector image contains an unexpected change outside the packed VIN field. "
-                "Nothing was written.")
+                self, ui_language.tr("VIN Write Construction Blocked"),
+                ui_language.tr("The proposed sector image contains an unexpected change outside the packed VIN field. "
+                "Nothing was written."))
             return
 
         hardware_note = (
@@ -9263,17 +9246,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             "Recover over Soft-BSL if the loader remains reachable; hardware BSL is the backstop.")
         battery_notice = self._prewrite_battery_notice()
         typed, accepted = QInputDialog.getText(
-            self, "BRICK-CLASS — Write VIN",
-            f"Current VIN: {current_vin or '<not programmed>'}\n"
-            f"New VIN:     {new_vin}\n\n"
-            "Flash cannot update only 13 bytes. This operation will erase and rewrite the complete "
-            f"{sector_label} erase sector, preserving every cached byte except the VIN.\n\n"
-            "Immediately before erase, the tool will reread the live sector, require an exact cache "
-            f"match, save a {expected_sector_size // 1024} KB recovery snapshot, and verify the complete "
-            "sector afterward.\n\n"
-            "Loss of ECU power or communication can leave this bank unbootable. "
-            f"{recovery_route}{hardware_note}\n\n"
-            f"{battery_notice}\n\nType  WRITE VIN  to proceed:")
+            self, ui_language.tr("BRICK-CLASS — Write VIN"),
+            ui_language.tr('Current VIN: {0}\nNew VIN:     {1}\n\nFlash cannot update only 13 bytes. This operation will erase and rewrite the complete {2} erase sector, preserving every cached byte except the VIN.\n\nImmediately before erase, the tool will reread the live sector, require an exact cache match, save a {3} KB recovery snapshot, and verify the complete sector afterward.\n\nLoss of ECU power or communication can leave this bank unbootable. {4}{5}\n\n{6}\n\nType  WRITE VIN  to proceed:', current_vin or '<not programmed>', new_vin, sector_label, expected_sector_size // 1024, recovery_route, hardware_note, battery_notice))
         if not accepted or typed.strip() != "WRITE VIN":
             self._log("VIN write cancelled at the brick-class confirmation.", "warn")
             return
@@ -9282,8 +9256,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
         def task(log_fn, progress_fn):
             log_fn(
-                f"Preflight: rereading the live {expected_sector_size // 1024} KB identity "
-                "erase sector through Soft-BSL before any erase…")
+                OperatorText('Preflight: rereading the live {0} KB identity erase sector through Soft-BSL before any erase…', expected_sector_size // 1024))
             live_sector = self._run_via_softbsl(
                 lambda port, pf, lf: softbsl_service.read_identity_sector(
                     port, "high", pf, lf, chip_family=chip_family, half=half),
@@ -9309,20 +9282,17 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 os.fsync(recovery_file.fileno())
             self._last_identity_recovery_path = recovery_path
             log_fn(
-                f"Pre-erase {expected_sector_size // 1024} KB recovery snapshot persisted: "
-                f"{recovery_path}", "ok")
+                OperatorText('Pre-erase {0} KB recovery snapshot persisted: {1}', expected_sector_size // 1024, recovery_path), "ok")
 
             log_fn(
-                f"Starting {sector_label} VIN write ({len(changed)} packed-VIN byte(s) differ; "
-                f"{expected_sector_size // 1024} KB erase sector preserved/rebuilt).", "warn")
+                OperatorText('Starting {0} VIN write ({1} packed-VIN byte(s) differ; {2} KB erase sector preserved/rebuilt).', sector_label, len(changed), expected_sector_size // 1024), "warn")
             self._run_via_softbsl(
                 lambda port, pf, lf: softbsl_service.write_identity_sector(
                     port, target_sector, self._softbsl_prompt, lf,
                     baud="high", progress_cb=pf, chip_family=chip_family, half=half),
                 log_fn, progress_fn)
             log_fn(
-                f"Independent verify: rereading every byte of the {expected_sector_size // 1024} KB "
-                "identity sector through Soft-BSL…")
+                OperatorText('Independent verify: rereading every byte of the {0} KB identity sector through Soft-BSL…', expected_sector_size // 1024))
             readback = self._run_via_softbsl(
                 lambda port, pf, lf: softbsl_service.read_identity_sector(
                     port, "high", pf, lf, chip_family=chip_family, half=half),
@@ -9340,8 +9310,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 raise RuntimeError(
                     f"sector bytes verified, but VIN decoded as {decoded.vin!r} instead of {new_vin!r}")
             log_fn(
-                f"Complete {expected_sector_size // 1024} KB read-back verification passed; "
-                "the new VIN decodes correctly.", "ok")
+                OperatorText('Complete {0} KB read-back verification passed; the new VIN decodes correctly.', expected_sector_size // 1024), "ok")
             return target_boot, target_sector, recovery_path
 
         def on_done(result):
@@ -9364,24 +9333,21 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             self._show_identity(
                 written_sector if half == "T" else written_boot,
                 "live ECU • verified after VIN write")
-            self._log(f"VIN write completed and verified: {current_vin or 'blank'} → {new_vin}", "ok")
+            self._log(OperatorText('VIN write completed and verified: {0} → {1}', current_vin or 'blank', new_vin), "ok")
             QMessageBox.information(
-                self, "VIN Write Complete",
-                f"VIN written and independently verified:\n\n{new_vin}\n\n"
-                f"The complete {expected_sector_size // 1024} KB sector matched byte-for-byte.\n"
-                f"Recovery snapshot retained at:\n{recovery_path}")
+                self, ui_language.tr("VIN Write Complete"),
+                ui_language.tr('VIN written and independently verified:\n\n{0}\n\nThe complete {1} KB sector matched byte-for-byte.\nRecovery snapshot retained at:\n{2}', new_vin, expected_sector_size // 1024, recovery_path))
 
         def on_failure(error_msg):
             snapshot = getattr(self, "_last_identity_recovery_path", None)
             extra = f"\n\nRecovery snapshot:\n{snapshot}" if snapshot else ""
-            self._log(f"VIN sector write failed: {error_msg}", "error")
+            self._log(OperatorText('VIN sector write failed: {0}', error_msg), "error")
             if self._offer_active_flash_recovery(
                     f"The identity-sector write failed after erase began:\n{error_msg}{extra}"):
                 return
             QMessageBox.critical(
-                self, "VIN Write Failed",
-                f"{error_msg}{extra}\n\nReview the operation log. If erase began, do not rely on the ECU "
-                "until the identity sector has been recovered and verified.")
+                self, ui_language.tr("VIN Write Failed"),
+                ui_language.tr('{0}{1}\n\nReview the operation log. If erase began, do not rely on the ECU until the identity sector has been recovered and verified.', error_msg, extra))
 
         self._run_state_changing_task(
             task, on_success=on_done, on_failure=on_failure)
@@ -9394,19 +9360,14 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if not (self._ds2 and isn and isn.isdigit() and len(isn) == 4
                 and self._identity_isn_key == connection_key):
             QMessageBox.warning(
-                self, "EWS Align",
-                "Connect and use Read ISN for this ECU connection before sending to EWS.")
+                self, ui_language.tr("EWS Align"),
+                ui_language.tr("Connect and use Read ISN for this ECU connection before sending to EWS."))
             self._set_isn(None)
             return
         f = identity.ews_frames(isn)
         ok = QMessageBox.warning(
-            self, "Write ISN to EWS?",
-            f"This writes the ISN to the EWS2 immobilizer (module 0x44) — a LIVE immobilizer change.\n\n"
-            f"DME ISN: {isn}\n"
-            f"Validated EWS2 encoded value: 0x{f['hex_value']:03X}\n\n"
-            "The DME ISN will be reread immediately before the write and must still match. "
-            "Success is reported only after a checksum-valid EWS acknowledgement.\n\n"
-            "After it succeeds, turn the ignition OFF for 15 seconds.\n\nProceed?",
+            self, ui_language.tr("Write ISN to EWS?"),
+            ui_language.tr('This writes the ISN to the EWS2 immobilizer (module 0x44) — a LIVE immobilizer change.\n\nDME ISN: {0}\nValidated EWS2 encoded value: 0x{1}\n\nThe DME ISN will be reread immediately before the write and must still match. Success is reported only after a checksum-valid EWS acknowledgement.\n\nAfter it succeeds, turn the ignition OFF for 15 seconds.\n\nProceed?', isn, f"{f['hex_value']:03X}"),
             QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
         if ok != QMessageBox.Yes:
             return
@@ -9417,8 +9378,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             if fresh_isn != isn:
                 raise RuntimeError(
                     f"DME ISN changed from {isn} to {fresh_isn}; EWS write blocked before transmission")
-            log_fn(f"DME ISN recheck passed: {fresh_isn}", "ok")
-            log_fn(f"EWS write: {write_frame.hex(' ').upper()}")
+            log_fn(OperatorText('DME ISN recheck passed: {0}', fresh_isn), "ok")
+            log_fn(OperatorText('EWS write: {0}', write_frame.hex(' ').upper()))
             response = bytes(self._ds2.send_frame(write_frame, resp_addr=0x44))
             # the legacy utility's response parser removes the checksum and accepts
             # exactly three remaining bytes, i.e. a four-byte complete DS2 frame.
@@ -9434,11 +9395,11 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 f"DME ISN: {isn}\n"
                 f"EWS encoded value: 0x{encoded:03X}\n"
                 f"Validated acknowledgement: {bytes(resp).hex(' ').upper()}")
-            self._log(f"EWS exact acknowledgement: {bytes(resp).hex(' ').upper()}", "ok")
+            self._log(OperatorText('EWS exact acknowledgement: {0}', bytes(resp).hex(' ').upper()), "ok")
             QMessageBox.information(
-                self, "EWS Aligned",
-                "EWS returned the expected checksum-valid acknowledgement. "
-                "Turn the ignition OFF for 15 seconds.")
+                self, ui_language.tr("EWS Aligned"),
+                ui_language.tr("EWS returned the expected checksum-valid acknowledgement. "
+                "Turn the ignition OFF for 15 seconds."))
             self._identity_isn = None
             self._identity_isn_key = None
             self.id_ews_isn.clear()
@@ -9446,8 +9407,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
         def on_failure(error_msg):
             self._set_isn(None)
-            self._log(f"EWS alignment failed: {error_msg}", "error")
-            QMessageBox.critical(self, "EWS Alignment Failed", str(error_msg))
+            self._log(OperatorText('EWS alignment failed: {0}', error_msg), "error")
+            QMessageBox.critical(self, ui_language.tr("EWS Alignment Failed"), ui_language.tr(str(error_msg)))
 
         self._run_state_changing_task(
             task, on_success=on_done, on_failure=on_failure)
@@ -9459,14 +9420,14 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self._softbsl_prompt = _GuiPrompt(self)   # main-thread-owned blocking prompt
         self._softbsl_confirm = _GuiConfirm(self)
 
-        warn = QLabel("Keep ignition ON during Soft-BSL operations and follow the prompts. "
+        warn = ui_language.caption(QLabel("Keep ignition ON during Soft-BSL operations and follow the prompts. "
                       "Writing the TOP backup bank replaces its bootloader as well as its firmware. "
-                      "Always start from the intact BOTTOM working bank.")
+                      "Always start from the intact BOTTOM working bank."))
         warn.setWordWrap(True)
         warn.setStyleSheet("color:#e8c46a;")
         lay.addWidget(warn)
 
-        order = QLabel("Install once for normal Flash-tab reads/writes. Use the TOP section below only for a dual-bank 29F400.")
+        order = ui_language.caption(QLabel("Install once for normal Flash-tab reads/writes. Use the TOP section below only for a dual-bank 29F400."))
         order.setWordWrap(True)
         order.setStyleSheet("color:#888; font-style:italic;")
         lay.addWidget(order)
@@ -9477,38 +9438,35 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self._update_d2xx_warning()
 
         # ── ① install soft-BSL loader (one-click, in-process service) ──
-        inst = QGroupBox("①  Install Soft-BSL  (prepare image → one ignition cycle → write → verify)")
+        inst = ui_language.caption(QGroupBox("①  Install Soft-BSL  (prepare image → one ignition cycle → write → verify)"), "title")
         inst.setStyleSheet(_SECTION_GB)
         ig = QVBoxLayout(inst)
-        inst_help = QLabel(
+        inst_help = ui_language.caption(QLabel(
             "Uses an ECU read or base .bin (skips the full read); cycle ignition once when prompted. Identity/AIF can be preserved.\n"
-            "Calibration is preserved only for matching, consistent MS41 versions. Conversion replaces it and requires explicit full-write approval.")
+            "Calibration is preserved only for matching, consistent MS41 versions. Conversion replaces it and requires explicit full-write approval."))
         inst_help.setWordWrap(True)
         inst_help.setStyleSheet("color:#888;")
         ig.addWidget(inst_help)
         r3 = QHBoxLayout()
-        self.chk_install_calguard = QCheckBox("Add cal_guard no-brick version gate (recommended)")
+        self.chk_install_calguard = ui_language.caption(QCheckBox("Add cal_guard no-brick version gate (recommended)"))
         self.chk_install_calguard.setChecked(True)
         r3.addWidget(self.chk_install_calguard)
-        self.chk_install_force_base = QCheckBox("Use base .bin (skip ECU read)")
-        self.chk_install_force_base.setToolTip(
-            "Choose a full, consistent MS41.0-MS41.3 ROM and use it directly as the patch base instead of "
+        self.chk_install_force_base = ui_language.caption(QCheckBox("Use base .bin (skip ECU read)"))
+        ui_language.bind(self.chk_install_force_base, "toolTip", "Choose a full, consistent MS41.0-MS41.3 ROM and use it directly as the patch base instead of "
             "reading 256 KB from the connected ECU. Intended for fresh/rebuild workflows.")
         r3.addWidget(self.chk_install_force_base)
         r3.addStretch()
         ig.addLayout(r3)
         r4 = QHBoxLayout()
-        self.chk_install_preserve_identity = QCheckBox("Preserve ECU identity / AIF history")
+        self.chk_install_preserve_identity = ui_language.caption(QCheckBox("Preserve ECU identity / AIF history"))
         self.chk_install_preserve_identity.setChecked(True)
-        self.chk_install_preserve_identity.setToolTip(
-            "When a base .bin is used, read the connected ECU's production identity and AIF "
+        ui_language.bind(self.chk_install_preserve_identity, "toolTip", "When a base .bin is used, read the connected ECU's production identity and AIF "
             "programming history and graft them into the base before composing the install images.")
         r4.addWidget(self.chk_install_preserve_identity)
-        self.chk_install_preserve_cal = QCheckBox("Preserve calibration (matching MS41 version)")
+        self.chk_install_preserve_cal = ui_language.caption(QCheckBox("Preserve calibration (matching MS41 version)"))
         self.chk_install_preserve_cal.setChecked(True)
         self.chk_install_preserve_cal.setEnabled(False)
-        self.chk_install_preserve_cal.setToolTip(
-            "Available for an already-consistent MS41.0-MS41.3 ECU. Unchecking performs a full "
+        ui_language.bind(self.chk_install_preserve_cal, "toolTip", "Available for an already-consistent MS41.0-MS41.3 ECU. Unchecking performs a full "
             "brick-class write and replaces the calibration from the selected/composed base.")
         r4.addWidget(self.chk_install_preserve_cal)
         self.btn_softbsl_install = self._op_btn("Install Soft-BSL…", "#7a2d2d", self._on_softbsl_install)
@@ -9519,26 +9477,25 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         lay.addWidget(inst)
 
         # ── ② cross-bank golden TOP (soft-BSL-ONLY; ordinary agent read/write is auto on the Flash tab) ──
-        flash_gb = QGroupBox("②  TOP backup bank — dual-bank 29F400")
+        flash_gb = ui_language.caption(QGroupBox("②  TOP backup bank — dual-bank 29F400"), "title")
         flash_gb.setStyleSheet(_SECTION_GB)
         fg_lay = QVBoxLayout(flash_gb)
-        note2 = QLabel("Prepare and write the TOP backup bank on a dual-bank 29F400 with a bank switch. "
+        note2 = ui_language.caption(QLabel("Prepare and write the TOP backup bank on a dual-bank 29F400 with a bank switch. "
                        "Start connected to the BOTTOM working bank with Soft-BSL installed. "
                        "Load a full MS41.0–MS41.3 file or read the existing TOP bank. "
-                       "The app will guide you when to move the switch. Keep ignition ON throughout.")
+                       "The app will guide you when to move the switch. Keep ignition ON throughout."))
         note2.setWordWrap(True)
         note2.setStyleSheet("color:#888;")
         fg_lay.addWidget(note2)
 
         opts = QHBoxLayout()
-        self.chk_xbank_calguard = QCheckBox("Include CalGuard recovery protection (recommended)")
+        self.chk_xbank_calguard = ui_language.caption(QCheckBox("Include CalGuard recovery protection (recommended)"))
         self.chk_xbank_calguard.setChecked(True)
         self.chk_xbank_calguard.stateChanged.connect(self._on_softbsl_xbank_options_changed)
         opts.addWidget(self.chk_xbank_calguard)
-        self.chk_xbank_preserve_identity = QCheckBox("Preserve this ECU's identity")
+        self.chk_xbank_preserve_identity = ui_language.caption(QCheckBox("Preserve this ECU's identity"))
         self.chk_xbank_preserve_identity.setChecked(True)
-        self.chk_xbank_preserve_identity.setToolTip(
-            "Keep the connected ECU's identity and programming history when preparing a file. "
+        ui_language.bind(self.chk_xbank_preserve_identity, "toolTip", "Keep the connected ECU's identity and programming history when preparing a file. "
             "An image read from TOP already retains that bank's identity.")
         self.chk_xbank_preserve_identity.stateChanged.connect(self._on_softbsl_xbank_options_changed)
         opts.addWidget(self.chk_xbank_preserve_identity)
@@ -9555,7 +9512,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self.btn_softbsl_xbank_read.setMaximumWidth(220)
         self.btn_softbsl_xbank_read.setEnabled(False)
         top.addWidget(self.btn_softbsl_xbank_read)
-        top.addWidget(QLabel("Image bank:"))
+        top.addWidget(ui_language.caption(QLabel("Image bank:")))
         self._softbsl_marker_lbl = QLabel("—")
         self._softbsl_marker_lbl.setFont(QFont("Courier New", 10))
         top.addWidget(self._softbsl_marker_lbl)
@@ -9576,7 +9533,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         fg_lay.addLayout(btns)
         lay.addWidget(flash_gb, 1)
 
-        self.tabs.addTab(tab, "  Soft-BSL  ")
+        ui_language.tab(self.tabs, tab, "  Soft-BSL  ")
 
     def _show_softbsl_image(self, data, source, compose_log=None):
         """Load a golden-bank candidate and show the one operation this panel performs."""
@@ -9668,11 +9625,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             self._clear_softbsl_crossbank_target(
                 "Base rejected: a consistent MS41.0-MS41.3 image is required.")
             QMessageBox.warning(
-                self, "Golden TOP Base Rejected",
-                "The base must be a complete, internally-consistent MS41.0-MS41.3 image.\n\n"
-                f"Program: {resolved['program'] or 'unknown'}\n"
-                f"Calibration: {resolved['cal'] or 'unknown'}\n"
-                f"Hybrid: {resolved['hybrid'] or 'no'}")
+                self, ui_language.tr("Golden TOP Base Rejected"),
+                ui_language.tr('The base must be a complete, internally-consistent MS41.0-MS41.3 image.\n\nProgram: {0}\nCalibration: {1}\nHybrid: {2}', resolved['program'] or 'unknown', resolved['cal'] or 'unknown', resolved['hybrid'] or 'no'))
             return False
 
         base = raw_base
@@ -9685,9 +9639,9 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                     self._clear_softbsl_crossbank_target(
                         "Identity preservation requested, but no live ECU identity snapshot is available.")
                     QMessageBox.critical(
-                        self, "ECU Identity Unavailable",
-                        "Connect to the working BOTTOM bank and reload/recompose the file base so its "
-                        "production identity and AIF history can be grafted, or explicitly uncheck identity preservation.")
+                        self, ui_language.tr("ECU Identity Unavailable"),
+                        ui_language.tr("Connect to the working BOTTOM bank and reload/recompose the file base so its "
+                        "production identity and AIF history can be grafted, or explicitly uncheck identity preservation."))
                     return False
                 self._softbsl_xbank_identity_source = bytes(source)
                 base = identity.graft_identity(base, source)
@@ -9702,7 +9656,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 base, self.chk_xbank_calguard.isChecked(), marker="T", chip="29f400")
         except softbsl_install.SoftBSLInstallError as error:
             self._clear_softbsl_crossbank_target(f"Patch compose failed: {error}")
-            QMessageBox.critical(self, "Golden TOP Compose Failed", str(error))
+            QMessageBox.critical(self, ui_language.tr("Golden TOP Compose Failed"), ui_language.operator_message(error))
             return False
         self._softbsl_xbank_patch_ids = list(patch_ids)
         log = [f"base: {self._softbsl_xbank_base_source}",
@@ -9728,20 +9682,20 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
     def _on_softbsl_load(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "Load full MS41.0-MS41.3 base for golden TOP", "", "Binary (*.bin);;All Files (*)")
+            self, ui_language.tr("Load full MS41.0-MS41.3 base for golden TOP"), "", ui_language.file_filters("Binary (*.bin);;All Files (*)"))
         if not path:
             return
         try:
             with open(path, "rb") as fh:
                 data = fh.read()
         except OSError as error:
-            QMessageBox.critical(self, "Golden TOP Base Read Failed", str(error))
+            QMessageBox.critical(self, ui_language.tr("Golden TOP Base Read Failed"), ui_language.operator_message(error))
             return
         if len(data) != 262144:
             QMessageBox.warning(
                 self,
-                "Bad Base",
-                f"Expected a 256 KB (262,144-byte) full image; received {len(data):,} bytes.",
+                ui_language.tr("Bad Base"),
+                ui_language.tr('Expected a 256 KB (262,144-byte) full image; received {0} bytes.', f'{len(data):,}'),
             )
             return
         self._set_softbsl_crossbank_base(data, os.path.basename(path), "file")
@@ -9750,14 +9704,14 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if (self._ds2 is None or getattr(self, "_ecu_softbsl_marker", None) != "B"
                 or self._fast_chip_family() != "amd"):
             QMessageBox.warning(
-                self, "TOP Read Unavailable",
-                "Connect to the Soft-BSL working BOTTOM bank of the AMD-driver 29F400 first.")
+                self, ui_language.tr("TOP Read Unavailable"),
+                ui_language.tr("Connect to the Soft-BSL working BOTTOM bank of the AMD-driver 29F400 first."))
             return
         if QMessageBox.warning(
-                self, "Read TOP Backup Bank",
-                "Read the TOP backup bank and prepare it for use as the new backup image. "
+                self, ui_language.tr("Read TOP Backup Bank"),
+                ui_language.tr("Read the TOP backup bank and prepare it for use as the new backup image. "
                 "The app will prompt you to move the switch to UPPER, then back to LOWER. "
-                "Keep ignition ON. This step does not write to the ECU.\n\nContinue?",
+                "Keep ignition ON. This step does not write to the ECU.\n\nContinue?"),
                 QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel) != QMessageBox.Yes:
             return
         baud = "high" if self._d2xx_ok else "low"
@@ -9778,9 +9732,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             if len(data) != identity.FULL_ROM_SIZE:
                 self._clear_softbsl_crossbank_target("TOP read returned an invalid image length.")
                 QMessageBox.critical(
-                    self, "TOP Read Failed",
-                    f"TOP read returned {len(data):,} bytes; expected a 256 KB "
-                    f"({identity.FULL_ROM_SIZE:,}-byte) image.")
+                    self, ui_language.tr("TOP Read Failed"),
+                    ui_language.tr('TOP read returned {0} bytes; expected a 256 KB ({1}-byte) image.', f'{len(data):,}', f'{identity.FULL_ROM_SIZE:,}'))
                 return
             if self._set_softbsl_crossbank_base(data, "ECU TOP read (Soft-BSL)", "top"):
                 self._log("TOP backup bank read. The new backup image is ready to write.", "ok")
@@ -9797,14 +9750,14 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         """
         port = self.cb_port.currentText()
         if not port or port.startswith("("):
-            QMessageBox.warning(self, "No Serial Port", "Select a serial port in the connection bar.")
+            QMessageBox.warning(self, ui_language.tr("No Serial Port"), ui_language.tr("Select a serial port in the connection bar."))
             return None
         if allow_handoff and self._port_owner.owner == "flasher":
             if not self._on_roughness_stop():
                 QMessageBox.warning(
-                    self, "Roughness Session Still Active",
-                    "Wait for roughness cleanup to finish. If Stop is unconfirmed, "
-                    "select Retry Stop in Diagnostics → Roughness.")
+                    self, ui_language.tr("Roughness Session Still Active"),
+                    ui_language.tr("Wait for roughness cleanup to finish. If Stop is unconfirmed, "
+                    "select Retry Stop in Diagnostics → Roughness."))
                 return None
             if self._poller is not None:
                 self._on_live_stop()
@@ -9821,8 +9774,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         try:
             self._port_owner.acquire("softbsl")
         except PortBusyError as e:
-            QMessageBox.warning(self, "Port Busy",
-                                f"The port is held by '{e.holder}'. Disconnect the DS2 session first.")
+            QMessageBox.warning(self, ui_language.tr("Port Busy"),
+                                ui_language.tr("The port is held by '{0}'. Disconnect the DS2 session first.", e.holder))
             return None
         return port
 
@@ -9838,7 +9791,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
     def _prepare_softbsl_phase1_reentry_prompt(self, port):
         """Disconnect and release COM before the install-only ignition prompt."""
         self.progress_bar.setValue(0)
-        self.progress_label.setText("Phase 1 paused before authorization")
+        ui_language.bind(self.progress_label, "text", "Phase 1 paused before authorization")
         self._softbsl_handoff_port = None
         try:
             if (
@@ -9863,9 +9816,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         except PortBusyError as error:
             QMessageBox.warning(
                 self,
-                "Soft-BSL Installation Cancelled",
-                f"The serial port could not be reacquired because it is held by "
-                f"'{error.holder}'. The installation will stop without writing the ECU.",
+                ui_language.tr("Soft-BSL Installation Cancelled"),
+                ui_language.tr("The serial port could not be reacquired because it is held by '{0}'. The installation will stop without writing the ECU.", error.holder),
             )
             return False
         return True
@@ -9905,7 +9857,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             cycle_allowed = bool(getattr(recovery, "power_cycle_required", False))
             self.btn_native_recovery.setVisible(cycle_allowed)
             self.btn_native_recovery.setEnabled(cycle_allowed)
-            self.btn_native_recovery.setText("Confirm Ignition Cycle")
+            ui_language.bind(self.btn_native_recovery, "text", "Confirm Ignition Cycle")
             next_step = (
                 "Keep the application and adapter open. Turn ignition OFF for at least "
                 "10 seconds, turn it ON, then choose Confirm Ignition Cycle to release "
@@ -9918,25 +9870,16 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             )
             QMessageBox.critical(
                 self,
-                "FLASH INCOMPLETE — RETRY DISABLED",
-                f"{failure_summary}\n\n"
-                "The retained ECU handler is no longer qualified for another "
-                "erase/write replay, so no further destructive command will be sent "
-                "through this session.\n\n"
-                f"The adapter remains open for safety. {next_step}",
+                ui_language.tr("FLASH INCOMPLETE — RETRY DISABLED"),
+                ui_language.tr('{0}\n\nThe retained ECU handler is no longer qualified for another erase/write replay, so no further destructive command will be sent through this session.\n\nThe adapter remains open for safety. {1}', ui_language.operator_message(failure_summary), ui_language.tr(next_step)),
             )
             return True
         self.btn_native_recovery.setVisible(True)
         self.btn_native_recovery.setEnabled(True)
         answer = QMessageBox.warning(
             self,
-            "FLASH INCOMPLETE — KEEP IGNITION ON",
-            f"{failure_summary}\n\n"
-            "DO NOT TURN IGNITION OFF or disconnect the adapter.\n"
-            f"The ECU and {recovery_kind} session are still live.\n\n"
-            "Choose Retry to recover the same corrected target now. "
-            "Choose Cancel only to leave recovery pending; the session stays open and "
-            "Retry Flash Recovery remains available.",
+            ui_language.tr("FLASH INCOMPLETE — KEEP IGNITION ON"),
+            ui_language.tr('{0}\n\nDO NOT TURN IGNITION OFF or disconnect the adapter.\nThe ECU and {1} session are still live.\n\nChoose Retry to recover the same corrected target now. Choose Cancel only to leave recovery pending; the session stays open and Retry Flash Recovery remains available.', ui_language.operator_message(failure_summary), ui_language.tr(recovery_kind)),
             QMessageBox.Retry | QMessageBox.Cancel,
             QMessageBox.Retry,
         )
@@ -10115,24 +10058,16 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                     level)
             elif event == "native_fast_read_reentry_wait_started":
                 log_fn(
-                    "Waiting for the ECU native-fast completion latch "
-                    f"(E72E={fields.get('e72e')}, "
-                    f"E659=0x{fields.get('e659', 0):02X})."
+                    OperatorText('Waiting for the ECU native-fast completion latch (E72E={0}, E659=0x{1}).', fields.get('e72e'), f"{fields.get('e659', 0):02X}")
                 )
             elif event == "native_fast_read_reentry_ready":
                 log_fn(
-                    "Native-fast selector rearmed after "
-                    f"{fields.get('elapsed_s', 0):.2f} seconds "
-                    f"(E72E={fields.get('e72e')}, "
-                    f"E659=0x{fields.get('e659', 0):02X}).",
+                    OperatorText('Native-fast selector rearmed after {0} seconds (E72E={1}, E659=0x{2}).', f"{fields.get('elapsed_s', 0):.2f}", fields.get('e72e'), f"{fields.get('e659', 0):02X}"),
                     "ok",
                 )
             elif event == "native_fast_read_reentry_blocked":
                 log_fn(
-                    "Native-fast selector entry blocked before rate change: "
-                    f"{fields.get('reason', 'unknown state')} "
-                    f"(E72E={fields.get('e72e')}, "
-                    f"E659=0x{fields.get('e659', 0):02X}).",
+                    OperatorText('Native-fast selector entry blocked before rate change: {0} (E72E={1}, E659=0x{2}).', fields.get('reason', 'unknown state'), fields.get('e72e'), f"{fields.get('e659', 0):02X}"),
                     "warn",
                 )
 
@@ -10163,8 +10098,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                     f"Native fast DS2 failed and normal low state was not confirmed: {error}"
                 ) from error
             log_fn(
-                f"Native fast DS2 failed before completion ({error}). "
-                "Restarting the entire read at normal DS2 9600.",
+                OperatorText('Native fast DS2 failed before completion ({0}). Restarting the entire read at normal DS2 9600.', error),
                 "warn",
             )
             return bytes(self._ds2_read(which, progress_fn, log_fn))
@@ -10295,8 +10229,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                     f"Details: {error}"
                 ) from error
             log_fn(
-                f"Native fast write could not establish a reliable high-rate session "
-                f"before erase ({error}). Restarting the complete write at DS2 9600.",
+                OperatorText('Native fast write could not establish a reliable high-rate session before erase ({0}). Restarting the complete write at DS2 9600.', error),
                 "warn",
             )
             self._ds2_write(
@@ -10313,8 +10246,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             ):
                 raise
             log_fn(
-                f"Native fast transport setup failed before erase ({error}). "
-                "Restarting the complete write at DS2 9600.",
+                OperatorText('Native fast transport setup failed before erase ({0}). Restarting the complete write at DS2 9600.', error),
                 "warn",
             )
             self._ds2_write(
@@ -10327,8 +10259,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if recovery is None or not recovery.is_open:
             QMessageBox.warning(
                 self,
-                "Installer Recovery Unavailable",
-                "No live Soft-BSL installer recovery session is available.",
+                ui_language.tr("Installer Recovery Unavailable"),
+                ui_language.tr("No live Soft-BSL installer recovery session is available."),
             )
             return
         if not recovery.retry_supported:
@@ -10344,11 +10276,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         )
         if not confirmed and QMessageBox.warning(
             self,
-            "Retry Soft-BSL Installation",
-            "The ECU must remain powered and the adapter must stay connected.\n\n"
-            f"The {phase_name} will be re-erased and re-flashed through the same "
-            "retained session. After it succeeds, the installer will continue its "
-            "remaining phase(s) and final validation.\n\nProceed?",
+            ui_language.tr("Retry Soft-BSL Installation"),
+            ui_language.tr('The ECU must remain powered and the adapter must stay connected.\n\nThe {0} will be re-erased and re-flashed through the same retained session. After it succeeds, the installer will continue its remaining phase(s) and final validation.\n\nProceed?', phase_name),
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         ) != QMessageBox.Yes:
@@ -10381,14 +10310,12 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             retry_supported = still_live and current.retry_supported
             self.btn_native_recovery.setVisible(retry_supported)
             self.btn_native_recovery.setEnabled(retry_supported)
-            self._log(f"Soft-BSL installer recovery failed: {error}", "error")
+            self._log(OperatorText('Soft-BSL installer recovery failed: {0}', error), "error")
             if retry_supported:
                 QMessageBox.critical(
                     self,
-                    "INSTALL RECOVERY INCOMPLETE - KEEP IGNITION ON",
-                    f"Recovery failed again:\n{error}\n\n"
-                    "DO NOT TURN IGNITION OFF or disconnect the adapter. The same "
-                    "installer recovery session remains open and can be retried.",
+                    ui_language.tr("INSTALL RECOVERY INCOMPLETE - KEEP IGNITION ON"),
+                    ui_language.tr('Recovery failed again:\n{0}\n\nDO NOT TURN IGNITION OFF or disconnect the adapter. The same installer recovery session remains open and can be retried.', error),
                 )
                 return
             if still_live:
@@ -10398,9 +10325,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             self._release_softbsl_port(recovery.port)
             QMessageBox.critical(
                 self,
-                "Soft-BSL Installation Recovery Failed",
-                f"{error}\n\nThe retained session is no longer open. Inspect the ECU "
-                "connection/state before starting another operation.",
+                ui_language.tr("Soft-BSL Installation Recovery Failed"),
+                ui_language.tr('{0}\n\nThe retained session is no longer open. Inspect the ECU connection/state before starting another operation.', error),
             )
 
         self._run_state_changing_task(
@@ -10412,8 +10338,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if recovery is None or not recovery.is_open:
             QMessageBox.warning(
                 self,
-                "Soft-BSL Recovery Unavailable",
-                "No live Soft-BSL RAM-agent recovery session is available.",
+                ui_language.tr("Soft-BSL Recovery Unavailable"),
+                ui_language.tr("No live Soft-BSL RAM-agent recovery session is available."),
             )
             return
         verify_note = (
@@ -10424,11 +10350,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         target_name = "24 KB calibration" if recovery.operation == "tune" else "full ROM image"
         if not confirmed and QMessageBox.warning(
             self,
-            "Retry Soft-BSL Flash Recovery",
-            "The ECU must still be powered and the adapter must remain connected.\n\n"
-            f"The same prepared {target_name} will be re-erased and re-flashed "
-            "through the retained RAM agent at its current baud.\n\n"
-            f"{verify_note}\n\nProceed?",
+            ui_language.tr("Retry Soft-BSL Flash Recovery"),
+            ui_language.tr('The ECU must still be powered and the adapter must remain connected.\n\nThe same prepared {0} will be re-erased and re-flashed through the retained RAM agent at its current baud.\n\n{1}\n\nProceed?', target_name, verify_note),
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         ) != QMessageBox.Yes:
@@ -10481,23 +10404,20 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             still_live = recovery.is_open
             if not still_live:
                 self._softbsl_write_recovery = None
-            self._log(f"Soft-BSL flash recovery failed: {error_msg}", "error")
+            self._log(OperatorText('Soft-BSL flash recovery failed: {0}', error_msg), "error")
             self.btn_native_recovery.setVisible(still_live)
             self.btn_native_recovery.setEnabled(still_live)
             if still_live:
                 QMessageBox.critical(
                     self,
-                    "RECOVERY INCOMPLETE — KEEP IGNITION ON",
-                    f"Recovery failed again:\n{error_msg}\n\n"
-                    "DO NOT TURN IGNITION OFF or disconnect the adapter. The RAM-agent "
-                    "session remains open and can be retried.",
+                    ui_language.tr("RECOVERY INCOMPLETE — KEEP IGNITION ON"),
+                    ui_language.tr('Recovery failed again:\n{0}\n\nDO NOT TURN IGNITION OFF or disconnect the adapter. The RAM-agent session remains open and can be retried.', error_msg),
                 )
             else:
                 QMessageBox.critical(
                     self,
-                    "Soft-BSL Finalization Unconfirmed",
-                    f"The recovery write returned an error after the retained session closed:\n"
-                    f"{error_msg}\n\nInspect the ECU connection/state before another operation.",
+                    ui_language.tr("Soft-BSL Finalization Unconfirmed"),
+                    ui_language.tr('The recovery write returned an error after the retained session closed:\n{0}\n\nInspect the ECU connection/state before another operation.', error_msg),
                 )
 
         self._run_state_changing_task(
@@ -10511,16 +10431,16 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 or not getattr(recovery, "power_cycle_required", False)):
             return
         if QMessageBox.warning(
-                self, "Confirm Ignition Cycle",
-                "Confirm that ignition has been turned OFF for at least 10 seconds "
+                self, ui_language.tr("Confirm Ignition Cycle"),
+                ui_language.tr("Confirm that ignition has been turned OFF for at least 10 seconds "
                 "and then ON. This releases the old session so you can reconnect; "
-                "it does not retry the write.\n\nHas that ignition cycle completed?",
+                "it does not retry the write.\n\nHas that ignition cycle completed?"),
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         try:
             recovery.close_after_confirmed_power_cycle()
         except Exception as error:
-            QMessageBox.critical(self, "Recovery Session Release Failed", str(error))
+            QMessageBox.critical(self, ui_language.tr("Recovery Session Release Failed"), ui_language.operator_message(error))
             return
         for attribute in (
                 "_softbsl_install_recovery", "_softbsl_write_recovery",
@@ -10529,8 +10449,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 setattr(self, attribute, None)
         for owner in ("native_fast_ds2", "softbsl"):
             self._port_owner.release(owner)
-        self._log(f"Released the retained {recovery_kind} session after the confirmed "
-                  "ignition cycle. Reconnect before another write.", "warn")
+        self._log(OperatorText('Released the retained {0} session after the confirmed ignition cycle. Reconnect before another write.', recovery_kind), "warn")
         self._disconnect()
 
     def _start_native_flash_recovery(self, confirmed=False):
@@ -10553,8 +10472,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if recovery is None or not recovery.is_open:
             QMessageBox.warning(
                 self,
-                "Flash Recovery Unavailable",
-                "No live stock DS2 recovery session is available.",
+                ui_language.tr("Flash Recovery Unavailable"),
+                ui_language.tr("No live stock DS2 recovery session is available."),
             )
             return
         if not recovery.retry_supported:
@@ -10570,11 +10489,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         )
         if not confirmed and QMessageBox.warning(
             self,
-            "Retry Flash Recovery",
-            "The ECU must still be powered and the adapter must remain connected.\n\n"
-            "The same prepared target will be recovered "
-            f"using the retained {mode} session.\n\n"
-            f"{verify_note}\n\nProceed?",
+            ui_language.tr("Retry Flash Recovery"),
+            ui_language.tr('The ECU must still be powered and the adapter must remain connected.\n\nThe same prepared target will be recovered using the retained {0} session.\n\n{1}\n\nProceed?', mode, verify_note),
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         ) != QMessageBox.Yes:
@@ -10582,7 +10498,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
         def task(log_fn, progress_fn):
             log_fn(
-                f"Resuming retained {mode} recovery. DO NOT TURN IGNITION OFF.",
+                OperatorText('Resuming retained {0} recovery. DO NOT TURN IGNITION OFF.', mode),
                 "warn",
             )
             if legacy:
@@ -10624,17 +10540,15 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 self._disconnect()
 
         def on_failure(error_msg):
-            self._log(f"{mode} recovery failed: {error_msg}", "error")
+            self._log(OperatorText('{0} recovery failed: {1}', mode, error_msg), "error")
             retry_supported = recovery.retry_supported
             self.btn_native_recovery.setVisible(retry_supported)
             self.btn_native_recovery.setEnabled(retry_supported)
             if retry_supported:
                 QMessageBox.critical(
                     self,
-                    "RECOVERY INCOMPLETE — KEEP IGNITION ON",
-                    f"Recovery failed again:\n{error_msg}\n\n"
-                    "DO NOT TURN IGNITION OFF or disconnect the adapter. The recovery "
-                    "session remains open and can be retried.",
+                    ui_language.tr("RECOVERY INCOMPLETE — KEEP IGNITION ON"),
+                    ui_language.tr('Recovery failed again:\n{0}\n\nDO NOT TURN IGNITION OFF or disconnect the adapter. The recovery session remains open and can be retried.', error_msg),
                 )
             else:
                 self._offer_active_flash_recovery(
@@ -10663,10 +10577,10 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if self._ds2 is not None or self._closing:
             return
         self._update_d2xx_warning()
-        self.lbl_status.setText("● Disconnected")
+        ui_language.bind(self.lbl_status, "text", "● Disconnected")
         self.lbl_status.setStyleSheet("color:#999; font-weight:bold;")
         self.lbl_variant.setText("")
-        self.btn_connect.setText("Connect")
+        ui_language.bind(self.btn_connect, "text", "Connect")
         self.btn_connect.setChecked(False)
         self._set_ecu_buttons_enabled(False)
         self._update_softbsl_install_options()
@@ -10706,8 +10620,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                     raise DS2Error("The reconnected ECU family differs from the active session.")
         except Exception as error:
             self._ds2 = None
-            log_fn(f"Could not reconnect to {port} after the Fast operation ({error}). "
-                   "Key-cycle the ECU and press Connect.", "error")
+            log_fn(OperatorText('Could not reconnect to {0} after the Fast operation ({1}). Key-cycle the ECU and press Connect.', port, error), "error")
             self._mark_ds2_reconnect_failed()
             return False
         self._d2xx_checked = True
@@ -10734,38 +10647,33 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
     def _on_softbsl_cross_bank(self):
         if self._ds2 is None or self._task_busy:
-            QMessageBox.warning(self, "Cross-bank Unavailable",
-                                "Connect to the working BOTTOM bank and wait for the current operation to finish.")
+            QMessageBox.warning(self, ui_language.tr("Cross-bank Unavailable"),
+                                ui_language.tr("Connect to the working BOTTOM bank and wait for the current operation to finish."))
             return
         if not self._softbsl_image:
             QMessageBox.information(
-                self, "Prepare a Backup Image First",
-                "Load a full MS41.0–MS41.3 file, or connect to the BOTTOM working bank and "
-                "choose Read TOP bank. The app will prepare the backup image before writing.")
+                self, ui_language.tr("Prepare a Backup Image First"),
+                ui_language.tr("Load a full MS41.0–MS41.3 file, or connect to the BOTTOM working bank and "
+                "choose Read TOP bank. The app will prepare the backup image before writing."))
             return
         if (len(self._softbsl_image) != identity.FULL_ROM_SIZE
                 or softbsl_service.marker(self._softbsl_image) != "T"):
             QMessageBox.warning(
-                self, "Not a Golden TOP Image",
-                "Cross-bank requires a complete 256 KB golden-TOP image with bank marker 'T'. "
-                "The loaded image cannot be used for this operation.")
+                self, ui_language.tr("Not a Golden TOP Image"),
+                ui_language.tr("Cross-bank requires a complete 256 KB golden-TOP image with bank marker 'T'. "
+                "The loaded image cannot be used for this operation."))
             return
         chip_family = self._fast_chip_family()
         try:
             softbsl_service.validate_flash_image_family(
                 self._softbsl_image, chip_family, write_bootloader=True)
         except softbsl_service.FlashFamilyMismatchError as error:
-            QMessageBox.critical(self, "Flash-Chip Family Mismatch", str(error))
-            self._log(f"Cross-bank write blocked — {error}", "error")
+            QMessageBox.critical(self, ui_language.tr("Flash-Chip Family Mismatch"), ui_language.operator_message(error))
+            self._log(OperatorText('Cross-bank write blocked — {0}', error), "error")
             return
         text, ok = QInputDialog.getText(
-            self, "Write TOP Backup Bank",
-            f"Selected image: {self._softbsl_xbank_base_source or 'prepared image'}\n\n"
-            "This replaces the entire TOP backup bank, including its bootloader. "
-            "Start from the intact BOTTOM working bank and keep ignition ON.\n\n"
-            "Use only a dual-bank 29F400 with a bank switch. The detected AMD driver alone "
-            "cannot confirm that this hardware is fitted.\n\n"
-            "Move the switch only when prompted. Type FLASH TOP to continue:")
+            self, ui_language.tr("Write TOP Backup Bank"),
+            ui_language.tr('Selected image: {0}\n\nThis replaces the entire TOP backup bank, including its bootloader. Start from the intact BOTTOM working bank and keep ignition ON.\n\nUse only a dual-bank 29F400 with a bank switch. The detected AMD driver alone cannot confirm that this hardware is fitted.\n\nMove the switch only when prompted. Type FLASH TOP to continue:', self._softbsl_xbank_base_source or 'prepared image'))
         if not ok or text.strip() != "FLASH TOP":
             return
         port = self._acquire_softbsl_port(allow_handoff=True)
@@ -10792,7 +10700,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         """Make the required safe A17 recovery state impossible to miss in the log."""
         self._port_owner.release("softbsl")
         self._softbsl_handoff_port = None
-        self._log(f"Cross-bank failure: {error}", "debug")
+        self._log(OperatorText('Cross-bank failure: {0}', error), "debug")
         self._log("Writing did not complete. Return the bank switch to LOWER before restarting. "
                   "The TOP backup bank is not ready to use.", "error")
         self._disconnect()
@@ -10850,30 +10758,28 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
     def _select_softbsl_base_file(self):
         """Pick and validate a complete, internally-consistent supported MS41 base."""
         path, _ = QFileDialog.getOpenFileName(
-            self, "Select a full MS41.0-MS41.3 base .bin", "",
-            "Binary (*.bin);;All files (*)")
+            self, ui_language.tr("Select a full MS41.0-MS41.3 base .bin"), "",
+            ui_language.file_filters("Binary (*.bin);;All files (*)"))
         if not path:
             return None
         try:
             with open(path, "rb") as handle:
                 data = handle.read()
         except OSError as error:
-            QMessageBox.critical(self, "Base Image Read Failed", f"Could not read the selected image:\n{error}")
+            QMessageBox.critical(self, ui_language.tr("Base Image Read Failed"), ui_language.tr('Could not read the selected image:\n{0}', error))
             return None
         if len(data) != identity.FULL_ROM_SIZE:
             QMessageBox.warning(
-                self, "Invalid Base Image",
-                "The base must be a 256 KB full MS41.0-MS41.3 image "
-                f"({identity.FULL_ROM_SIZE:,} bytes); received {len(data):,} bytes.")
+                self, ui_language.tr("Invalid Base Image"),
+                ui_language.tr('The base must be a 256 KB full MS41.0-MS41.3 image ({0} bytes); received {1} bytes.', f'{identity.FULL_ROM_SIZE:,}', f'{len(data):,}'))
             return None
         program_variant = MS41ECU.detect_program_variant(data)
         cal_variant = MS41ECU.detect_variant(data)
         if (program_variant not in _SOFTBSL_PATCH_VERSIONS
                 or cal_variant != program_variant):
             QMessageBox.warning(
-                self, "Invalid Base Image",
-                f"The selected base is not a consistent MS41.0-MS41.3 image "
-                f"(program={program_variant or 'unknown'}, cal={cal_variant or 'unknown'}).")
+                self, ui_language.tr("Invalid Base Image"),
+                ui_language.tr('The selected base is not a consistent MS41.0-MS41.3 image (program={0}, cal={1}).', program_variant or 'unknown', cal_variant or 'unknown'))
             return None
         return path
 
@@ -10901,23 +10807,23 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             except OSError as error:
                 self._release_softbsl_port(port)
                 QMessageBox.critical(
-                    self, "Base Image Read Failed",
-                    f"Could not reopen the selected base image:\n{error}")
+                    self, ui_language.tr("Base Image Read Failed"),
+                    ui_language.tr('Could not reopen the selected base image:\n{0}', error))
                 return
             if preserve_identity:
                 try:
                     forced_base_path, forced_info = self._graft_softbsl_target(forced_base_path)
                 except Exception as error:
                     self._release_softbsl_port(port)
-                    QMessageBox.critical(self, "Identity Preservation Failed",
-                                         f"Could not preserve the connected ECU's identity/AIF history:\n{error}")
+                    QMessageBox.critical(self, ui_language.tr("Identity Preservation Failed"),
+                                         ui_language.tr("Could not preserve the connected ECU's identity/AIF history:\n{0}", error))
                     return
                 if not forced_info:
                     self._release_softbsl_port(port)
                     QMessageBox.critical(
-                        self, "Identity Data Unavailable",
-                        "Preserve ECU identity / AIF history is checked, but no valid live snapshot is "
-                        "available. Reconnect and retry, or explicitly uncheck identity preservation.")
+                        self, ui_language.tr("Identity Data Unavailable"),
+                        ui_language.tr("Preserve ECU identity / AIF history is checked, but no valid live snapshot is "
+                        "available. Reconnect and retry, or explicitly uncheck identity preservation."))
                     return
         preserve_cal = (self.chk_install_preserve_cal.isChecked()
                         and live_version == target_version
@@ -10926,11 +10832,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         installed_marker = getattr(self, "_ecu_softbsl_marker", None)
         if installed_marker:
             if QMessageBox.question(
-                    self, "Confirm Soft-BSL Reinstallation",
-                    f"This ECU already reports a Soft-BSL installation (bank marker "
-                    f"{installed_marker!r}).\n\nDo you want to continue and reinstall it? "
-                    f"This will rewrite the boot and program regions. Continue only if you "
-                    f"intentionally want to repair or replace the existing installation.",
+                    self, ui_language.tr("Confirm Soft-BSL Reinstallation"),
+                    ui_language.tr('This ECU already reports a Soft-BSL installation (bank marker {0}).\n\nDo you want to continue and reinstall it? This will rewrite the boot and program regions. Continue only if you intentionally want to repair or replace the existing installation.', f'{installed_marker!r}'),
                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                 self._release_softbsl_port(port)
                 return
@@ -10950,14 +10853,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                              if (preserve_identity or not force_base) else
                              "Identity preservation is disabled; identity/AIF data from the base may be written.")
             if QMessageBox.warning(
-                    self, "Confirm Soft-BSL Installation",
-                    f"Port: {port}\nSource: {base_note}.\n\n"
-                    f"Calibration: {'preserved from this ' + target_version + ' ECU' if preserve_cal else 'replaced from the base image'}.\n"
-                    f"Identity: {identity_note}\n\n"
-                    f"Pre-install snapshot — {battery_notice}\n\n"
-                    "Installation requires one ignition cycle and writes the ECU's boot/parameter "
-                    "and program regions. Keep stable power connected. An interrupted boot-region "
-                    "write may require hardware BSL recovery.\n\nContinue?",
+                    self, ui_language.tr("Confirm Soft-BSL Installation"),
+                    ui_language.tr("Port: {0}\nSource: {1}.\n\nCalibration: {2}.\nIdentity: {3}\n\nPre-install snapshot — {4}\n\nInstallation requires one ignition cycle and writes the ECU's boot/parameter and program regions. Keep stable power connected. An interrupted boot-region write may require hardware BSL recovery.\n\nContinue?", port, base_note, 'preserved from this ' + target_version + ' ECU' if preserve_cal else 'replaced from the base image', identity_note, battery_notice),
                     QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel) != QMessageBox.Yes:
                 self._release_softbsl_port(port)
                 return
@@ -10971,13 +10868,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             target_label = target_version or "the selected MS41 target"
             conversion_title, conversion_risk = self._conversion_warning_policy()
             if QMessageBox.warning(
-                    self, conversion_title,
-                    f"This ECU appears to be {variant}; the Soft-BSL target is {target_label}.\n\n"
-                    f"Conversion erases and replaces the current calibration "
-                    "and writes the target boot/parameter region.\n\n"
-                    f"{conversion_risk}\n\n"
-                    f"Pre-install snapshot — {battery_notice}\n\n"
-                    f"{'Continue with the selected base image?' if force_base else 'Continue and pick a consistent MS41.0-MS41.3 base image?'}",
+                    self, ui_language.tr(conversion_title),
+                    ui_language.tr('This ECU appears to be {0}; the Soft-BSL target is {1}.\n\nConversion erases and replaces the current calibration and writes the target boot/parameter region.\n\n{2}\n\nPre-install snapshot — {3}\n\n{4}', variant, target_label, conversion_risk, battery_notice, 'Continue with the selected base image?' if force_base else 'Continue and pick a consistent MS41.0-MS41.3 base image?'),
                     QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel) != QMessageBox.Yes:
                 self._release_softbsl_port(port)
                 return
@@ -10996,33 +10888,31 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                     base_path, info = self._graft_softbsl_target(path)
                 except Exception as e:
                     self._release_softbsl_port(port)
-                    QMessageBox.critical(self, "Base Image Preparation Failed",
-                                         f"Could not prepare the selected base image:\n{e}")
+                    QMessageBox.critical(self, ui_language.tr("Base Image Preparation Failed"),
+                                         ui_language.tr('Could not prepare the selected base image:\n{0}', e))
                     return
                 allow_convert = True
                 if info:
                     if QMessageBox.question(
-                            self, "Confirm Identity Preservation",
-                            f"The connected ECU's identity will be carried onto the base:\n"
-                            f"  Serial : {info.serial or '—'}\n  ISN    : {info.isn4 or '—'}\n"
-                            f"  VIN    : {info.vin or '—'}\n\nProceed with the conversion?",
+                            self, ui_language.tr("Confirm Identity Preservation"),
+                            ui_language.tr("The connected ECU's identity will be carried onto the base:\n  Serial : {0}\n  ISN    : {1}\n  VIN    : {2}\n\nProceed with the conversion?", info.serial or '—', info.isn4 or '—', info.vin or '—'),
                             QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel) != QMessageBox.Yes:
                         self._release_softbsl_port(port)
                         return
                 else:
                     self._release_softbsl_port(port)
                     QMessageBox.critical(
-                        self, "Identity Data Unavailable",
-                        "Preserve ECU identity / AIF history is checked, but no valid live snapshot is "
-                        "available. Reconnect and retry, or explicitly uncheck identity preservation.")
+                        self, ui_language.tr("Identity Data Unavailable"),
+                        ui_language.tr("Preserve ECU identity / AIF history is checked, but no valid live snapshot is "
+                        "available. Reconnect and retry, or explicitly uncheck identity preservation."))
                     return
             else:
                 base_path, allow_convert = path, True
                 if QMessageBox.warning(
-                        self, "Confirm Identity Replacement",
-                        "Preserve ECU identity / AIF history is unchecked. The selected base image's "
+                        self, ui_language.tr("Confirm Identity Replacement"),
+                        ui_language.tr("Preserve ECU identity / AIF history is unchecked. The selected base image's "
                         "identity and programming history will be written, and EWS may require "
-                        "re-alignment. Continue?",
+                        "re-alignment. Continue?"),
                         QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel) != QMessageBox.Yes:
                     self._release_softbsl_port(port)
                     return
@@ -11070,16 +10960,16 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         finally:
             self.btn_connect.blockSignals(signals_were_blocked)
         QMessageBox.information(
-            self, "Soft-BSL Installed",
-            "Soft-BSL was installed and verified successfully.\n\n"
+            self, ui_language.tr("Soft-BSL Installed"),
+            ui_language.tr("Soft-BSL was installed and verified successfully.\n\n"
             "The ECU connection was closed intentionally. Press Connect to identify the new "
-            "installation; supported reads and writes will then use Soft-BSL automatically.")
+            "installation; supported reads and writes will then use Soft-BSL automatically."))
 
     def _on_softbsl_install_failure(self, port, error):
         """Retain post-erase sessions; release the port for ordinary failures."""
         if isinstance(error, softbsl_install.SoftBSLInstallCancelled):
             self._release_softbsl_port(port)
-            self._log(f"Soft-BSL installation paused safely: {error}", "warn")
+            self._log(OperatorText('Soft-BSL installation paused safely: {0}', error), "warn")
             cancel_phase = getattr(error, "phase", None)
             if cancel_phase in ("pre_phase1", "pre_phase1_authorization"):
                 if cancel_phase == "pre_phase1_authorization":
@@ -11096,151 +10986,142 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                     )
                 QMessageBox.information(
                     self,
-                    "Soft-BSL Installation Cancelled",
-                    "The installation was cancelled before the temporary Phase 1 write. "
-                    f"{detail}\n\nThe ECU connection remains closed. Press Connect when "
-                    "you are ready to identify the ECU again.",
+                    ui_language.tr("Soft-BSL Installation Cancelled"),
+                    ui_language.tr('The installation was cancelled before the temporary Phase 1 write. {0}\n\nThe ECU connection remains closed. Press Connect when you are ready to identify the ECU again.', detail),
                 )
                 return
             QMessageBox.information(
                 self,
-                "Soft-BSL Installation Paused",
-                "The temporary Phase 1 entry path was written, but Phase 2 was not started. "
+                ui_language.tr("Soft-BSL Installation Paused"),
+                ui_language.tr("The temporary Phase 1 entry path was written, but Phase 2 was not started. "
                 "No persistent-image erase occurred.\n\n"
                 "Complete the ignition OFF → wait approximately 10 seconds → ignition ON "
-                "cycle, reconnect if necessary, and run Install Soft-BSL again.",
+                "cycle, reconnect if necessary, and run Install Soft-BSL again."),
             )
             return
         if isinstance(error, softbsl_install.SoftBSLInstallRecoveryRequired):
             self._softbsl_install_recovery = error.recovery
-            self._log(f"Soft-BSL installation incomplete: {error}", "error")
+            self._log(OperatorText('Soft-BSL installation incomplete: {0}', error), "error")
             if self._offer_active_flash_recovery(str(error)):
                 return
         self._release_softbsl_port(port)
-        self._log(f"Soft-BSL installation failed: {error}", "error")
+        self._log(OperatorText('Soft-BSL installation failed: {0}', error), "error")
         QMessageBox.critical(
-            self, "Soft-BSL Installation Failed",
-            f"{error}\n\nReview the log before retrying. If the failure occurred while writing "
-            "the boot/parameter region and the ECU no longer responds, use the hardware BSL "
-            "recovery tab.")
+            self, ui_language.tr("Soft-BSL Installation Failed"),
+            ui_language.tr('{0}\n\nReview the log before retrying. If the failure occurred while writing the boot/parameter region and the ECU no longer responds, use the hardware BSL recovery tab.', error))
 
     # ── BSL-Unbricker tab (in-process hardware-BSL recovery) ──
 
     def _bsl_region_choices(self):
-        chip, half = self.cb_bsl_chip.currentData(), self.cb_bsl_half.currentText()
+        chip, half = self.cb_bsl_chip.currentData(), self.cb_bsl_half.currentData()
         return bsl_service.flash_regions(chip, half, family=self._bsl_family())
 
     def _build_bsl_tab(self):
         tab = QWidget()
         lay = QVBoxLayout(tab)
 
-        warn = QLabel("⚠ BSL-Unbricker drives the CPU's built-in silicon bootstrap loader over a "
+        warn = ui_language.caption(QLabel("⚠ BSL-Unbricker drives the CPU's built-in silicon bootstrap loader over a "
                        "dedicated DIRECT full-duplex serial tap (NOT K-line, no echo) — for a "
                        "bricked/unbootable ECU. DTR pulses RSTIN#; NMI# must be held low and ALE "
-                       "sampled high at reset. Disconnect the DS2 session first.")
+                       "sampled high at reset. Disconnect the DS2 session first."))
         warn.setWordWrap(True)
         warn.setStyleSheet("color:#e8c46a;")
         lay.addWidget(warn)
         self.lbl_bsl_warning = warn
 
-        order = QLabel("Last resort only — use this when the ECU no longer responds over DS2 or "
+        order = ui_language.caption(QLabel("Last resort only — use this when the ECU no longer responds over DS2 or "
                        "Soft-BSL. Select the chip/half below, then Preview before "
-                       "arming a real write.")
+                       "arming a real write."))
         order.setWordWrap(True)
         order.setStyleSheet("color:#888; font-style:italic;")
         lay.addWidget(order)
         self.lbl_bsl_order = order
 
         transport = QHBoxLayout()
-        transport.addWidget(QLabel("BSL Port:"))
+        transport.addWidget(ui_language.caption(QLabel("BSL Port:")))
         self.cb_bsl_port = QComboBox()
         self.cb_bsl_port.setMinimumWidth(140)
-        self.cb_bsl_port.setToolTip(
-            "Dedicated FT232 COM port wired directly to ASC0 TxD0/RxD0. Hardware BSL is full-duplex "
+        ui_language.bind(self.cb_bsl_port, "toolTip", "Dedicated FT232 COM port wired directly to ASC0 TxD0/RxD0. Hardware BSL is full-duplex "
             "and never uses K-Line echo handling.")
         transport.addWidget(self.cb_bsl_port)
-        self.btn_bsl_refresh = QPushButton("⟳ Refresh")
+        self.btn_bsl_refresh = ui_language.caption(QPushButton("⟳ Refresh"))
         self.btn_bsl_refresh.setMinimumWidth(84)
-        self.btn_bsl_refresh.setToolTip("Refresh both serial-port lists")
+        ui_language.bind(self.btn_bsl_refresh, "toolTip", "Refresh both serial-port lists")
         self.btn_bsl_refresh.clicked.connect(self._refresh_ports)
         transport.addWidget(self.btn_bsl_refresh)
-        transport.addWidget(QLabel("Baud:"))
+        transport.addWidget(ui_language.caption(QLabel("Baud:")))
         self.cb_bsl_baud = QComboBox()
         self.cb_bsl_baud.setSizeAdjustPolicy(QComboBox.AdjustToContents)
         self.cb_bsl_baud.addItem("Low (9,600)", 9600)
         self.cb_bsl_baud.addItem("Mid (19,200)", 19200)
         self.cb_bsl_baud.addItem("High (38,400)", 38400)
         self.cb_bsl_baud.setCurrentIndex(2)
-        self.cb_bsl_baud.setToolTip(
-            "High (38,400) is the preferred rate. Use Mid or Low as a manual fallback "
+        ui_language.bind(self.cb_bsl_baud, "toolTip", "High (38,400) is the preferred rate. Use Mid or Low as a manual fallback "
             "when the adapter or direct-tap wiring is unstable.")
         transport.addWidget(self.cb_bsl_baud)
-        self.lbl_bsl_transport_mode = QLabel("Direct ASC0 | 8N1 | no echo | DTR reset")
+        self.lbl_bsl_transport_mode = ui_language.caption(QLabel("Direct ASC0 | 8N1 | no echo | DTR reset"))
         self.lbl_bsl_transport_mode.setStyleSheet(
             "color:#7ec8e3; font-weight:bold; padding-left:8px;")
-        self.lbl_bsl_transport_mode.setToolTip(
-            "Hardware BSL uses a separate full-duplex ASC0 tap. DTR pulses the active-low ECU reset "
+        ui_language.bind(self.lbl_bsl_transport_mode, "toolTip", "Hardware BSL uses a separate full-duplex ASC0 tap. DTR pulses the active-low ECU reset "
             "before each BSL synchronization; ALE-high and NMI#-low remain physical entry straps.")
         transport.addWidget(self.lbl_bsl_transport_mode)
         transport.addStretch()
         lay.addLayout(transport)
 
         top = QHBoxLayout()
-        top.addWidget(QLabel("ECU:"))
+        top.addWidget(ui_language.caption(QLabel("ECU:")))
         self.cb_bsl_family = QComboBox()
         self.cb_bsl_family.addItems(["MS41", "MS42", "MS43"])
         top.addWidget(self.cb_bsl_family)
-        self.lbl_bsl_chip = QLabel("Chip:")
+        self.lbl_bsl_chip = ui_language.caption(QLabel("Chip:"))
         top.addWidget(self.lbl_bsl_chip)
         self.cb_bsl_chip = QComboBox()
-        self.cb_bsl_chip.addItem("Auto-detect", "auto")
+        ui_language.choice(self.cb_bsl_chip, "Auto-detect", "auto")
         self.cb_bsl_chip.addItem("Intel 28F200", "28f200")
         self.cb_bsl_chip.addItem("AMD 29F200", "29f200")
         self.cb_bsl_chip.addItem("AMD 29F400", "29f400")
         top.addWidget(self.cb_bsl_chip)
-        self.lbl_bsl_half = QLabel("Half (29F400 only):")
+        self.lbl_bsl_half = ui_language.caption(QLabel("Half (29F400 only):"))
         top.addWidget(self.lbl_bsl_half)
-        self.cb_bsl_half = QComboBox()
+        self.cb_bsl_half = ConfigValueCombo()
         self.cb_bsl_half.addItems(["upper", "lower"])
         top.addWidget(self.cb_bsl_half)
         top.addStretch()
         lay.addLayout(top)
 
         # ── non-destructive reads ──
-        rg = QGroupBox("Read Flash")
+        rg = ui_language.caption(QGroupBox("Read Flash"), "title")
         rg.setStyleSheet(_SECTION_GB)
-        rg.setMaximumHeight(96)
+        rg.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
         rl = QHBoxLayout(rg)
-        read_note = QLabel(
+        read_note = ui_language.caption(QLabel(
             "Full: visible 256 KB bank → standard file order; unmapped window filled with 0xFF.\n"
             "Tune: CPU/DS2 0x10000–0x15FFF → standard 24 KB file. "
-            "Both save automatically to Bins; an optional extra copy is offered.")
+            "Both save automatically to Bins; an optional extra copy is offered."))
         read_note.setWordWrap(True)
         read_note.setStyleSheet("color:#888;")
         rl.addWidget(read_note, 1)
         self.lbl_bsl_read_note = read_note
         self.btn_bsl_read_full = self._op_btn(
             "Read Full Flash (256 KB)…", "#2a5d3a", self._on_bsl_read_full)
-        self.btn_bsl_read_full.setToolTip(
-            "Read the complete visible 256 KB flash bank through the direct ASC0 hardware-BSL "
+        ui_language.bind(self.btn_bsl_read_full, "toolTip", "Read the complete visible 256 KB flash bank through the direct ASC0 hardware-BSL "
             "tap. The image is converted to standard file order and saved automatically to Bins; "
             "you can then save an additional copy elsewhere.")
         self.btn_bsl_read_tune = self._op_btn(
             "Read Tune (24 KB)…", "#2a5d3a", self._on_bsl_read_tune)
-        self.btn_bsl_read_tune.setToolTip(
-            "Read CPU/DS2 addresses 0x10000–0x15FFF as the standard 24 KB calibration partial "
+        ui_language.bind(self.btn_bsl_read_tune, "toolTip", "Read CPU/DS2 addresses 0x10000–0x15FFF as the standard 24 KB calibration partial "
             "and save it automatically to Bins; you can then save an additional copy elsewhere.")
         rl.addWidget(self.btn_bsl_read_full)
         rl.addWidget(self.btn_bsl_read_tune)
         lay.addWidget(rg)
 
         # ── flash (preview -> frozen plan -> execute) ──
-        fg = QGroupBox("Flash Region")
+        fg = ui_language.caption(QGroupBox("Flash Region"), "title")
         fg.setStyleSheet(_SECTION_GB)
         fl = QVBoxLayout(fg)
         r1 = QHBoxLayout()
-        r1.addWidget(QLabel("Region:"))
-        self.cb_bsl_region = QComboBox()
+        r1.addWidget(ui_language.caption(QLabel("Region:")))
+        self.cb_bsl_region = ConfigValueCombo()
         self.cb_bsl_region.addItems(self._bsl_region_choices())
         r1.addWidget(self.cb_bsl_region)
         self.cb_bsl_chip.currentTextChanged.connect(self._on_bsl_geometry_changed)
@@ -11253,16 +11134,15 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self.btn_bsl_ref = self._op_btn("Reference image…", "#3d3d3d", self._on_bsl_pick_ref)
         r2.addWidget(self.btn_bsl_ref)
         self._bsl_ref = None
-        self._bsl_ref_lbl = QLabel("(none)")
+        self._bsl_ref_lbl = ui_language.caption(QLabel("(none)"))
         self._bsl_ref_lbl.setWordWrap(True)
         r2.addWidget(self._bsl_ref_lbl, 1)
         r1.addLayout(r2)
         r3 = QHBoxLayout()
-        self.chk_bsl_fix_cksum = QCheckBox("Fix checksums before flashing")
-        self.chk_bsl_force = QCheckBox("Force (override cross-variant / bad-checksum guard — brick risk)")
-        self.chk_bsl_exact_restore = QCheckBox("Restore exact backup (replace identity and retained data)")
-        self.chk_bsl_exact_restore.setToolTip(
-            "Full recovery normally preserves valid live identity and retained data. "
+        self.chk_bsl_fix_cksum = ui_language.caption(QCheckBox("Fix checksums before flashing"))
+        self.chk_bsl_force = ui_language.caption(QCheckBox("Force (override cross-variant / bad-checksum guard — brick risk)"))
+        self.chk_bsl_exact_restore = ui_language.caption(QCheckBox("Restore exact backup (replace identity and retained data)"))
+        ui_language.bind(self.chk_bsl_exact_restore, "toolTip", "Full recovery normally preserves valid live identity and retained data. "
             "Enable only to restore these areas from the selected exact ECU backup.")
         self.chk_bsl_fix_cksum.toggled.connect(self._invalidate_bsl_plan)
         self.chk_bsl_force.toggled.connect(self._invalidate_bsl_plan)
@@ -11292,7 +11172,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         lay.addWidget(fg, 1)
 
         # ── diagnostics (collapsed by default) ──
-        diag = QGroupBox("Diagnostics (Advanced)")
+        diag = ui_language.caption(QGroupBox("Diagnostics (Advanced)"), "title")
         self.bsl_diag_group = diag
         diag.setStyleSheet(_SECTION_GB)
         diag.setCheckable(True)
@@ -11318,36 +11198,36 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
         self.cb_bsl_port.currentTextChanged.connect(self._invalidate_bsl_plan)
         self.cb_bsl_baud.currentIndexChanged.connect(self._invalidate_bsl_plan)
-        self._bsl_ms41_labels = tuple(
-            (widget, widget.text(), widget.toolTip()) for widget in (
-                self.lbl_bsl_warning, self.lbl_bsl_order, self.lbl_bsl_transport_mode,
-                self.lbl_bsl_read_note, self.btn_bsl_read_full, self.btn_bsl_read_tune))
-        self._bsl_ms41_port_tip = self.cb_bsl_port.toolTip()
-        self._bsl_ms41_baud_tip = self.cb_bsl_baud.toolTip()
+        self._bsl_ms41_labels = [
+            (widget, prop, widget.property("_i18n_" + prop)[0])
+            for widget in (self.lbl_bsl_warning, self.lbl_bsl_order, self.lbl_bsl_transport_mode,
+                           self.lbl_bsl_read_note, self.btn_bsl_read_full, self.btn_bsl_read_tune,
+                           self.cb_bsl_port, self.cb_bsl_baud)
+            for prop in ("text", "toolTip") if widget.property("_i18n_" + prop)]
         self.cb_bsl_family.currentTextChanged.connect(self._on_bsl_family_changed)
         self._on_bsl_family_changed()
 
-        self._bsl_tab_index = self.tabs.addTab(tab, "  BSL-Unbricker  ")
+        self._bsl_tab_index = ui_language.tab(self.tabs, tab, "  BSL-Unbricker  ")
 
     def _acquire_bsl_port(self):
         port = self.cb_bsl_port.currentText()
         if not port or port.startswith("("):
             QMessageBox.warning(
-                self, "No BSL Serial Port",
-                "Select the hardware-BSL COM port in the BSL-Unbricker tab.")
+                self, ui_language.tr("No BSL Serial Port"),
+                ui_language.tr("Select the hardware-BSL COM port in the BSL-Unbricker tab."))
             return None
         try:
             self._port_owner.acquire("bsl")
         except PortBusyError as e:
-            QMessageBox.warning(self, "Port Busy",
-                                f"The port is held by '{e.holder}'. Disconnect the DS2 session first.")
+            QMessageBox.warning(self, ui_language.tr("Port Busy"),
+                                ui_language.tr("The port is held by '{0}'. Disconnect the DS2 session first.", e.holder))
             return None
         return port
 
     def _bsl_chip_half(self):
         if self._bsl_family() != "MS41":
             return "29f400", "full"
-        return self.cb_bsl_chip.currentData(), self.cb_bsl_half.currentText()
+        return self.cb_bsl_chip.currentData(), self.cb_bsl_half.currentData()
 
     def _bsl_family(self):
         return self.cb_bsl_family.currentText()
@@ -11377,36 +11257,27 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             widget.setVisible(ms41)
         self.chk_bsl_exact_restore.setChecked(False)
         if ms41:
-            for widget, text, tooltip in self._bsl_ms41_labels:
-                widget.setText(text)
-                widget.setToolTip(tooltip)
-            self.cb_bsl_port.setToolTip(self._bsl_ms41_port_tip)
-            self.cb_bsl_baud.setToolTip(self._bsl_ms41_baud_tip)
+            for widget, prop, source in self._bsl_ms41_labels:
+                ui_language.bind(widget, prop, source)
         else:
             tune_kb = ms42_ms43_image.PROFILES[family].partial_size // 1024
-            self.lbl_bsl_warning.setText(
-                f"{family} hardware BSL uses K-line with echo. Enter hardware boot mode "
-                "manually using verified instructions for your ECU, then start an operation. "
-                "Disconnect the DS2 session first; this route does not pulse DTR or reset the ECU.")
-            self.lbl_bsl_order.setText(
-                "Recovery for an unbootable ECU. Each operation needs fresh hardware boot entry. "
+            ui_language.bind(self.lbl_bsl_warning, "text", '{0} hardware BSL uses K-line with echo. Enter hardware boot mode manually using verified instructions for your ECU, then start an operation. Disconnect the DS2 session first; this route does not pulse DTR or reset the ECU.', family)
+            ui_language.bind(self.lbl_bsl_order, "text", "Recovery for an unbootable ECU. Each operation needs fresh hardware boot entry. "
                 "Full recovery preserves valid live identity and retained data unless exact restore is selected.")
-            self.lbl_bsl_transport_mode.setText("K-line | 8N1 | echo | manual boot entry")
-            self.lbl_bsl_transport_mode.setToolTip("Bootstrap: 38,400 baud; selected baud applies to the RAM agent.")
-            self.cb_bsl_port.setToolTip("K-line adapter connected to the manually bootstrapped ECU.")
-            self.cb_bsl_baud.setToolTip("RAM-agent transfer rate; bootstrap remains at 38,400 baud.")
-            self.lbl_bsl_read_note.setText(
-                f"Full: raw 512 KB flash. Tune: {tune_kb} KB calibration. "
-                "Both save automatically to Bins; an optional extra copy is offered.")
-            self.btn_bsl_read_full.setText("Read Full Flash (512 KB)…")
-            self.btn_bsl_read_tune.setText(f"Read Tune ({tune_kb} KB)…")
-            self.btn_bsl_read_full.setToolTip("Read all 512 KB in raw file order and save automatically to Bins.")
-            self.btn_bsl_read_tune.setToolTip(f"Read the {family} {tune_kb} KB calibration and save automatically to Bins.")
+            ui_language.bind(self.lbl_bsl_transport_mode, "text", "K-line | 8N1 | echo | manual boot entry")
+            ui_language.bind(self.lbl_bsl_transport_mode, "toolTip", "Bootstrap: 38,400 baud; selected baud applies to the RAM agent.")
+            ui_language.bind(self.cb_bsl_port, "toolTip", "K-line adapter connected to the manually bootstrapped ECU.")
+            ui_language.bind(self.cb_bsl_baud, "toolTip", "RAM-agent transfer rate; bootstrap remains at 38,400 baud.")
+            ui_language.bind(self.lbl_bsl_read_note, "text", 'Full: raw 512 KB flash. Tune: {0} KB calibration. Both save automatically to Bins; an optional extra copy is offered.', tune_kb)
+            ui_language.bind(self.btn_bsl_read_full, "text", "Read Full Flash (512 KB)…")
+            ui_language.bind(self.btn_bsl_read_tune, "text", 'Read Tune ({0} KB)…', tune_kb)
+            ui_language.bind(self.btn_bsl_read_full, "toolTip", "Read all 512 KB in raw file order and save automatically to Bins.")
+            ui_language.bind(self.btn_bsl_read_tune, "toolTip", 'Read the {0} {1} KB calibration and save automatically to Bins.', family, tune_kb)
         self._on_bsl_geometry_changed()
         self._update_bsl_restore_option()
 
     def _update_bsl_restore_option(self, *_args):
-        available = self._bsl_family() != "MS41" and self.cb_bsl_region.currentText() == "all"
+        available = self._bsl_family() != "MS41" and self.cb_bsl_region.currentData() == "all"
         self.chk_bsl_exact_restore.setVisible(available)
         if not available:
             self.chk_bsl_exact_restore.setChecked(False)
@@ -11422,13 +11293,13 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             self.btn_bsl_arm.setEnabled(False)
 
     def _on_bsl_geometry_changed(self, *_args):
-        current = self.cb_bsl_region.currentText()
+        current = self.cb_bsl_region.currentData()
         self.cb_bsl_region.blockSignals(True)
         self.cb_bsl_region.clear()
         choices = self._bsl_region_choices()
         self.cb_bsl_region.addItems(choices)
         if current in choices:
-            self.cb_bsl_region.setCurrentText(current)
+            self.cb_bsl_region.select_source(current)
         self.cb_bsl_region.blockSignals(False)
         self.cb_bsl_half.setEnabled(self._bsl_family() == "MS41" and self.cb_bsl_chip.currentData() == "29f400")
         self._update_bsl_vpp_control(not getattr(self, "_task_busy", False))
@@ -11439,17 +11310,17 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         chip = self.cb_bsl_chip.currentData()
         self.btn_bsl_vpp.setEnabled(bool(controls_enabled) and self._bsl_family() == "MS41" and chip == "28f200")
         if chip == "28f200":
-            self.btn_bsl_vpp.setText("VPP On")
+            ui_language.bind(self.btn_bsl_vpp, "text", "VPP On")
             tip = (
                 "Temporarily drive P2.6 to enable the external 12 V VPP/RP# rail for an Intel "
                 "28F200 voltage check. The next BSL command or ECU reset turns it off.")
         elif chip == "auto":
-            self.btn_bsl_vpp.setText("VPP On (select 28F200)")
+            ui_language.bind(self.btn_bsl_vpp, "text", "VPP On (select 28F200)")
             tip = (
                 "Disabled while Chip is Auto-detect. Select Intel 28F200 to test its external "
                 "12 V VPP/RP# rail; AMD/JEDEC flash parts are single-supply.")
         else:
-            self.btn_bsl_vpp.setText("VPP N/A (AMD)")
+            ui_language.bind(self.btn_bsl_vpp, "text", "VPP N/A (AMD)")
             tip = (
                 "Not applicable to AMD/JEDEC 29F200/29F400 flash. These chips are single-supply "
                 "and do not use the Intel 12 V VPP control.")
@@ -11472,7 +11343,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self._apply_transmission_recovery_quarantine()
 
     def _on_bsl_pick_ref(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Reference Image", "", "Binary (*.bin);;All Files (*)")
+        path, _ = QFileDialog.getOpenFileName(self, ui_language.tr("Reference Image"), "", ui_language.file_filters("Binary (*.bin);;All Files (*)"))
         if path:
             self._bsl_ref = path
             self._bsl_ref_lbl.setText(os.path.basename(path))
@@ -11482,25 +11353,25 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         family = self._bsl_family()
         if not self._bsl_ref:
             QMessageBox.warning(
-                self, "Reference Image Required",
-                f"Select a matching {family} calibration or full reference image before previewing the plan.")
+                self, ui_language.tr("Reference Image Required"),
+                ui_language.tr('Select a matching {0} calibration or full reference image before previewing the plan.', family))
             return
         port = self.cb_bsl_port.currentText()
         if not port or port.startswith("("):
             QMessageBox.warning(
-                self, "No BSL Serial Port",
-                "Select the hardware-BSL COM port in this tab. Preview records that port "
-                "but does not open it.")
+                self, ui_language.tr("No BSL Serial Port"),
+                ui_language.tr("Select the hardware-BSL COM port in this tab. Preview records that port "
+                "but does not open it."))
             return
         chip, half = self._bsl_chip_half()
         if chip == "auto":
             QMessageBox.warning(
-                self, "Select Flash Chip",
-                "Auto-detect is safe for Chip ID only. Select Intel 28F200, AMD 29F200, "
+                self, ui_language.tr("Select Flash Chip"),
+                ui_language.tr("Auto-detect is safe for Chip ID only. Select Intel 28F200, AMD 29F200, "
                 "or AMD 29F400 before reviewing a flash plan because their erase "
-                "geometries differ.")
+                "geometries differ."))
             return
-        region = self.cb_bsl_region.currentText()
+        region = self.cb_bsl_region.currentData()
         fix_cksum = self.chk_bsl_fix_cksum.isChecked()
         force = family == "MS41" and self.chk_bsl_force.isChecked()
         ref = self._bsl_ref
@@ -11512,7 +11383,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 **self._bsl_transport_options(),
                 preserve_identity=not self.chk_bsl_exact_restore.isChecked())
         except Exception as error:
-            QMessageBox.warning(self, "Invalid BSL Plan", str(error))
+            QMessageBox.warning(self, ui_language.tr("Invalid BSL Plan"), ui_language.operator_message(error))
             return
         rc = bsl_service.flash_dry_run(plan, lines.append)
         preview = "\n".join(lines)
@@ -11533,12 +11404,12 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self._bsl_plan = plan if rc == 0 else None
         self.btn_bsl_arm.setEnabled(self._bsl_plan is not None)
         if rc != 0:
-            self._log(f"BSL flash-plan review failed (exit {rc})", "error")
+            self._log(OperatorText('BSL flash-plan review failed (exit {0})', rc), "error")
 
     def _on_bsl_arm(self):
         plan = self._bsl_plan
         if plan is None:
-            QMessageBox.warning(self, "Preview Required", "Preview this exact flash plan first.")
+            QMessageBox.warning(self, ui_language.tr("Preview Required"), ui_language.tr("Preview this exact flash plan first."))
             return
         port = self._acquire_bsl_port()
         if not port:
@@ -11546,7 +11417,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if port != plan.port or self._bsl_family() != plan.family:
             self._port_owner.release("bsl")
             self._invalidate_bsl_plan()
-            QMessageBox.warning(self, "Plan Changed", "The selected port or ECU family changed. Preview again.")
+            QMessageBox.warning(self, ui_language.tr("Plan Changed"), ui_language.tr("The selected port or ECU family changed. Preview again."))
             return
         chip, region = plan.chip, plan.region
         chip_label = {
@@ -11567,10 +11438,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                               if plan.preserve_identity else
                               "\n\nEXACT RESTORE: identity and retained data will be replaced by the selected backup.")
         text, ok = QInputDialog.getText(
-            self, "BRICK-CLASS — Hardware BSL Flash",
-            f"This ERASES + PROGRAMS + VERIFIES region '{region}' on {transport}. "
-            f"A failed/interrupted write can leave the ECU unbootable by anything "
-            f"but this same tool.{force_note}\n\nType  FLASH {region.upper()}  to proceed:")
+            self, ui_language.tr("BRICK-CLASS — Hardware BSL Flash"),
+            ui_language.tr("This ERASES + PROGRAMS + VERIFIES region '{0}' on {1}. A failed/interrupted write can leave the ECU unbootable by anything but this same tool.{2}\n\nType  FLASH {3}  to proceed:", region, transport, force_note, region.upper()))
         if not ok or text.strip() != f"FLASH {region.upper()}":
             self._port_owner.release("bsl")
             return
@@ -11582,17 +11451,15 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                        task,
                        on_success=lambda _r: (self._port_owner.release("bsl"),
                                               self._invalidate_bsl_plan(),
-                                              self._log(f"BSL flash of '{region}' complete", "ok"),
+                                              self._log(OperatorText("BSL flash of '{0}' complete", region), "ok"),
                                               QMessageBox.information(
-                                                  self, "BSL Flash Complete",
-                                                  f"Region '{region}' was erased, programmed, and verified.\n\n"
-                                                  "Reset the ECU and remove the BSL entry straps before normal use.")),
+                                                  self, ui_language.tr("BSL Flash Complete"),
+                                                  ui_language.tr("Region '{0}' was erased, programmed, and verified.\n\nReset the ECU and remove the BSL entry straps before normal use.", region))),
                        on_failure=lambda e: (self._port_owner.release("bsl"),
-                                             self._log(f"BSL flash failed: {e}", "error"),
+                                             self._log(OperatorText('BSL flash failed: {0}', e), "error"),
                                              QMessageBox.critical(
-                                                 self, "BSL Flash Failed",
-                                                 f"{e}\n\nKeep the BSL entry wiring available. Do not assume the written region is valid; "
-                                                 "review the log and retry recovery as needed.")))
+                                                 self, ui_language.tr("BSL Flash Failed"),
+                                                 ui_language.tr('{0}\n\nKeep the BSL entry wiring available. Do not assume the written region is valid; review the log and retry recovery as needed.', e))))
         if not started:
             self._port_owner.release("bsl")
 
@@ -11617,10 +11484,10 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         started = run(
             task,
             on_success=lambda _r: (
-                self._port_owner.release("bsl"), self._log(f"{label} complete")),
+                self._port_owner.release("bsl"), self._log(OperatorText('{0} complete', label))),
             on_failure=lambda e: (
                 self._port_owner.release("bsl"),
-                self._log(f"{label} failed: {e}", "error")),
+                self._log(OperatorText('{0} failed: {1}', label, e), "error")),
         )
         if state_changing and not started:
             self._port_owner.release("bsl")
@@ -11641,10 +11508,10 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if self._bsl_family() != "MS41":
             return
         if QMessageBox.warning(
-                self, "Enable Intel Programming Voltage",
-                "Enable the Intel 28F200 programming-voltage output (P2.6) so you can measure "
+                self, ui_language.tr("Enable Intel Programming Voltage"),
+                ui_language.tr("Enable the Intel 28F200 programming-voltage output (P2.6) so you can measure "
                 "approximately 12 V at VPP? This control is not used for AMD/JEDEC flash. The "
-                "next hardware-BSL command or ECU reset turns it off.",
+                "next hardware-BSL command or ECU reset turns it off."),
                 QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel) != QMessageBox.Yes:
             return
         self._run_bsl_diag(
@@ -11676,8 +11543,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         except OSError as error:
             self._port_owner.release("bsl")
             QMessageBox.critical(
-                self, "BSL Read Failed",
-                f"Could not prepare temporary storage for the {kind}:\n{error}")
+                self, ui_language.tr("BSL Read Failed"),
+                ui_language.tr('Could not prepare temporary storage for the {0}:\n{1}', kind, error))
             return
         chip, half = self._bsl_chip_half()
         options = self._bsl_transport_options()
@@ -11691,7 +11558,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
         def task(log_fn, progress_fn):
             bsl_service._log_transport(log_fn, port, options["baud"], options["reset_line"], family)
-            log_fn(f"Reading {family} {kind} through hardware BSL.")
+            log_fn(OperatorText('Reading {0} {1} through hardware BSL.', family, kind))
             rc = read_fn(
                 port, path, chip, half, log_fn, progress_fn,
                 **options)
@@ -11718,7 +11585,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             remove_temporary_output()
             self._refresh_backup_table()
             self._log(
-                f"BSL {mode} read complete: {entry.path}", "ok")
+                OperatorText('BSL {0} read complete: {1}', mode, entry.path), "ok")
             copy_label = (
                 f"BSL Full Flash ({size // 1024} KB)" if mode == "full" else f"BSL Tune ({size // 1024} KB)")
             self._offer_additional_read_copy(
@@ -11727,11 +11594,10 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         def on_failure(error):
             self._port_owner.release("bsl")
             remove_temporary_output()
-            self._log(f"BSL {mode} read failed: {error}", "error")
+            self._log(OperatorText('BSL {0} read failed: {1}', mode, error), "error")
             QMessageBox.critical(
-                self, "BSL Read Failed",
-                f"The {kind} could not be read completely:\n{error}\n\n"
-                "No incomplete image was added to Bins.")
+                self, ui_language.tr("BSL Read Failed"),
+                ui_language.tr('The {0} could not be read completely:\n{1}\n\nNo incomplete image was added to Bins.', kind, error))
 
         self._run_task(task, on_success=on_success, on_failure=on_failure)
 
@@ -11754,23 +11620,22 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self._patch_dependency_sync = False
 
         bar = QHBoxLayout()
-        btn_load = QPushButton("Load Base .bin…")
+        btn_load = ui_language.caption(QPushButton("Load Base .bin…"))
         btn_load.clicked.connect(self._on_patches_load_base)
         bar.addWidget(btn_load)
-        self.btn_import_patch_list = QPushButton("Import patch list…")
+        self.btn_import_patch_list = ui_language.caption(QPushButton("Import patch list…"))
         self.btn_import_patch_list.clicked.connect(self._import_patch_list)
         bar.addWidget(self.btn_import_patch_list)
-        self.btn_patches_read = QPushButton("Read Base from ECU")
+        self.btn_patches_read = ui_language.caption(QPushButton("Read Base from ECU"))
         self.btn_patches_read.setEnabled(False)
-        self.btn_patches_read.setToolTip(
-            "Read a full ROM through the connected ECU family's normal read workflow.")
+        ui_language.bind(self.btn_patches_read, "toolTip", "Read a full ROM through the connected ECU family's normal read workflow.")
         self.btn_patches_read.clicked.connect(self._on_patches_read_ecu)
         bar.addWidget(self.btn_patches_read)
         bar.addStretch()
         lay.addLayout(bar)
 
-        self.lbl_patch_base = _ElidedLabel("No base loaded.")
-        self.lbl_patch_base.setAccessibleName("Patch base image")
+        self.lbl_patch_base = ui_language.caption(_ElidedLabel("No base loaded."))
+        ui_language.bind(self.lbl_patch_base, "accessibleName", "Patch base image")
         self.lbl_patch_base.setStyleSheet("color:#aaa;")
 
         self._patch_group = QWidget()
@@ -11780,7 +11645,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self._patch_columns = []
         self._patch_wide_width = 0
         self._patch_status_labels = {}
-        self._patch_placeholder = QLabel("Load a base image to see the patches that apply to it.")
+        self._patch_placeholder = ui_language.caption(QLabel("Load a base image to see the patches that apply to it."))
         self._patch_placeholder.setStyleSheet("color:#888;")
         self._patch_group_lay.addWidget(self._patch_placeholder)
         self.patches_splitter = _PanelSplitter("patches", Qt.Vertical, [240, 160])
@@ -11806,12 +11671,12 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         draft_actions = QWidget()
         build_bar = QHBoxLayout(draft_actions)
         build_bar.setContentsMargins(0, 0, 0, 0)
-        self.btn_patches_build = QPushButton("Save to Bins…")
+        self.btn_patches_build = ui_language.caption(QPushButton("Save to Bins…"))
         self.btn_patches_build.setEnabled(False)
         self.btn_patches_build.clicked.connect(self._on_patches_build)
         build_bar.addWidget(self.btn_patches_build)
-        self.btn_patches_flash = QPushButton("Flash without saving…")
-        self.btn_patches_flash.setToolTip("Review the modified image for flashing or export without adding it to Bins.")
+        self.btn_patches_flash = ui_language.caption(QPushButton("Flash without saving…"))
+        ui_language.bind(self.btn_patches_flash, "toolTip", "Review the modified image for flashing or export without adding it to Bins.")
         self.btn_patches_flash.setEnabled(False)
         self.btn_patches_flash.clicked.connect(lambda: self._on_patches_build(temporary=True))
         build_bar.addWidget(self.btn_patches_flash)
@@ -11826,7 +11691,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self.patches_log.setStyleSheet("background:#1a1a1a;color:#aaa;border:1px solid #444;padding:2px;")
         output_layout.addWidget(self.patches_log, 1)
 
-        self._patch_tab_index = self.tabs.addTab(tab, "  Patches  ")
+        self._patch_tab_index = ui_language.tab(self.tabs, tab, "  Patches  ")
 
     def _set_patch_base(self, data, source, *, reset_changes=True):
         if len(data) == ms42_ms43_image.FULL_SIZE:
@@ -11858,15 +11723,18 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             self._patch_removed_ids.clear()
             self._patch_parameter_changes.clear()
             self._patch_change_base = data
-        txt = f"Base: {source}  —  program {r['program'] or '?'} / cal {r['cal'] or '?'}"
         brief_source = "ECU read" if source.startswith("ECU read") else os.path.basename(source)
-        summary = f"Base: {brief_source} · Program {r['program'] or '?'} · Cal {r['cal'] or '?'}"
+        program, calibration = r["program"] or "?", r["cal"] or "?"
+        summary = "Base: {0} · Program {1} · Cal {2}"
+        detail = "Base: {0}  —  program {1} / cal {2}"
+        args = (source, program, calibration)
         if r["hybrid"]:
-            txt += f"   ⚠ HYBRID: {r['hybrid']}"
             summary = "⚠ Hybrid · " + summary
-        self.lbl_patch_base.setText(summary)
-        self.lbl_patch_base.setToolTip(txt)
-        self.lbl_patch_base.setAccessibleDescription(txt)
+            detail += "   ⚠ HYBRID: {3}"
+            args += (r["hybrid"],)
+        ui_language.bind(self.lbl_patch_base, "text", summary, brief_source, program, calibration)
+        ui_language.bind(self.lbl_patch_base, "toolTip", detail, *args)
+        ui_language.bind(self.lbl_patch_base, "accessibleDescription", detail, *args)
         self.lbl_patch_base.setStyleSheet("color:#e8c46a;" if r["hybrid"] else "color:#aaa;")
         self._refresh_patch_list(selected)
 
@@ -11878,13 +11746,13 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             panel.show()
 
     def _import_patch_list(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Import community patch list", "", "XDF patch list (*.xdf)")
+        path, _ = QFileDialog.getOpenFileName(self, ui_language.tr("Import community patch list"), "", ui_language.file_filters("XDF patch list (*.xdf)"))
         if path:
             try:
                 title = self._external_patches.import_catalog(path)
-                self.patches_log.append("Imported patch list: " + escape(title))
+                self.patches_log.append(ui_language.tr("Imported patch list:") + " " + escape(title))
             except (OSError, ValueError) as error:
-                QMessageBox.warning(self, "Patch list import failed", str(error))
+                QMessageBox.warning(self, ui_language.tr("Patch list import failed"), ui_language.operator_message(error))
 
     def _on_patch_remove(self, patch_id):
         """Revert one already-applied patch from the loaded base (restores its stock bytes),
@@ -11893,20 +11761,17 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             return
         title = patch_service.definitions().get(patch_id, {}).get("title", patch_id)
         if QMessageBox.question(
-                self, "Remove Patch",
-                f"Remove '{patch_id}' from the loaded base?\n\n{title}\n\n"
-                "This restores the original stock bytes at every offset this patch touched. "
-                "Declared parameter values remain in calibration but become inactive. "
-                "Choose Save to Bins or Flash without saving to apply your changes.",
+                self, ui_language.tr("Remove Patch"),
+                ui_language.tr("Remove '{0}' from the loaded base?\n\n{1}\n\nThis restores the original stock bytes at every offset this patch touched. Declared parameter values remain in calibration but become inactive. Choose Save to Bins or Flash without saving to apply your changes.", patch_id, title),
                 QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
             return
         try:
             new_data = patch_service.revert_patch(self._patch_base, patch_id)
         except patch_service.PatchError as e:
-            QMessageBox.critical(self, "Remove Failed", str(e))
-            self.patches_log.append(f"REMOVE FAILED: {e}")
+            QMessageBox.critical(self, ui_language.tr("Remove Failed"), ui_language.tr(str(e)))
+            self.patches_log.append(ui_language.tr("REMOVE FAILED: {0}", escape(ui_language.operator_message(e))))
             return
-        self.patches_log.append(f"Removed {patch_id} — restored stock bytes.")
+        self.patches_log.append(ui_language.tr("Removed {0} — restored stock bytes.", patch_id))
         self._patch_parameter_changes.pop(patch_id, None)
         self._patch_removed_ids.add(patch_id)
         self._set_patch_base(
@@ -11934,14 +11799,13 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self._patch_configure_buttons = {}
         avail = patch_service.available_patches(self._patch_base) if self._patch_base else []
         if not avail:
-            self._patch_placeholder.setText("No patches match this base's version.")
+            ui_language.bind(self._patch_placeholder, "text", "No patches match this base's version.")
             self._patch_placeholder.setVisible(True)
             pending_removals = bool(self._patch_removed_ids)
             pending_parameters = bool(self._patch_parameter_changes)
             self._update_patch_buttons()
             if pending_removals or pending_parameters:
-                self.btn_patches_build.setToolTip(
-                    "Save the image with pending patch changes to Bins.")
+                ui_language.bind(self.btn_patches_build, "toolTip", "Save the image with pending patch changes to Bins.")
             return
         self._patch_placeholder.setVisible(False)
         self._patch_entries = {patch["id"]: patch for patch in avail}
@@ -11966,18 +11830,21 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         header.setFont(header_font)
         metrics = header.fontMetrics()
         column_widths = {
-            1: max(metrics.horizontalAdvance(text) for text in
+            1: max(metrics.horizontalAdvance(ui_language.tr(text)) for text in
                    ["Version"] + [p.get("version", "") for p in avail]) + 8,
-            2: max(metrics.horizontalAdvance(text) for text in
+            2: max(metrics.horizontalAdvance(ui_language.tr(text)) for text in
                    ["Maturity"] + [p.get("maturity", "—") for p in avail]) + 8,
-            3: max(metrics.horizontalAdvance(text) for text in
+            3: max(metrics.horizontalAdvance(ui_language.tr(text)) for text in
                    ("Installed", "Not installed", "Install pending", "Removal pending", "State")) + 8,
-            4: max(metrics.horizontalAdvance(text) for text in
+            4: max(metrics.horizontalAdvance(ui_language.tr(text)) for text in
                    ["Validation"] + [p.get("validation", "—") for p in avail]) + 8,
         }
-        probe_button = QPushButton("Configure *")
+        probe_button = QPushButton()
         probe_button.setFont(self._patch_group.font())
-        action_width = probe_button.sizeHint().width()
+        action_width = 0
+        for text in ("Configure *", "✕ Remove", "Details"):
+            probe_button.setText(ui_language.tr(text))
+            action_width = max(action_width, probe_button.sizeHint().width())
         probe_button.deleteLater()
         column_widths.update({column: action_width for column in (5, 6, 7)})
         header_layout = _PatchColumns()
@@ -11988,7 +11855,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 (0, "patch", "Patch"), (1, "version", "Version"),
                 (2, "maturity", "Maturity"), (3, "state", "State"),
                 (4, "validation", "Validation"), (5, "actions", "Actions")):
-            label = QLabel(title)
+            label = ui_language.caption(QLabel(title))
             label.setObjectName(f"patch_header_{name}")
             label.setStyleSheet("color:#aaa;")
             if column == 0:
@@ -12022,7 +11889,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             details = QDialog(row, Qt.Popup)
             details.setObjectName(f"patch_details_{p['id']}")
             details.setStyleSheet("QDialog{border:1px solid #555;}")
-            details.setWindowTitle(f"{p['title']} {p.get('version', '')}".strip())
+            details.setWindowTitle(f"{ui_language.tr(p['title'])} {p.get('version', '')}".strip())
             popup_layout = QVBoxLayout(details)
             popup_layout.setContentsMargins(1, 1, 1, 1)
             details_scroll = QScrollArea()
@@ -12035,36 +11902,38 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             details_layout.setAlignment(Qt.AlignTop)
             details_scroll.setWidget(details_body)
             popup_layout.addWidget(details_scroll)
-            details_button = QPushButton("Details")
+            details_button = ui_language.caption(QPushButton("Details"))
             details_button.setObjectName(f"patch_details_toggle_{p['id']}")
-            details_button.setToolTip("Show description and requirements. Close with Escape or click outside.")
+            ui_language.bind(details_button, "toolTip", "Show description and requirements. Close with Escape or click outside.")
             details_button.clicked.connect(
                 lambda _=False, popup=details, button=details_button:
                 self._show_patch_details(popup, button))
             details_button.setFixedWidth(action_width)
 
-            cb = QCheckBox(p['title'])
+            cb = ui_language.caption(QCheckBox(p['title']))
             cb.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
             # An atomic upgrade reports its own availability and any occupied space.
             # The legacy row offers removal independently in either case.
             legacy_to_remove = [] if "can_upgrade" in p else p.get("legacy", [])
             cb.setProperty("install_blocked", bool(legacy_to_remove) or not p["ok"])
             cb.setStyleSheet("QCheckBox{font-weight:normal;color:#d4d4d4;}")
-            user_tip = p.get("user_description") or p["description"]
+            user_tip = ui_language.tr(p.get("user_description") or p["description"])
             if p.get("can_upgrade"):
-                user_tip += "\n\nSelecting this revision upgrades the installed patch and keeps its settings."
+                user_tip += "\n\n" + ui_language.tr("Selecting this revision upgrades the installed patch and keeps its settings.")
             required_names = []
             for required_id in p.get("requires", []):
-                required = definitions.get(required_id, {})
-                required_title = required.get("title", required_id).split(" - ", 1)[0]
-                required_names.append(
-                    f"{required_title} {required.get('version', '')}".strip())
+                names = []
+                for candidate in (required_id, *p.get("compatible_requires", {}).get(required_id, ())):
+                    required = definitions.get(candidate, {})
+                    title = required.get("title", candidate).split(" - ", 1)[0]
+                    names.append(f"{ui_language.tr(title)} {required.get('version', '')}".strip())
+                required_names.append((" " + ui_language.tr("or") + " ").join(names))
             if required_names:
                 user_tip += (
-                    "\n\nRequired patch: " + ", ".join(required_names)
-                    + ". Selecting this patch automatically selects available requirements."
+                    "\n\n" + ui_language.tr("Required patch:") + " " + ", ".join(required_names)
+                    + ui_language.tr(". Selecting this patch automatically selects available requirements.")
                 )
-            user_tip = p["title"] + "\n\n" + user_tip
+            user_tip = ui_language.tr(p["title"]) + "\n\n" + user_tip
             cb.setToolTip(user_tip)
             cb.setChecked(p["installed"] or p["id"] in selected)
             rlay.addWidget(cb, 0, 0)
@@ -12072,7 +11941,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             heading.setStyleSheet("font-weight:bold;")
             heading.setWordWrap(True)
             details_layout.addWidget(heading)
-            summary = QLabel(p.get('user_description') or p['description'])
+            summary = ui_language.caption(QLabel(p.get('user_description') or p['description']))
             summary.setWordWrap(True)
             summary.setStyleSheet("color:#aaa;")
             summary.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -12084,16 +11953,16 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             details_layout.addWidget(identifier)
 
             cells[1].setText(p.get("version") or "—")
-            cells[2].setText(p.get("maturity", "—"))
+            ui_language.bind(cells[2], "text", p.get("maturity", "—"))
             self._patch_status_labels[p["id"]] = cells[3]
-            cells[4].setText(p.get("validation", "—"))
+            ui_language.bind(cells[4], "text", p.get("validation", "—"))
             proof = "\n\n".join(text for text in
                                 (p.get("status"), p.get("verification")) if text)
-            cells[4].setToolTip(proof or "No validation details recorded.")
+            ui_language.bind(cells[4], "toolTip", proof or "No validation details recorded.")
             if p.get("tested") is False:
                 cells[4].setStyleSheet("color:#e8c46a;")
             if proof:
-                status_badge = QLabel(proof)
+                status_badge = ui_language.caption(QLabel(proof))
                 status_badge.setWordWrap(True)
                 status_badge.setTextInteractionFlags(Qt.TextSelectableByMouse)
                 details_layout.addWidget(status_badge)
@@ -12105,44 +11974,40 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                         f"{short_names[required_id]} "
                         f"{definitions.get(required_id, {}).get('version', '')}"
                     ).strip()
-                requirement = QLabel(f"Requires: {required_short}")
+                requirement = ui_language.bind(QLabel(""), "text", 'Requires: {0}', required_short)
                 requirement.setWordWrap(True)
-                requirement.setToolTip(
-                    f"{p['title']} requires {required_name}. Selecting this patch also "
-                    "selects that requirement when it is available. Conflicting selections "
-                    "are never removed automatically."
-                )
+                ui_language.bind(requirement, "toolTip", '{0} requires {1}. Selecting this patch also selects that requirement when it is available. Conflicting selections are never removed automatically.', p['title'], required_name)
                 details_layout.addWidget(requirement)
             if p.get("needs_boot"):
-                bb = QLabel("Boot-region write: Soft-BSL or hardware BSL required")
+                bb = ui_language.caption(QLabel("Boot-region write: Soft-BSL or hardware BSL required"))
                 bb.setWordWrap(True)
-                bb.setToolTip("Writes the boot/parameter region (file 0x4000–0x5FFF). Enable "
+                ui_language.bind(bb, "toolTip", "Writes the boot/parameter region (file 0x4000–0x5FFF). Enable "
                               "boot-region writes on the Flash tab, or use hardware BSL recovery; "
                               "plain DS2 cannot deliver these bytes.")
                 details_layout.addWidget(bb)
             parameter_group = self._patch_parameter_groups.get(p["id"])
-            btn_configure = QPushButton("Configure")
+            btn_configure = ui_language.caption(QPushButton("Configure"))
             btn_configure.setObjectName(f"patch_configure_{p['id']}")
             btn_configure.setFixedWidth(action_width)
             btn_configure.setEnabled(False)
-            btn_configure.setToolTip("This patch has no configurable settings.")
+            ui_language.bind(btn_configure, "toolTip", "This patch has no configurable settings.")
             rlay.actions.addWidget(btn_configure)
             if parameter_group is not None:
                 btn_configure.clicked.connect(
                     lambda _=False, pid=p["id"]: self._on_patch_configure(pid)
                 )
                 self._patch_configure_buttons[p["id"]] = btn_configure
-            btn_rm = QPushButton("✕ Remove")
+            btn_rm = ui_language.caption(QPushButton("✕ Remove"))
             btn_rm.setObjectName(f"patch_remove_{p['id']}")
             btn_rm.setStyleSheet("QPushButton:enabled{color:#f0a0a0;}")
             btn_rm.setFixedWidth(action_width)
             btn_rm.setEnabled(False)
-            btn_rm.setToolTip("This patch is not installed in the loaded base image.")
+            ui_language.bind(btn_rm, "toolTip", "This patch is not installed in the loaded base image.")
             rlay.actions.addWidget(btn_rm)
             rlay.actions.addWidget(details_button)
             if p["installed"]:
                 btn_rm.setEnabled(p.get("removable", True))
-                btn_rm.setToolTip("Remove this patch from the loaded base image.")
+                ui_language.bind(btn_rm, "toolTip", "Remove this patch from the loaded base image.")
                 btn_rm.clicked.connect(lambda _=False, pid=p["id"]: self._on_patch_remove(pid))
                 required_by = p.get("required_by", [])
                 if required_by:
@@ -12155,25 +12020,22 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                         dependent_names.append(
                             f"{dependent_title} {dependent.get('version', '')}".strip())
                     joined = ", ".join(dependent_names)
-                    dependency_badge = QLabel(f"Used by: {joined}")
+                    dependency_badge = ui_language.bind(QLabel(""), "text", 'Used by: {0}', joined)
                     dependency_badge.setWordWrap(True)
-                    dependency_badge.setToolTip(
-                        f"{p['title']} is required by installed patch(es): {joined}.")
+                    ui_language.bind(dependency_badge, "toolTip", '{0} is required by installed patch(es): {1}.', p['title'], joined)
                     details_layout.addWidget(dependency_badge)
                     btn_rm.setEnabled(False)
-                    btn_rm.setToolTip(
+                    btn_rm.setToolTip(ui_language.tr(
                         "TOP-bank protection requires the AMD driver; "
-                        "it cannot be removed from this image."
-                        if "top_ds2_guard" in required_by else
-                        f"Cannot remove {p['title']} while installed patch(es) {joined} "
-                        "still require it. Remove the dependent patch first."
-                    )
+                        "it cannot be removed from this image.") if "top_ds2_guard" in required_by else ui_language.tr(
+                        "Cannot remove {0} while installed patch(es) {1} still require it. Remove the dependent patch first.",
+                        ui_language.tr(p["title"]), joined))
             for leg in legacy_to_remove:
-                warning = QLabel(f"⚠ {leg['id'].upper()} ({leg['label']}) INSTALLED")
+                warning = ui_language.bind(QLabel(""), "text", '⚠ {0} ({1}) INSTALLED', leg['id'].upper(), leg['label'])
                 warning.setWordWrap(True)
                 warning.setStyleSheet("color:#f47171;")
                 row_layout.addWidget(warning)
-                btn_rm_legacy = QPushButton(f"✕ Remove {leg['id']} ({leg['label']})")
+                btn_rm_legacy = ui_language.bind(QPushButton(""), "text", '✕ Remove {0} ({1})', leg['id'], leg['label'])
                 btn_rm_legacy.setStyleSheet("QPushButton:enabled{color:#f0a0a0;}")
                 btn_rm_legacy.clicked.connect(lambda _=False, pid=leg["id"]: self._on_patch_remove(pid))
                 if leg.get("required_by"):
@@ -12185,30 +12047,26 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                         for pid in leg["required_by"]
                     ]
                     btn_rm_legacy.setEnabled(False)
-                    btn_rm_legacy.setToolTip(
-                        f"Cannot remove this loader while installed patch(es) "
-                        f"{', '.join(dependent_names)} still require it. "
-                        "Remove the dependent patch first."
-                    )
+                    ui_language.bind(btn_rm_legacy, "toolTip", 'Cannot remove this loader while installed patch(es) {0} still require it. Remove the dependent patch first.', ', '.join(dependent_names))
                 row_layout.addWidget(btn_rm_legacy)
             if not p["ok"]:
-                warning = QLabel(f"⚠ {p['badge']}")
+                warning = QLabel("⚠ " + ui_language.operator_message(p["badge"]))
                 warning.setWordWrap(True)
                 warning.setStyleSheet("color:#f47171;")
                 row_layout.addWidget(warning)
             if p["installed"]:
                 self._patch_installed_ids.add(p["id"])
                 cb.setEnabled(False)
-                cb.setToolTip(user_tip + "\n\nAlready present in this base image.")
+                cb.setToolTip(user_tip + "\n\n" + ui_language.tr("Already present in this base image."))
             elif legacy_to_remove and p["ok"]:
                 cb.setEnabled(False)
                 legacy_ids = ", ".join(f"{leg['id']} ({leg['label']})" for leg in legacy_to_remove)
-                cb.setToolTip(user_tip + f"\n\nThis base already has a superseded patch applied "
-                                         f"({legacy_ids}). Remove the deprecated/unsafe revision "
-                                         "above, or build from a clean base, before applying this version.")
+                cb.setToolTip(user_tip + "\n\n" + ui_language.tr("This base already has a superseded patch applied "
+                             "({0}). Remove the deprecated/unsafe revision above, or build from a clean base, "
+                             "before applying this version.", legacy_ids))
             elif not p["ok"]:
                 cb.setEnabled(False)
-                cb.setToolTip(user_tip + "\n\n" + p["badge"])
+                cb.setToolTip(user_tip + "\n\n" + ui_language.operator_message(p["badge"]))
             cb.stateChanged.connect(self._on_patch_selection_changed)
             self._patch_group_lay.addWidget(row)
             self._patch_rows[p["id"]] = row
@@ -12271,9 +12129,9 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 or patch_id not in set(selected) | self._patch_installed_ids):
             QMessageBox.warning(
                 self,
-                "Parameters Unavailable",
-                (group or {}).get("blocked_reason")
-                or "Select a compatible patch with editable parameters first.",
+                ui_language.tr("Parameters Unavailable"),
+                ui_language.tr((group or {}).get("blocked_reason")
+                or "Select a compatible patch with editable parameters first."),
             )
             return
 
@@ -12295,17 +12153,17 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 if item["patch_id"] == patch_id
             )
         except patch_service.PatchError as error:
-            QMessageBox.warning(self, "Parameters Unavailable", str(error))
+            QMessageBox.warning(self, ui_language.tr("Parameters Unavailable"), ui_language.operator_message(error))
             return
 
-        dialog = QDialog(self)
-        dialog.setWindowTitle(f"Configure {group['title']} {group['version']}".strip())
+        dialog = _PatchSettingsDialog(self)
+        dialog.setWindowTitle(ui_language.tr("Configure {0} {1}", ui_language.tr(group["title"]), group["version"]).strip())
         available = dialog.screen().availableGeometry()
         width = min(720, available.width() - 32)
         layout = QVBoxLayout(dialog)
-        intro = QLabel(
+        intro = ui_language.caption(QLabel(
             "Settings apply to the next patched image. Review Changes shows any rounding."
-        )
+        ))
         intro.setWordWrap(True)
         layout.addWidget(intro)
 
@@ -12319,14 +12177,14 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         grid.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
         grid.setHorizontalSpacing(12)
         grid.setVerticalSpacing(16)
-        label_width = max(body.fontMetrics().horizontalAdvance(p["label"])
+        label_width = max(body.fontMetrics().horizontalAdvance(ui_language.tr(p["label"]))
                           for p in group["parameters"])
         probe_button = QPushButton()
         probe_button.setFont(body.font())
         mode_width = 0
         for parameter in group["parameters"]:
             for option in parameter["specials"]:
-                probe_button.setText("Legacy zero" if option["value"] == "@legacy_zero" else option["label"])
+                probe_button.setText(ui_language.tr("Legacy zero" if option["value"] == "@legacy_zero" else option["label"]))
                 mode_width = max(mode_width, probe_button.sizeHint().width())
         height_probes = (QComboBox(), QSpinBox(), probe_button)
         for probe in height_probes:
@@ -12338,19 +12196,18 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         mode_columns = []
         help_labels = {}
         for parameter in group["parameters"]:
-            label = QLabel(parameter["label"])
+            label = ui_language.caption(QLabel(parameter["label"]))
             label.setObjectName(parameter["id"] + "_label")
             label.setFixedHeight(control_height)
             label.setFixedWidth(label_width)
-            label.setToolTip(parameter["description"])
+            ui_language.bind(label, "toolTip", parameter["description"])
             if parameter["kind"] == "choice":
                 editor = ConfigComboBox()
                 editor.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
                 editor.setMinimumContentsLength(12)
                 editor.setObjectName(parameter["id"])
-                editor.setToolTip(parameter["description"])
                 for option in parameter["choices"]:
-                    editor.addItem(option["label"], option["value"])
+                    ui_language.choice(editor, option["label"], option["value"])
                 current_index = editor.findData(parameter["current"])
                 if current_index < 0:
                     editor.insertItem(0, parameter["current_display"], parameter["current"])
@@ -12380,16 +12237,14 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             field_layout.setContentsMargins(0, 0, 0, 0)
             field_layout.setSpacing(5)
             field_layout.addWidget(controls)
-            details = (f"Step: {parameter['step']} {parameter.get('units', '')}"
-                       if parameter.get("step") is not None else "")
-            if details:
-                current = QLabel(details)
+            if parameter.get("step") is not None:
+                current = QLabel()
                 current.setObjectName(parameter["id"] + "_help")
                 current.setStyleSheet("color:#aaa;")
                 current.setWordWrap(True)
                 field_layout.addWidget(current)
-                help_labels[parameter["id"]] = (current, details)
-            editor.setToolTip(f"Loaded: {parameter['current_display']}\n" + parameter["description"])
+                help_labels[parameter["id"]] = current
+            ui_language.bind(editor, "toolTip", "Loaded: {0}\n{1}", parameter["current_display"], ui_language.tr(parameter["description"]))
             grid.addRow(label, field)
             fields.append(field)
             editors[parameter["id"]] = (parameter, editor)
@@ -12397,15 +12252,20 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             values = {parameter_id: (str(editor.currentData()) if parameter["kind"] == "choice"
                                      else editor.input_value())
                       for parameter_id, (parameter, editor) in editors.items()}
-            feedback = patch_service.parameter_feedback(group["parameters"], values, revision=group["version"])
-            for parameter_id, (hint, details) in help_labels.items():
+            feedback = patch_service.parameter_feedback(group["parameters"], values, revision=group["version"],
+                                                        translate=ui_language.tr)
+            for parameter_id, hint in help_labels.items():
+                parameter, editor = editors[parameter_id]
+                details = ui_language.tr("Step: {0} {1}", parameter["step"], parameter.get("units", ""))
                 hint.setText(details + ("\n" + feedback[parameter_id] if parameter_id in feedback else ""))
 
+        dialog.refresh_feedback = refresh_parameter_feedback
         for parameter, editor in editors.values():
             if parameter["kind"] == "choice":
                 editor.currentIndexChanged.connect(refresh_parameter_feedback)
             else:
                 editor.spin.lineEdit().textChanged.connect(refresh_parameter_feedback)
+                editor.spin.valueChanged.connect(refresh_parameter_feedback)
                 for _option, button in editor.modes:
                     button.toggled.connect(refresh_parameter_feedback)
         refresh_parameter_feedback()
@@ -12419,9 +12279,9 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
         buttons = QHBoxLayout()
         buttons.addStretch()
-        cancel = QPushButton("Cancel")
+        cancel = ui_language.caption(QPushButton("Cancel"))
         cancel.clicked.connect(dialog.reject)
-        apply_button = QPushButton("Review Changes")
+        apply_button = ui_language.caption(QPushButton("Review Changes"))
         apply_button.clicked.connect(dialog.accept)
         buttons.addWidget(cancel)
         buttons.addWidget(apply_button)
@@ -12445,7 +12305,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             if value != parameter["current"]:
                 changes[parameter_id] = value
         if not changes:
-            QMessageBox.information(self, "No Changes", "No patch parameters were changed.")
+            QMessageBox.information(self, ui_language.tr("No Changes"), ui_language.tr("No patch parameters were changed."))
             return
 
         try:
@@ -12460,7 +12320,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                        if value != editors[parameter_id][0]["current"]}
             if not changes:
                 QMessageBox.information(
-                    self, "No Changes", "The rounded values already match the current settings.")
+                    self, ui_language.tr("No Changes"), ui_language.tr("The rounded values already match the current settings."))
                 return
             output, report = patch_service.apply_parameter_changes(
                 source,
@@ -12470,18 +12330,18 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 expected_descriptor_token=group["descriptor_token"],
             )
         except patch_service.PatchError as error:
-            QMessageBox.critical(self, "Parameter Change Rejected", str(error))
-            self.patches_log.append(f"PARAMETER CHANGE REJECTED: {error}")
+            QMessageBox.critical(self, ui_language.tr("Parameter Change Rejected"), ui_language.operator_message(error))
+            self.patches_log.append(ui_language.tr("PARAMETER CHANGE REJECTED: {0}", escape(ui_language.operator_message(error))))
             return
 
         review = "\n".join(
-            f"  • {change['label']}: {change['before']} → {change['after']}"
+            f"  • {ui_language.tr(change['label'])}: {ui_language.tr(change['before'])} → {ui_language.tr(change['after'])}"
             for change in report["changes"]
         )
         definition = patch_service.definitions().get(patch_id, {})
         untested_warning = (
-            "\n\nWARNING: This patch is marked untested on a vehicle. Parameter validation "
-            "does not prove the physical behavior is safe."
+            "\n\n" + ui_language.tr("WARNING: This patch is marked untested on a vehicle. Parameter validation "
+                                     "does not prove the physical behavior is safe.")
             if definition.get("tested") is False else ""
         )
         prompt = (
@@ -12490,11 +12350,9 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         )
         if prompt(
                 self,
-                "Apply Parameter Changes?",
-                f"{group['title']} {group['version']}\n\n{review}\n\n"
-                f"Result SHA-256: {report['result_sha256']}"
-                f"{untested_warning}\n\n"
-                "Keep these settings for the next build?",
+                ui_language.tr("Apply Parameter Changes?"),
+                ui_language.tr("{0} {1}\n\n{2}\n\nResult SHA-256: {3}{4}\n\nKeep these settings for the next build?",
+                               ui_language.tr(group["title"]), group["version"], review, report["result_sha256"], untested_warning),
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No) != QMessageBox.Yes:
             return
@@ -12517,10 +12375,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             self._patch_parameter_changes.pop(patch_id, None)
         self._on_patch_selection_changed()
         for line in report["changes"]:
-            self.patches_log.append(
-                f"Pending {patch_id} {line['parameter_id']}: "
-                f"{line['before']} -> {line['after']}"
-            )
+            self.patches_log.append(ui_language.tr("Pending {0} {1}: {2} -> {3}", patch_id, line["parameter_id"],
+                                                    ui_language.tr(line["before"]), ui_language.tr(line["after"])))
 
     def _on_patch_selection_changed(self):
         # already-installed patches are checked+disabled (status display only) and must not
@@ -12538,11 +12394,11 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                     if cb.isChecked() and pid not in self._patch_installed_ids
                 ]
                 blocked = patch_service.collisions(selected)
+                present = self._patch_installed_ids.union(selected)
                 changed = False
                 for pid in selected:
-                    for required_id in self._patch_entries.get(pid, {}).get("requires", []):
-                        if required_id in self._patch_installed_ids:
-                            continue
+                    for required_id in patch_service.missing_selected_requirements(
+                            self._patch_entries.get(pid, {}), present):
                         required_cb = self._patch_checkboxes.get(required_id)
                         if (required_cb is not None and not required_cb.isChecked()
                                 and not required_cb.property("install_blocked")
@@ -12560,14 +12416,14 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         for pid, cb in self._patch_checkboxes.items():
             state = self._patch_status_labels[pid]
             if pid in selected or pid in self._patch_removed_ids:
-                state.setText("Install pending" if pid in selected else "Removal pending")
+                ui_language.bind(state, "text", "Install pending" if pid in selected else "Removal pending")
                 state.setStyleSheet("color:#e8c46a;")
-                state.setToolTip("This change will be included in the edited image.")
+                ui_language.bind(state, "toolTip", "This change will be included in the edited image.")
             else:
                 installed = pid in self._patch_installed_ids
-                state.setText("Installed" if installed else "Not installed")
+                ui_language.bind(state, "text", "Installed" if installed else "Not installed")
                 state.setStyleSheet("color:#9ece6a;" if installed else "color:#aaa;")
-                state.setToolTip("Patch presence in the loaded base image.")
+                ui_language.bind(state, "toolTip", "Patch presence in the loaded base image.")
             if pid in self._patch_installed_ids:
                 continue
             if cb.property("install_blocked"):
@@ -12582,8 +12438,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         for pid, button in self._patch_configure_buttons.items():
             group = self._patch_parameter_groups[pid]
             button.setEnabled(pid in selected_or_installed and group["editable"])
-            button.setText("Configure *" if pid in self._patch_parameter_changes else "Configure")
-            button.setToolTip(
+            ui_language.bind(button, "text", "Configure *" if pid in self._patch_parameter_changes else "Configure")
+            ui_language.bind(button, "toolTip",
                 group["blocked_reason"] or (
                     "Edit settings for the next build."
                     if pid in selected_or_installed else "Select this patch to configure it."
@@ -12592,8 +12448,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         missing = {
             required_id
             for pid in selected
-            for required_id in self._patch_entries.get(pid, {}).get("requires", [])
-            if required_id not in selected_or_installed
+            for required_id in patch_service.missing_selected_requirements(
+                self._patch_entries.get(pid, {}), selected_or_installed)
         }
         pending_removals = bool(self._patch_removed_ids)
         pending_parameters = bool(self._patch_parameter_changes)
@@ -12605,13 +12461,12 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 for pid in sorted(missing)
             ]
             self.btn_patches_build.setToolTip(
-                "Required patch unavailable or blocked by a conflict: " + ", ".join(names))
+                ui_language.tr("Required patch unavailable or blocked by a conflict:") + " " +
+                ", ".join(ui_language.tr(name) for name in names))
         elif pending_removals or pending_parameters:
-            self.btn_patches_build.setToolTip(
-                "Save the selected additions, removals, and parameter changes to Bins.")
+            ui_language.bind(self.btn_patches_build, "toolTip", "Save the selected additions, removals, and parameter changes to Bins.")
         else:
-            self.btn_patches_build.setToolTip(
-                "Save the image with the selected patches to Bins. Available required patches are "
+            ui_language.bind(self.btn_patches_build, "toolTip", "Save the image with the selected patches to Bins. Available required patches are "
                 "selected automatically.")
 
     def _update_patch_buttons(self):
@@ -12622,50 +12477,47 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             pending = self._external_patches.has_changes()
             self.btn_patches_build.setEnabled(idle and pending)
             self.btn_patches_flash.setEnabled(idle and pending)
-            self.btn_patches_build.setToolTip("Save the image with your XDF changes to Bins.")
+            ui_language.bind(self.btn_patches_build, "toolTip", "Save the image with your XDF changes to Bins.")
             self._patch_saved_actions.set_pending(pending)
             return
         selected = {
             pid for pid, checkbox in self._patch_checkboxes.items()
             if checkbox.isChecked() and pid not in self._patch_installed_ids
         }
-        missing = any(
-            required not in selected and required not in self._patch_installed_ids
-            for pid in selected
-            for required in self._patch_entries.get(pid, {}).get("requires", [])
-        )
+        present = selected | self._patch_installed_ids
+        missing = any(patch_service.missing_selected_requirements(self._patch_entries.get(pid, {}), present)
+                      for pid in selected)
         pending = bool(selected or self._patch_removed_ids or self._patch_parameter_changes)
         editable = idle and self._patch_base is not None and not missing and pending
         self.btn_patches_build.setEnabled(editable)
         self.btn_patches_flash.setEnabled(editable)
         self._patch_saved_actions.set_pending(pending)
 
-    def _load_patch_base_path(self, path):
+    def _load_patch_base_path(self, path, data=None):
         try:
-            with open(path, "rb") as stream:
-                data = stream.read()
-        except Exception as e:
-            QMessageBox.critical(self, "Patch Base Read Failed", str(e))
+            if data is None:
+                data = Path(path).read_bytes()
+        except OSError as e:
+            QMessageBox.critical(self, ui_language.tr("Patch Base Read Failed"), ui_language.tr(str(e)))
             return False
         if len(data) not in (MS41ECU.FULL_ROM_SIZE, ms42_ms43_image.FULL_SIZE):
             QMessageBox.warning(
                 self,
-                "Not a Full ROM",
-                "Expected a 256 KiB MS41 or a 512 KiB MS42/MS43 full ROM; "
-                f"received {len(data):,} bytes.",
+                ui_language.tr("Not a Full ROM"),
+                ui_language.tr('Expected a 256 KiB MS41 or a 512 KiB MS42/MS43 full ROM; received {0} bytes.', f'{len(data):,}'),
             )
             return False
         try:
             self._set_patch_base(data, os.path.abspath(path))
         except (OSError, ValueError) as error:
-            QMessageBox.warning(self, "Patch base unavailable", str(error))
+            QMessageBox.warning(self, ui_language.tr("Patch base unavailable"), ui_language.operator_message(error))
             return False
-        self.patches_log.append(f"Loaded base: {os.path.basename(path)}")
+        self.patches_log.append(ui_language.tr("Loaded base: {0}", escape(os.path.basename(path))))
         return True
 
     def _on_patches_load_base(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "Load Base .bin", "", "BIN files (*.bin);;All files (*)")
+            self, ui_language.tr("Load Base .bin"), "", ui_language.file_filters("BIN files (*.bin);;All files (*)"))
         if path:
             self._load_patch_base_path(path)
 
@@ -12687,9 +12539,11 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             self._ms42_ms43_read("full", on_archived=lambda data, entry: self._set_patch_base(data, entry.path))
             return
         if not self._ds2:
-            QMessageBox.information(self, "Not Connected", "Connect to the ECU first (Connect button).")
+            QMessageBox.information(self, ui_language.tr("Not Connected"), ui_language.tr("Connect to the ECU first (Connect button)."))
             return
 
+        if not self._confirm_ms41_read_route(self._auto_transfer_route()):
+            return
         def task(log_fn, progress_fn):
             return self._read_base_from_ecu(log_fn, progress_fn)
 
@@ -12701,7 +12555,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             if cache_key is not None:
                 self._last_full_read = data
                 self._last_full_read_key = cache_key
-            self.patches_log.append(f"Read {len(data)} bytes from ECU ({source}).")
+            self.patches_log.append(ui_language.tr("Read {0} bytes from ECU ({1}).", len(data), escape(source)))
 
         self._run_task(task, on_success=on_done)
 
@@ -12745,19 +12599,19 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                     "not vehicle-validated. Never use it on a car with catalytic converters."
                 )
             if QMessageBox.warning(
-                    self, "Untested Patch",
-                    "These patches are marked untested:\n"
+                    self, ui_language.tr("Untested Patch"),
+                    ui_language.tr("These patches are marked untested:\n"
                     + "\n".join(f"  • {name}" for name in untested_names)
                     + ignition_cut_warning
                     + "\n\n"
-                    "These patches have not completed vehicle testing. Continue?",
+                    "These patches have not completed vehicle testing. Continue?"),
                     QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
                 return
         try:
             out, buildlog = self._build_patch_image(selected)
         except patch_service.PatchError as e:
-            QMessageBox.critical(self, "Build Failed", str(e))
-            self.patches_log.append(f"BUILD FAILED: {e}")
+            QMessageBox.critical(self, ui_language.tr("Build Failed"), ui_language.tr(str(e)))
+            self.patches_log.append(ui_language.tr("BUILD FAILED: {0}", escape(ui_language.operator_message(e))))
             return
 
         change_parts = []
@@ -12778,7 +12632,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             pid = next(iter(changed_ids))
             title = loaded.get(pid, {}).get("title", pid).split(" - ", 1)[0]
         for line in buildlog:
-            self.patches_log.append("  " + line)
+            self.patches_log.append("  " + escape(ui_language.operator_message(line)))
         self._patch_output(out, "MS41", title, change_summary, temporary=temporary,
                            source="patched: " + change_summary, notes="Patched build: " + change_summary,
                            require_boot_write=boot_changed)
@@ -12821,65 +12675,47 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self.btn_backup_ecu = self._op_btn(
             "ECU Backup…", "#1e5080", self._on_backup_from_ecu)
         self.btn_backup_ecu.setEnabled(False)
-        self.btn_backup_ecu.setToolTip(
-            "Read the connected ECU through the automatic transfer path (Soft-BSL, "
+        ui_language.bind(self.btn_backup_ecu, "toolTip", "Read the connected ECU through the automatic transfer path (Soft-BSL, "
             "native-fast DS2, or normal DS2) and add the full ROM or 24 KB tune to "
             "this catalogue with ECU ID, VIN, and CAL ID metadata.")
         self.btn_backup_add = self._op_btn(
             "Import Bin…", "#3d3d3d", self._on_backup_add)
         self.btn_backup_compare = self._op_btn(
             "Compare", "#3d3d3d", self._on_backup_compare)
-        self.btn_backup_compare.setToolTip(
-            "Compare exactly two selected Bins. This is read-only and does not "
+        ui_language.bind(self.btn_backup_compare, "toolTip", "Compare exactly two selected Bins. This is read-only and does not "
             "connect to an ECU or modify either file.")
         self.btn_backup_flash = self._op_btn(
             "Flash", "#7a1f1f", self._on_backup_flash)
 
         self.backup_open_menu = QMenu(self)
-        self.act_backup_tuning = self.backup_open_menu.addAction(
-            "Tuning Suite", self._on_backup_open_tuning)
-        self.act_backup_open_bsl = self.backup_open_menu.addAction(
-            "BSL-Unbricker", self._on_backup_open_in_bsl)
-        self.act_backup_open_bsl.setToolTip(
-            "Load the selected Bin as the BSL reference image and open the BSL-Unbricker tab. "
+        self.act_backup_tuning = ui_language.menu_action(self.backup_open_menu, "Tuning Suite", self._on_backup_open_tuning)
+        self.act_backup_open_bsl = ui_language.menu_action(self.backup_open_menu, "BSL-Unbricker", self._on_backup_open_in_bsl)
+        ui_language.bind(self.act_backup_open_bsl, "toolTip", "Load the selected Bin as the BSL reference image and open the BSL-Unbricker tab. "
             "This only prepares the tab; it does not open hardware or flash anything.")
-        self.act_backup_patches = self.backup_open_menu.addAction(
-            "Patches", self._on_backup_open_patches)
-        self.act_backup_patches.setToolTip(
-            "Load the selected full ROM into Patches to save a modified copy or review it for flashing.")
-        self.act_backup_config = self.backup_open_menu.addAction(
-            "ECU Config", self._on_backup_edit_config)
-        self.act_backup_config.setToolTip(
-            "Open this backup in the ECU Config tab (FILE mode) to view/edit its "
-            "feature flags, then Apply & Save.")
-        self.act_backup_eeprom = self.backup_open_menu.addAction(
-            "EEPROM", self._on_backup_open_eeprom)
-        self.act_backup_eeprom.setToolTip(
-            "Load the selected 512-byte image into the EEPROM tab without writing it.")
+        self.act_backup_patches = ui_language.menu_action(self.backup_open_menu, "Patches", self._on_backup_open_patches)
+        ui_language.bind(self.act_backup_patches, "toolTip", "Load the selected full ROM into Patches to save a modified copy or review it for flashing.")
+        self.act_backup_config = ui_language.menu_action(self.backup_open_menu, "ECU Config", self._on_backup_edit_config)
+        ui_language.bind(self.act_backup_config, "toolTip",
+                         "Open the selected Bin in ECU Config to review its settings and save an edited copy to Bins.")
+        self.act_backup_eeprom = ui_language.menu_action(self.backup_open_menu, "EEPROM", self._on_backup_open_eeprom)
+        ui_language.bind(self.act_backup_eeprom, "toolTip", "Load the selected 512-byte image into the EEPROM tab without writing it.")
 
         self.backup_organize_menu = QMenu(self)
-        self.act_backup_rename = self.backup_organize_menu.addAction(
-            "Rename image…", self._on_backup_rename)
-        self.act_backup_move = self.backup_organize_menu.addAction(
-            "Move to folder…", self._on_backup_move)
-        self.act_backup_notes = self.backup_organize_menu.addAction(
-            "Notes", self._on_backup_notes)
+        self.act_backup_rename = ui_language.menu_action(self.backup_organize_menu, "Rename image…", self._on_backup_rename)
+        self.act_backup_move = ui_language.menu_action(self.backup_organize_menu, "Move to folder…", self._on_backup_move)
+        self.act_backup_notes = ui_language.menu_action(self.backup_organize_menu, "Notes", self._on_backup_notes)
         self.backup_organize_menu.addSeparator()
         for title, callback in (("New folder…", self._on_backup_create_folder),
                                 ("Rename folder…", self._on_backup_rename_folder)):
-            self.backup_organize_menu.addAction(title, callback)
+            ui_language.menu_action(self.backup_organize_menu, title, callback)
         self.backup_organize_menu.addSeparator()
-        self.act_backup_del = self.backup_organize_menu.addAction(
-            "Delete", self._on_backup_delete)
+        self.act_backup_del = ui_language.menu_action(self.backup_organize_menu, "Delete", self._on_backup_delete)
 
         self.backup_browse_menu = QMenu(self)
-        self.act_backup_open_folder = self.backup_browse_menu.addAction(
-            "Open Folder", self._on_backup_open_folder)
-        self.act_backup_refresh = self.backup_browse_menu.addAction(
-            "Refresh", self._on_backup_refresh)
+        self.act_backup_open_folder = ui_language.menu_action(self.backup_browse_menu, "Open Folder", self._on_backup_open_folder)
+        self.act_backup_refresh = ui_language.menu_action(self.backup_browse_menu, "Refresh", self._on_backup_refresh)
         for title, area in (("Browse logs…", "Logs"), ("Browse recovery files…", "Recovery")):
-            self.backup_browse_menu.addAction(
-                title, lambda _checked=False, selected=area:
+            ui_language.menu_action(self.backup_browse_menu, title, lambda _checked=False, selected=area:
                 self._on_browse_library_artifacts(selected))
 
         for button in (self.btn_backup_add, self.btn_backup_ecu,
@@ -12900,7 +12736,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 "QMenu::separator { height:1px; background:#444; margin:4px 8px; }")
             menu.setToolTipsVisible(True)
             menu.aboutToShow.connect(self._set_backup_buttons_enabled)
-            button = QPushButton(title)
+            button = ui_language.caption(QPushButton(title))
             button.setMinimumHeight(32)
             button.setStyleSheet(self.btn_backup_compare.styleSheet() +
                                 "QPushButton { padding-right:20px; }"
@@ -12913,19 +12749,19 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
         # Folder and search share the remaining row; Qt sizes both in logical pixels.
         search_bar = QHBoxLayout()
-        folder_label = QLabel("Folder:")
+        folder_label = ui_language.caption(QLabel("Folder:"))
         search_bar.addWidget(folder_label)
         self.cb_backup_folder = QComboBox()
         self.cb_backup_folder.setMinimumContentsLength(14)
         self.cb_backup_folder.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.cb_backup_folder.addItem("All images", None)
-        self.cb_backup_folder.addItem("Unfiled", "")
+        ui_language.choice(self.cb_backup_folder, "All images", None)
+        ui_language.choice(self.cb_backup_folder, "Unfiled", "")
         self.cb_backup_folder.currentIndexChanged.connect(
             lambda: self._on_backup_search(self._backup_search.text()))
         folder_label.setBuddy(self.cb_backup_folder)
         search_bar.addWidget(self.cb_backup_folder, 1)
         self._backup_search = QLineEdit()
-        self._backup_search.setPlaceholderText("Search by notes, filename, variant, type…")
+        ui_language.bind(self._backup_search, "placeholderText", "Search by notes, filename, variant, type…")
         self._backup_search.setStyleSheet(
             "QLineEdit { background:#2a2a2a; color:#d4d4d4; border:1px solid #444;"
             " border-radius:3px; padding:4px 8px; }"
@@ -12937,9 +12773,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         lay.addLayout(search_bar)
 
         self.backup_table = _CompactTableWidget(0, 8)
-        self.backup_table.setHorizontalHeaderLabels(
-            ["Date", "Filename", "Type", "Variant", "Source", "Checksum", "Notes", "Folder"]
-        )
+        ui_language.headers(self.backup_table, ["Date", "Filename", "Type", "Variant", "Source", "Checksum", "Notes", "Folder"])
         self.backup_table.setFont(QFont("Courier New", 9))
         header = self.backup_table.horizontalHeader()
         header.setMinimumSectionSize(64)
@@ -12965,7 +12799,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             lambda: self._set_backup_buttons_enabled(getattr(self, "_ds2", None) is not None)
         )
 
-        self._backup_tab_index = self.tabs.addTab(tab, "  Bins  ")
+        self._backup_tab_index = ui_language.tab(self.tabs, tab, "  Bins  ")
         self.tabs.currentChanged.connect(
             lambda index: self._on_backup_refresh() if index == self._backup_tab_index else None)
         self._refresh_backup_table()
@@ -12976,8 +12810,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         selected_folder = self.cb_backup_folder.currentData()
         self.cb_backup_folder.blockSignals(True)
         self.cb_backup_folder.clear()
-        self.cb_backup_folder.addItem("All images", None)
-        self.cb_backup_folder.addItem("Unfiled", "")
+        ui_language.choice(self.cb_backup_folder, "All images", None)
+        ui_language.choice(self.cb_backup_folder, "Unfiled", "")
         for folder in self._backup_mgr.folders:
             self.cb_backup_folder.addItem(folder, folder)
         index = self.cb_backup_folder.findData(selected_folder)
@@ -13019,8 +12853,13 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             for col, (text, colour) in enumerate(items):
                 item = QTableWidgetItem(text)
                 item.setForeground(QBrush(QColor(colour)))
+                if col in (2, 5) or (col == 4 and src in ("imported", "ECU read")):
+                    item.setData(Qt.UserRole + 32, text)
+                    item.setText(ui_language.tr(text))
                 if col == 1:
                     item.setToolTip(text)
+                elif col == 5 and entry.read_checksum_summary:
+                    item.setToolTip(entry.read_checksum_summary)
                 self.backup_table.setItem(row, col, item)
         self.backup_table.resizeRowsToContents()
         self.backup_table.clearSelection()
@@ -13066,7 +12905,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         entries = self._selected_backups()
         if len(entries) != 2:
             return
-        if all(entry.file_type in ("EEPROM", "Retained Data") for entry in entries):
+        if all(entry.file_type in ("EEPROM", "Retained Data") or entry.size == 16384 for entry in entries):
             from eeprom_editor import EepromComparisonDialog
             first, second = entries
             variant = first.variant if (first.variant == second.variant and
@@ -13074,8 +12913,15 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             try:
                 before = self._backup_mgr.read_data(first.filename, first.sha256)
                 after = self._backup_mgr.read_data(second.filename, second.sha256)
-                warning = ("Archived file comparison; not current ECU measurements."
-                           if variant else "Layouts are unknown or differ; only raw bytes are compared.")
+                storage_options = {}
+                if len(before) in (2048, 16384) or len(after) in (2048, 16384):
+                    from ms42_ms43_storage_edit import compare_library_storage
+                    report = compare_library_storage(before, after, first.variant, second.variant,
+                                                     first.cal_id, second.cal_id)
+                    storage_options = dict(storage_comparison=report, title="Storage comparison")
+                    variant = None
+                warning = ("Archived file comparison." if variant or storage_options
+                           else "Layouts are unknown or differ; only raw bytes are compared.")
                 if variant:
                     for label, image in ((first.filename, before), (second.filename, after)):
                         warnings = eeprom_ram.inspect_image(image, variant)["warnings"]
@@ -13083,21 +12929,21 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                             warning += "\n" + label + ": " + "; ".join(warnings)
                 dialog = EepromComparisonDialog(
                     self, before, after, variant, before_label=first.filename,
-                    after_label=second.filename, warning=warning)
+                    after_label=second.filename, warning=warning, **storage_options)
                 dialog.exec_()
             except (OSError, ValueError) as error:
-                QMessageBox.warning(self, "Compare EEPROM Files Failed", str(error))
+                QMessageBox.warning(self, ui_language.tr("Compare EEPROM Files Failed"), ui_language.operator_message(error))
             return
         try:
             options = ({"context_provider": self._backup_mgr.checksum_context}
                        if any(entry.variant == "MS43" for entry in entries) else {})
             report = bin_compare.compare_entries(*entries, **options)
         except Exception as error:
-            QMessageBox.critical(self, "Compare Bins Failed", str(error))
+            QMessageBox.critical(self, ui_language.tr("Compare Bins Failed"), ui_language.operator_message(error))
             return
 
         dialog = QDialog(self)
-        dialog.setWindowTitle("Compare Bins")
+        ui_language.bind(dialog, "windowTitle", "Compare Bins")
         dialog.resize(780, 620)
         layout = QVBoxLayout(dialog)
         report_view = _CompactTextEdit()
@@ -13107,10 +12953,10 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         report_view.setPlainText(report)
         layout.addWidget(report_view, 1)
         buttons = QHBoxLayout()
-        copy_button = QPushButton("Copy Report")
+        copy_button = ui_language.caption(QPushButton("Copy Report"))
         copy_button.clicked.connect(
             lambda: QGuiApplication.clipboard().setText(report))
-        close_button = QPushButton("Close")
+        close_button = ui_language.caption(QPushButton("Close"))
         close_button.clicked.connect(dialog.accept)
         buttons.addStretch()
         buttons.addWidget(copy_button)
@@ -13120,14 +12966,14 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
     def _on_backup_add(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "Select ROM, Tune, or EEPROM Bin to Back Up",
-            "", "Binary Files (*.bin);;All Files (*)"
+            self, ui_language.tr("Select ROM, Tune, or EEPROM Bin to Back Up"),
+            "", ui_language.file_filters("Binary Files (*.bin);;All Files (*)")
         )
         if not path:
             return
         notes, ok = QInputDialog.getText(
-            self, "Backup Notes",
-            "Optional notes for this backup (ECU mileage, date, description):"
+            self, ui_language.tr("Backup Notes"),
+            ui_language.tr("Optional notes for this backup (ECU mileage, date, description):")
         )
         if not ok:
             notes = ""
@@ -13136,56 +12982,85 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 path, notes=notes, folder=self.cb_backup_folder.currentData() or "")
             self._refresh_backup_table()
             self._log(
-                f"Backup added: {entry.filename} "
-                f"({entry.file_type}, {entry.variant}, "
-                f"checksum {entry.checksum_label})",
+                OperatorText('Backup added: {0} ({1}, {2}, checksum {3})', entry.filename, entry.file_type, entry.variant, entry.checksum_label),
                 "ok"
             )
         except Exception as e:
-            QMessageBox.critical(self, "Backup Failed", str(e))
+            QMessageBox.critical(self, ui_language.tr("Backup Failed"), ui_language.tr(str(e)))
 
     def _on_backup_from_ecu(self):
         """Read the connected ECU (full ROM or 24 KB tune) and add it to the catalogue."""
         if self._ds2 is None:
-            QMessageBox.information(self, "Not Connected",
-                "Connect to the ECU over DS2 first.")
+            QMessageBox.information(self, ui_language.tr("Not Connected"),
+                ui_language.tr("Connect to the ECU over DS2 first."))
             return
-        if self._is_ms42_ms43():
-            size = self._ds2.profile.partial_size // 1024
-            choice, ok = QInputDialog.getItem(
-                self, "Back Up From ECU", "Read and catalogue:",
-                [f"Tune Region ({size} KB)", "Full Diagnostic Image (512 KB)"], 0, False)
-            if ok:
-                self._ms42_ms43_read("full" if choice.startswith("Full") else "tune")
-            return
+        later_family = self._is_ms42_ms43()
+        size = self._ds2.profile.partial_size // 1024 if later_family else 24
+        choices = {
+            ui_language.tr("Tune Region ({0} KB)", size): "tune",
+            ui_language.tr("Full ROM (512 KiB)" if later_family else "Full ROM (256 KB)"): "full",
+        }
         choice, ok = QInputDialog.getItem(
-            self, "Back Up From ECU", "Read and catalogue:",
-            ["Tune Region (24 KB)", "Full ROM (256 KB)"],
-            0, False)
-        if not ok:
+            self, ui_language.tr("Back Up From ECU"), ui_language.tr("Read and catalogue:"),
+            list(choices), 0, False)
+        if not ok or choice not in choices:
             return
-        mode = "full" if choice.startswith("Full") else "tune"
-
+        mode = choices[choice]
+        if later_family:
+            self._ms42_ms43_read(mode)
+            return
+        route = self._auto_transfer_route()
+        if not self._confirm_ms41_read_route(route):
+            return
         def task(log_fn, progress_fn):
-            log_fn(f"Reading {'full 256 KB ROM' if mode == 'full' else '24 KB tune'} "
-                   f"from ECU for backup…")
-            return self._read_image_auto(mode, log_fn, progress_fn)
+            log_fn(OperatorText('Reading {0} from ECU for backup…', 'full 256 KB ROM' if mode == 'full' else '24 KB tune'))
+            return self._read_image_auto(mode, log_fn, progress_fn, route=route)
 
         def on_success(data):
             try:
-                entry = self._backup_save_bytes(bytearray(data), mode, source="ECU read")
+                source = "ECU read"
+                if mode == "full":
+                    source = "ECU read (raw Soft-BSL RAM)" if route == "softbsl" else "ECU read (stock DS2)"
+                entry = self._backup_save_bytes(bytearray(data), mode, source=source)
                 self._refresh_backup_table()
             except Exception as error:
                 self._save_unarchived_read(data, f"ms41_{mode}.bin", error)
                 return
-            self._log(f"ECU backup saved: {entry.filename}  ({entry.file_type}, "
-                      f"{entry.variant}, checksum {entry.checksum_label})", "ok")
-            QMessageBox.information(self, "Backup Saved",
-                f"Saved {entry.file_type} backup:\n{entry.filename}")
+            self._log(OperatorText('ECU backup saved: {0}  ({1}, {2}, checksum {3})', entry.filename, entry.file_type, entry.variant, entry.checksum_label), "ok")
+            QMessageBox.information(self, ui_language.tr("Backup Saved"),
+                ui_language.tr('Saved {0} backup:\n{1}', entry.file_type, entry.filename))
 
         self._run_task(task, on_success=on_success)
 
-    def _backup_save_bytes(self, data, mode: str, source: str, *, checksum_context=None):
+    def _verified_ms41_read_backup(self, data):
+        """Find an intact catalogue copy of the exact image read from the connected ECU."""
+        digest = hashlib.sha256(data).hexdigest()
+        for entry in self._backup_mgr.entries:
+            if entry.sha256 == digest and entry.source.startswith("ECU read"):
+                try:
+                    self._backup_mgr.read_data(entry.filename, digest)
+                except (OSError, ValueError):
+                    continue
+                return entry
+        return None
+
+    def _backup_ms41_before_write(self, log_fn, progress_fn, *, source="ECU read (pre-write)"):
+        log_fn("Reading the full 256 KiB ECU image for the pre-write backup…")
+        # The worker uses the original read exception to retain completed data
+        # and recover the connection when a Soft-BSL return is unconfirmed.
+        data = self._read_image_auto("full", log_fn, progress_fn)
+        try:
+            if len(data) != MS41ECU.FULL_ROM_SIZE:
+                raise ValueError(f"expected {MS41ECU.FULL_ROM_SIZE:,} bytes, got {len(data):,}")
+            entry = self._backup_save_bytes(data, "full", source=source)
+        except Exception as error:
+            raise MS41WriteNotStarted(
+                f"The full ECU backup could not be saved before writing: {error}") from error
+        log_fn(OperatorText('Pre-write backup saved: {0}', entry.filename), "ok")
+        return entry
+
+    def _backup_save_bytes(self, data, mode: str, source: str, *, checksum_context=None,
+                           read_checksum_summary=""):
         """Save an in-memory ECU image to the backup catalogue with a derived name."""
         eid = self._ecu_id or ""
         vin = self._ecu_vin or ""
@@ -13197,7 +13072,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         parts = [family, safe_eid, typ] + ([safe_vin] if safe_vin else []) + [ts]
         name = "_".join(parts) + ".bin"
         return self._backup_mgr.add_data(bytes(data), name, source=source,
-                                         ecu_id=eid, vin=vin, checksum_context=checksum_context)
+                                         ecu_id=eid, vin=vin, checksum_context=checksum_context,
+                                         read_checksum_summary=read_checksum_summary)
 
     def _record_full_ecu_read(self, data, source="ECU read"):
         """Cache and catalogue one authoritative full ECU read from any GUI workflow."""
@@ -13214,7 +13090,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             self._ecu_program_variant = program_variant
             if self._ecu_variant != program_variant:
                 self._ecu_variant = program_variant
-                self._log(f"Program variant confirmed from full read: {program_variant}", "ok")
+                self._log(OperatorText('Program variant confirmed from full read: {0}', program_variant), "ok")
         program_compatibility_id = MS41ECU.read_program_compatibility_id(data)
         if program_compatibility_id:
             self._ecu_program_compatibility_id = program_compatibility_id
@@ -13233,33 +13109,31 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if not entry:
             return
         if self._ds2 is None:
-            QMessageBox.information(self, "Not Connected", "Connect to the ECU first.")
+            QMessageBox.information(self, ui_language.tr("Not Connected"), ui_language.tr("Connect to the ECU first."))
             return
         mode = "full" if entry.file_type == "Full ROM" else "tune"
         expected = MS41ECU.FULL_ROM_SIZE if mode == "full" else MS41ECU.TUNE_SIZE
         try:
             data = bytearray(self._backup_mgr.read_data(entry.filename, entry.sha256))
         except (OSError, ValueError, BackupIndexError) as error:
-            QMessageBox.warning(self, "Backup Unavailable", str(error))
+            QMessageBox.warning(self, ui_language.tr("Backup Unavailable"), ui_language.operator_message(error))
             return
         if self._is_ms42_ms43():
             return self._ms42_ms43_write(data, os.path.basename(entry.path), mode)
         if len(data) != expected:
-            QMessageBox.critical(self, "Size Error",
-                f"Backup file size mismatch: {len(data):,} vs {expected:,} bytes.")
+            QMessageBox.critical(self, ui_language.tr("Size Error"),
+                ui_language.tr('Backup file size mismatch: {0} vs {1} bytes.', f'{len(data):,}', f'{expected:,}'))
             return
         # Sanity check (backup file could have been corrupted or replaced externally)
         ff_ratio   = data.count(0xFF) / len(data)
         zero_ratio = data.count(0x00) / len(data)
         if ff_ratio > 0.95:
-            QMessageBox.critical(self, "Invalid Backup",
-                f"Backup is {ff_ratio*100:.0f}% 0xFF — appears to be a blank erased chip.\n"
-                f"Flash aborted.")
+            QMessageBox.critical(self, ui_language.tr("Invalid Backup"),
+                ui_language.tr('Backup is {0}% 0xFF — appears to be a blank erased chip.\nFlash aborted.', f'{ff_ratio * 100:.0f}'))
             return
         if zero_ratio > 0.95:
-            QMessageBox.critical(self, "Invalid Backup",
-                f"Backup is {zero_ratio*100:.0f}% zero bytes and is not a valid ROM.\n"
-                f"Flash aborted.")
+            QMessageBox.critical(self, ui_language.tr("Invalid Backup"),
+                ui_language.tr('Backup is {0}% zero bytes and is not a valid ROM.\nFlash aborted.', f'{zero_ratio * 100:.0f}'))
             return
         # Route through the DS2 write path (with its variant/CAL-ID guard,
         # confirmation, retry and optional verify).
@@ -13280,7 +13154,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         path = os.path.abspath(entry.path)
         if not os.path.isfile(path):
             QMessageBox.critical(
-                self, "File Missing", f"Selected Bin file was not found:\n{path}")
+                self, ui_language.tr("File Missing"), ui_language.tr('Selected Bin file was not found:\n{0}', path))
             return
         try:
             size = os.path.getsize(path)
@@ -13290,52 +13164,48 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                     profile = ms42_ms43_image.image_profile(handle.read())
         except OSError as error:
             QMessageBox.critical(
-                self, "File Unavailable", f"Could not inspect the selected Bin:\n{error}")
+                self, ui_language.tr("File Unavailable"), ui_language.tr('Could not inspect the selected Bin:\n{0}', error))
             return
         if size not in (MS41ECU.TUNE_SIZE, MS41ECU.FULL_ROM_SIZE) and profile is None:
             QMessageBox.critical(
-                self, "Unsupported BSL Reference",
-                f"Selected Bin is {size:,} bytes. Use an MS41 tune/full ROM or a recognized "
-                "MS42/MS43 calibration/full image.")
+                self, ui_language.tr("Unsupported BSL Reference"),
+                ui_language.tr('Selected Bin is {0} bytes. Use an MS41 tune/full ROM or a recognized MS42/MS43 calibration/full image.', f'{size:,}'))
             return
 
         self._bsl_ref = path
         self._bsl_ref_lbl.setText(os.path.basename(path))
         self.cb_bsl_family.setCurrentText(profile.name if profile else "MS41")
         if size == (profile.partial_size if profile else MS41ECU.TUNE_SIZE):
-            tune_index = self.cb_bsl_region.findText("tune")
+            tune_index = self.cb_bsl_region.findData("tune")
             if tune_index >= 0:
                 self.cb_bsl_region.setCurrentIndex(tune_index)
         self._invalidate_bsl_plan()
         self.tabs.setCurrentIndex(self._bsl_tab_index)
-        self._log(f"BSL reference loaded from Bins: {os.path.basename(path)}")
+        self._log(OperatorText('BSL reference loaded from Bins: {0}', os.path.basename(path)))
 
     def _on_backup_edit_config(self):
         """Load the selected backup into the ECU Config tab (FILE mode) and switch to it."""
         entry = self._selected_backup()
         if not entry:
             return
-        if not os.path.exists(entry.path):
-            QMessageBox.critical(self, "File Missing",
-                f"Backup file not found:\n{entry.path}")
+        try:
+            data = self._backup_mgr.read_data(entry.filename, entry.sha256)
+        except (OSError, ValueError, BackupIndexError) as error:
+            QMessageBox.warning(self, ui_language.tr("Configuration Unavailable"), ui_language.operator_message(error))
             return
-        self._load_config_from_path(entry.path)
-        # Only jump to the Config tab if the load succeeded (FILE mode is active).
-        if self._config_data is not None:
+        if self._load_config_from_path(entry.path, data):
             self.tabs.setCurrentIndex(self._config_tab_index)
 
     def _on_backup_open_patches(self):
-        """Load the selected full ROM into the Patches tab without changing the Bin."""
         entry = self._selected_backup()
-        if entry and getattr(entry, "variant", None) in ms42_ms43_image.PROFILES:
-            try:
-                data = self._backup_mgr.read_data(entry.filename, entry.sha256)
-                self._set_patch_base(data, entry.path)
-            except (OSError, ValueError, BackupIndexError) as error:
-                QMessageBox.warning(self, "Patch base unavailable", str(error))
-                return
-            self.tabs.setCurrentIndex(self._patch_tab_index)
-        elif entry and self._load_patch_base_path(entry.path):
+        if not entry:
+            return
+        try:
+            data = self._backup_mgr.read_data(entry.filename, entry.sha256)
+        except (OSError, ValueError, BackupIndexError) as error:
+            QMessageBox.warning(self, ui_language.tr("Patch base unavailable"), ui_language.operator_message(error))
+            return
+        if self._load_patch_base_path(entry.path, data):
             self.tabs.setCurrentIndex(self._patch_tab_index)
 
     def _on_backup_open_eeprom(self):
@@ -13343,9 +13213,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if entry is None or entry.file_type not in ("EEPROM", "Retained Data"):
             return
         try:
-            image = Path(entry.path).read_bytes()
+            image = self._backup_mgr.read_data(entry.filename, entry.sha256)
             if len(image) in (2048, 16384):
-                image = self._backup_mgr.read_data(entry.filename, entry.sha256)
                 if self._ms42_ms43_interrupted():
                     raise ValueError("Complete the pending storage write before replacing its target.")
                 family = entry.variant if entry.variant in ("MS42", "MS43") else None
@@ -13363,7 +13232,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 image, f"Bins: {entry.filename}", variant=variant)
         except Exception as error:
             QMessageBox.critical(
-                self, "EEPROM Image Unavailable", str(error))
+                self, ui_language.tr("EEPROM Image Unavailable"), ui_language.operator_message(error))
             return
         self.tabs.setCurrentIndex(self._eeprom_tab_index)
 
@@ -13372,7 +13241,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if not entry:
             return
         notes, ok = QInputDialog.getText(
-            self, "Edit Notes", "Notes:", text=entry.notes
+            self, ui_language.tr("Edit Notes"), ui_language.tr("Notes:"), text=entry.notes
         )
         if ok:
             self._backup_mgr.update_notes(entry, notes)
@@ -13383,48 +13252,52 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if entry is None or self._task_busy:
             return
         name, accepted = QInputDialog.getText(
-            self, "Rename Image", "Filename:", text=os.path.basename(entry.filename))
+            self, ui_language.tr("Rename Image"), ui_language.tr("Filename:"), text=os.path.basename(entry.filename))
         if accepted:
             try:
                 self._backup_mgr.rename_exact(entry.filename, entry.sha256, name)
                 self._refresh_backup_table()
             except (OSError, ValueError) as error:
-                QMessageBox.warning(self, "Image Not Renamed", str(error))
+                QMessageBox.warning(self, ui_language.tr("Image Not Renamed"), ui_language.operator_message(error))
 
     def _on_backup_move(self):
         entries = self._selected_backups()
         if not entries or self._task_busy:
             return
-        folders = ["Unfiled", *self._backup_mgr.folders]
-        folder, accepted = QInputDialog.getItem(
-            self, "Move Images", "Destination folder:", folders, 0, False)
-        if accepted:
+        folders = ["", *self._backup_mgr.folders]
+        dialog = QInputDialog(self)
+        dialog.setWindowTitle(ui_language.tr("Move Images"))
+        dialog.setLabelText(ui_language.tr("Destination folder:"))
+        dialog.setComboBoxItems([ui_language.tr("Unfiled"), *folders[1:]])
+        dialog.setComboBoxEditable(False)
+        if dialog.exec_() == QDialog.Accepted:
+            folder = folders[dialog.findChild(QComboBox).currentIndex()]
             try:
                 for entry in entries:
                     self._backup_mgr.update_folder_exact(
-                        entry.filename, entry.sha256, "" if folder == "Unfiled" else folder)
+                        entry.filename, entry.sha256, folder)
                 self._refresh_backup_table()
             except (OSError, ValueError) as error:
-                QMessageBox.warning(self, "Folder Update Incomplete", str(error))
+                QMessageBox.warning(self, ui_language.tr("Folder Update Incomplete"), ui_language.operator_message(error))
 
     def _on_backup_create_folder(self):
         if self._task_busy:
             return
-        name, accepted = QInputDialog.getText(self, "New Folder", "Folder name:")
+        name, accepted = QInputDialog.getText(self, ui_language.tr("New Folder"), ui_language.tr("Folder name:"))
         if accepted:
             try:
                 name = self._backup_mgr.create_folder(name)
                 self._refresh_backup_table()
                 self.cb_backup_folder.setCurrentIndex(self.cb_backup_folder.findData(name.strip()))
             except (OSError, ValueError) as error:
-                QMessageBox.warning(self, "Folder Not Created", str(error))
+                QMessageBox.warning(self, ui_language.tr("Folder Not Created"), ui_language.operator_message(error))
 
     def _on_backup_rename_folder(self):
         folder = self.cb_backup_folder.currentData()
         if not folder or self._task_busy:
             return
         name, accepted = QInputDialog.getText(
-            self, "Rename Folder", "Folder name:", text=folder)
+            self, ui_language.tr("Rename Folder"), ui_language.tr("Folder name:"), text=folder)
         if accepted:
             try:
                 name = self._backup_mgr.normalize_folder(name)
@@ -13432,7 +13305,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 self._refresh_backup_table()
                 self.cb_backup_folder.setCurrentIndex(self.cb_backup_folder.findData(name.strip()))
             except (OSError, ValueError) as error:
-                QMessageBox.warning(self, "Folder Not Renamed", str(error))
+                QMessageBox.warning(self, ui_language.tr("Folder Not Renamed"), ui_language.operator_message(error))
 
     def _on_backup_open_tuning(self):
         from tuning_suite import handoff_editor
@@ -13445,7 +13318,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         executable, reason = handoff_editor()  # Recheck if uninstalled since selection.
         if executable is None:
             self._set_backup_buttons_enabled()
-            QMessageBox.information(self, "Tuning Suite Unavailable", reason)
+            QMessageBox.information(self, ui_language.tr("Tuning Suite Unavailable"), ui_language.tr(reason))
             return
         working = None
         try:
@@ -13469,9 +13342,9 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                     working.unlink()
                 except OSError:
                     pass
-            QMessageBox.warning(self, "Tuning Suite Unavailable", str(error))
+            QMessageBox.warning(self, ui_language.tr("Tuning Suite Unavailable"), ui_language.operator_message(error))
             return
-        self._log(f"Tuning Suite editing copy: {working}. Import the saved result into Bins.", "ok")
+        self._log(OperatorText('Tuning Suite editing copy: {0}. Import the saved result into Bins.', working), "ok")
 
     def _on_browse_library_artifacts(self, area):
         from library_browser import LibraryBrowser
@@ -13488,8 +13361,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if not entry:
             return
         ans = QMessageBox.question(
-            self, "Confirm Delete",
-            f"Delete backup file:\n{entry.filename}\n\nThis cannot be undone.",
+            self, ui_language.tr("Confirm Delete"),
+            ui_language.tr('Delete backup file:\n{0}\n\nThis cannot be undone.', entry.filename),
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         )
         if ans == QMessageBox.Yes:
@@ -13497,9 +13370,9 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 self._backup_mgr.remove(entry)
                 self._refresh_backup_table()
             except (OSError, ValueError, BackupIndexError) as error:
-                QMessageBox.warning(self, "Backup Delete Failed", str(error))
+                QMessageBox.warning(self, ui_language.tr("Backup Delete Failed"), ui_language.operator_message(error))
                 return
-            self._log(f"Backup deleted: {entry.filename}", "warn")
+            self._log(OperatorText('Backup deleted: {0}', entry.filename), "warn")
 
     def _on_backup_open_folder(self):
         selected = self.cb_backup_folder.currentData()
@@ -13507,7 +13380,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         folder = self._backup_mgr.folder_path(
             selected if selected is not None else (entry.folder if entry else ""))
         if not QDesktopServices.openUrl(QUrl.fromLocalFile(folder)):
-            QMessageBox.warning(self, "Open Folder Failed", f"Could not open:\n{folder}")
+            QMessageBox.warning(self, ui_language.tr("Open Folder Failed"), ui_language.tr('Could not open:\n{0}', folder))
 
     def _on_backup_refresh(self):
         if self._task_busy:
@@ -13515,7 +13388,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         try:
             self._refresh_backup_table()
         except (OSError, ValueError, BackupIndexError) as error:
-            QMessageBox.warning(self, "Bins Refresh Failed", str(error))
+            QMessageBox.warning(self, ui_language.tr("Bins Refresh Failed"), ui_language.operator_message(error))
 
     def _set_backup_buttons_enabled(self, enabled: bool=True):
         # State is recomputed from busy/connection/selection rather than the
@@ -13534,8 +13407,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         idle           = not busy
         # ECU operations — need a live DS2 connection.
         self.btn_backup_ecu.setEnabled(idle and connected)
-        self.btn_backup_flash.setEnabled(
-            idle and connected and is_rom)
+        self.btn_backup_flash.setEnabled(idle and connected and is_rom)
+        ui_language.bind(self.btn_backup_flash, "toolTip", "Review the selected image for flashing.")
         self.btn_backup_compare.setEnabled(idle and selected_count == 2)
         # Local file operations — work offline, just need a selected row.
         self.act_backup_open_bsl.setEnabled(idle and is_rom)
@@ -13556,7 +13429,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
     def _on_check_file(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "Select ROM / Tune file", "", "Binary Files (*.bin);;All Files (*)"
+            self, ui_language.tr("Select ROM / Tune file"), "", ui_language.file_filters("Binary Files (*.bin);;All Files (*)")
         )
         if not path:
             return
@@ -13565,12 +13438,12 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if ms42_ms43_image.image_profile(data):
             status = ms42_ms43_image.checksum_status(
                 data, context=self._backup_mgr.checksum_context(data))
-            self._log(f"--- Verify checksums: {os.path.basename(path)} ---")
+            self._log(OperatorText('--- Verify checksums: {0} ---', os.path.basename(path)))
             for detail in status["details"]:
                 self._log(detail, "info")
             return
         ok, details = verify_checksum(data)
-        self._log(f"--- Verify checksums: {os.path.basename(path)} ---")
+        self._log(OperatorText('--- Verify checksums: {0} ---', os.path.basename(path)))
         for d in details:
             self._log(d, "ok" if ok else "warn")
         self._log("Result: ALL VALID" if ok else "Result: MISMATCH — use Correct Checksums",
@@ -13578,8 +13451,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
     def _on_fix_file(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "Select ROM or calibration to correct checksums", "",
-            "Binary Files (*.bin);;All Files (*)"
+            self, ui_language.tr("Select ROM or calibration to correct checksums"), "",
+            ui_language.file_filters("Binary Files (*.bin);;All Files (*)")
         )
         if not path:
             return
@@ -13590,44 +13463,47 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             context = self._backup_mgr.checksum_context(data)
             if profile.name == "MS43" and len(data) == profile.partial_size and context is None:
                 context_path, _ = QFileDialog.getOpenFileName(
-                    self, "Select Matching MS43 Full Image for Checksum Context", "",
-                    "Binary Files (*.bin);;All Files (*)")
+                    self, ui_language.tr("Select Matching MS43 Full Image for Checksum Context"), "",
+                    ui_language.file_filters("Binary Files (*.bin);;All Files (*)"))
                 if not context_path:
                     return
                 try:
                     context = Path(context_path).read_bytes()
                 except OSError as error:
-                    QMessageBox.warning(self, "Context Not Loaded", str(error))
+                    QMessageBox.warning(self, ui_language.tr("Context Not Loaded"), ui_language.operator_message(error))
                     return
             try:
                 patched, details = ms42_ms43_image.correct_checksums(data, profile.name, context)
             except ValueError as error:
-                QMessageBox.warning(self, "Checksum Correction Unavailable", str(error))
+                QMessageBox.warning(self, ui_language.tr("Checksum Correction Unavailable"), ui_language.operator_message(error))
                 return
         elif len(data) not in (MS41ECU.FULL_ROM_SIZE, MS41ECU.TUNE_SIZE):
-            QMessageBox.warning(self, "Wrong Size",
-                "Checksum correction needs a 256 KB full ROM or a 24 KB partial.")
+            QMessageBox.warning(self, ui_language.tr("Wrong Size"),
+                ui_language.tr("Checksum correction needs a 256 KB full ROM or a 24 KB partial."))
             return
         else:
             try:
                 patched, details = correct_verified_checksums(data)
             except ValueError as error:
-                QMessageBox.warning(self, "Checksum Correction Unavailable", str(error))
+                QMessageBox.warning(self, ui_language.tr("Checksum Correction Unavailable"), ui_language.operator_message(error))
                 return
         source = Path(path)
         out, _ = QFileDialog.getSaveFileName(
-            self, "Save checksum-corrected image",
-            str(source.with_name(source.stem + "_cksum.bin")),
-            "Binary Files (*.bin);;All Files (*)"
+            self, ui_language.tr("Save checksum-corrected image"),
+            str(source.with_name(timestamped_bin_name(source.stem + "_cksum"))),
+            ui_language.file_filters("Binary Files (*.bin);;All Files (*)")
         )
         if not out:
             return
-        with open(out, "wb") as f:
-            f.write(patched)
-        self._log(f"--- Correct checksums: {os.path.basename(path)} ---")
+        try:
+            write_bin(out, patched)
+        except OSError as error:
+            QMessageBox.warning(self, ui_language.tr("File Not Saved"), ui_language.operator_message(error))
+            return
+        self._log(OperatorText('--- Correct checksums: {0} ---', os.path.basename(path)))
         for d in details:
             self._log(d)
-        self._log(f"Saved: {out}", "ok")
+        self._log(OperatorText('Saved: {0}', out), "ok")
 
     # -------------------------------------------------------------------
     # DTC
@@ -13670,7 +13546,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             self._transmission_recovery_quarantine_error = message
             if changed or announce:
                 self._log(
-                    f"Could not inspect transmission recovery records: {error}",
+                    OperatorText('Could not inspect transmission recovery records: {0}', error),
                     "error",
                 )
                 if hasattr(self, "transmission_swap_details"):
@@ -13769,8 +13645,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 )
             QMessageBox.warning(
                 self,
-                "Transmission Recovery Required",
-                detail,
+                ui_language.tr("Transmission Recovery Required"),
+                ui_language.tr(detail),
             )
             return False
         return self._run_task(
@@ -13786,7 +13662,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                     operation_id, message)
         except Exception as journal_error:
             log_fn(
-                f"Could not update the transmission recovery record: {journal_error}",
+                OperatorText('Could not update the transmission recovery record: {0}', journal_error),
                 "error",
             )
 
@@ -13894,20 +13770,20 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                     "An interrupted transmission conversion exists for this engine "
                     "computer. Use Recover Interrupted Conversion before starting "
                     "another plan.")
-        _program, family = transmission_conversion.classify_dme_ident(
-            identity_bytes)
-        eeprom_image = None
-        if family.startswith("MS41"):
+        def read_eeprom_record(family, expected_identity):
             progress_fn(0, 0, "Reading the DME transmission record")
-            eeprom_image = self._read_transmission_eeprom_record(
-                family, identity_bytes, log_fn, progress_fn,
+            record = self._read_transmission_eeprom_record(
+                family, expected_identity, log_fn, progress_fn,
             )
             if self._ds2 is None:
                 raise RuntimeError(
                     "Normal K-Line did not reconnect after the record read.")
+            return record
+
         progress_fn(0, 0, "Reading the fitted coding modules")
         session = transmission_conversion.prepare_connected_swap(
-            self._diagnostic_link(), target, eeprom_image=eeprom_image)
+            self._diagnostic_link(), target, read_eeprom_record=read_eeprom_record,
+            expected_identity=identity_bytes)
         if session.ready:
             self._transmission_swap_sessions[session.token] = session
             log_fn("Every required coding owner agrees with the source vehicle.", "ok")
@@ -14033,8 +13909,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 self._transmission_swap_journal, operation_id)
         except Exception as error:
             log_fn(
-                "The vehicle passed final verification, but older local recovery "
-                f"records could not be settled: {error}",
+                OperatorText('The vehicle passed final verification, but older local recovery records could not be settled: {0}', error),
                 "warn",
             )
         self._transmission_swap_sessions.pop(token, None)
@@ -14134,9 +14009,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
     def _choose_transmission_recovery_action(self, session):
         prompt = QMessageBox(self)
         prompt.setIcon(QMessageBox.Warning)
-        prompt.setWindowTitle("Recover Interrupted Conversion")
-        prompt.setText(
-            "A checked local recovery record matches the connected engine computer.")
+        ui_language.bind(prompt, "windowTitle", "Recover Interrupted Conversion")
+        ui_language.bind(prompt, "text", "A checked local recovery record matches the connected engine computer.")
         prompt.setInformativeText(
             "Choose Finish reviewed conversion to apply the archived target, or "
             "Restore original coding to put the saved values back. This works with "
@@ -14187,8 +14061,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             if loaded is None:
                 QMessageBox.information(
                     self,
-                    "No Interrupted Conversion",
-                    "No unfinished transmission conversion was found.",
+                    ui_language.tr("No Interrupted Conversion"),
+                    ui_language.tr("No unfinished transmission conversion was found."),
                 )
                 return
             record, session = loaded
@@ -14239,8 +14113,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                     )
                     QMessageBox.information(
                         self,
-                        "Transmission Recovery Complete",
-                        "Every fitted module passed final verification.",
+                        ui_language.tr("Transmission Recovery Complete"),
+                        ui_language.tr("Every fitted module passed final verification."),
                     )
                     return
                 self._show_transmission_swap_awaiting_cycle(
@@ -14267,7 +14141,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 )
                 self._update_transmission_swap_actions()
                 QMessageBox.critical(
-                    self, "Transmission Recovery Failed", str(error))
+                    self, ui_language.tr("Transmission Recovery Failed"), ui_language.operator_message(error))
 
             self._run_state_changing_task(
                 recover_task,
@@ -14278,7 +14152,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
 
         def on_failure(error):
             QMessageBox.critical(
-                self, "Transmission Recovery Unavailable", str(error))
+                self, ui_language.tr("Transmission Recovery Unavailable"), ui_language.operator_message(error))
 
         self._run_task(task, on_success=on_success, on_failure=on_failure)
 
@@ -14360,9 +14234,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if not hasattr(self, "btn_transmission_swap_convert"):
             return
         target = self.cb_transmission_swap_target.currentData() or "manual"
-        self.btn_transmission_swap_convert.setText(
-            f"Convert to {str(target).title()}"
-        )
+        ui_language.bind(self.btn_transmission_swap_convert, "text", 'Convert to {0}', str(target).title())
         self._reset_transmission_swap_plan(
             "Target changed. Run the compatibility check again before conversion."
         )
@@ -14443,7 +14315,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             self._reset_transmission_swap_plan(
                 f"Compatibility check failed:\n{error}"
             )
-            QMessageBox.critical(self, "Compatibility Check Failed", str(error))
+            QMessageBox.critical(self, ui_language.tr("Compatibility Check Failed"), ui_language.operator_message(error))
 
         self._reset_transmission_swap_plan("Checking the fitted vehicle modules…")
         self._run_task(task, on_success=on_success, on_failure=on_failure)
@@ -14455,11 +14327,11 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         target = self.cb_transmission_swap_target.currentData() or "manual"
         answer = QMessageBox.question(
             self,
-            f"Convert to {str(target).title()}?",
-            CODING_EXPERIMENTAL_NOTICE + "\n\n"
+            ui_language.tr('Convert to {0}?', str(target).title()),
+            ui_language.tr(CODING_EXPERIMENTAL_NOTICE + "\n\n"
             "The compatibility check passed and the physical swap was confirmed.\n\n"
             "Keep the ignition ON and the engine OFF. Do not cycle the ignition until "
-            "the tool explicitly asks you to.\n\nBegin the conversion?",
+            "the tool explicitly asks you to.\n\nBegin the conversion?"),
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
@@ -14522,12 +14394,12 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 )
                 QMessageBox.information(
                     self,
-                    ("Original Coding Restored" if restored else
-                     "Transmission Conversion Complete"),
-                    ("The saved transmission coding matched the readback on every reviewed module."
+                    (ui_language.tr("Original Coding Restored" if restored else
+                     "Transmission Conversion Complete")),
+                    (ui_language.tr("The saved transmission coding matched the readback on every reviewed module."
                      if restored else
                      "The vehicle was converted and the fitted modules passed final "
-                     "verification."),
+                     "verification.")),
                 )
             elif requires_cycle:
                 self._show_transmission_swap_awaiting_cycle(
@@ -14585,7 +14457,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 )
             self._update_transmission_swap_actions()
             QMessageBox.critical(
-                self, "Transmission Conversion Failed", str(error)
+                self, ui_language.tr("Transmission Conversion Failed"), ui_language.operator_message(error)
             )
 
         self._run_state_changing_task(
@@ -14598,11 +14470,11 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
     def _update_transmission_swap_status(self):
         if not hasattr(self, "lbl_transmission_swap_status"):
             return
-        family = self._ecu_program_variant or self._ecu_variant or "Unavailable"
-        transmission = "Unavailable"
+        family = self._ecu_program_variant or self._ecu_variant or ui_language.tr("Unavailable")
+        transmission = ui_language.tr("Unavailable")
         label = getattr(self, "_info_labels", {}).get("Transmission Mode")
         if label is not None and label.text() not in ("", "—"):
-            transmission = label.text()
+            transmission = ui_language.tr(label.text())
         if self._ds2 is None:
             egs = "Connect and scan"
         elif hasattr(self, "cb_diag_module") and self.cb_diag_module.findData("egs") >= 0:
@@ -14614,16 +14486,12 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             if self._ds2 is not None
             else "Normal K-Line required"
         )
+        connection = ui_language.tr(connection)
         if self._transmission_recovery_quarantine_error:
-            connection += " — recovery records need attention"
+            connection += " — " + ui_language.tr("recovery records need attention")
         elif self._transmission_recovery_quarantine_id:
-            connection += " — interrupted conversion recovery required"
-        self.lbl_transmission_swap_status.setText(
-            f"Connection: {connection}    |    "
-            f"Engine computer: {family}\n"
-            f"Engine-reported transmission mode: {transmission}    |    "
-            f"Automatic-transmission computer: {egs}"
-        )
+            connection += " — " + ui_language.tr("interrupted conversion recovery required")
+        ui_language.bind(self.lbl_transmission_swap_status, "text", 'Connection: {0}    |    Engine computer: {1}\nEngine-reported transmission mode: {2}    |    Automatic-transmission computer: {3}', connection, family, transmission, ui_language.tr(egs))
         self._update_transmission_swap_actions()
 
     def _apply_coding_filter(self, *_args):
@@ -14634,22 +14502,23 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         state = self._module_coding_state
         for key, (row, setting) in self._coding_rows.items():
             searchable = " ".join((
-                setting.label, setting.description, setting.reference, key,
+                setting.label, setting.description, ui_language.tr(setting.label), ui_language.tr(setting.description), setting.reference, key,
             )).casefold()
             row.setVisible(
                 (setting.level == "basic" or advanced)
                 and (not query or query in searchable)
             )
-            self._coding_notes[key].setText(
-                setting.description + (
-                    f"  ·  Reference: {setting.reference}" if advanced else ""
-                )
-            )
-            self._coding_controls[key].setToolTip(
-                setting.description + (
-                    f"\nReference: {setting.reference}" if advanced else ""
-                )
-            )
+            for widget, prop, separator in (
+                (self._coding_notes[key], "text", "  ·  "),
+                (self._coding_controls[key], "toolTip", "\n"),
+            ):
+                if advanced:
+                    reference = ui_language.tr("Reference: {0}", setting.reference)
+                    getattr(widget, "setText" if prop == "text" else "setToolTip")(
+                        ui_language.tr(setting.description) + separator + reference
+                    )
+                else:
+                    ui_language.bind(widget, prop, setting.description)
         if state is not None:
             reference = (
                 f" Reference: {state.profile.key}." if advanced else ""
@@ -14663,12 +14532,9 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 if custom else ""
             )
             if state.recovery_original is not None:
-                self.lbl_module_coding.setText("A cluster coding write was interrupted. Restore the saved original settings.")
+                ui_language.bind(self.lbl_module_coding, "text", "A cluster coding write was interrupted. Restore the saved original settings.")
                 return
-            self.lbl_module_coding.setText(
-                f"{state.profile.name} settings were read from an exact built-in "
-                f"profile.{reference}{preserved}"
-            )
+            ui_language.bind(self.lbl_module_coding, "text", '{0} settings were read from an exact built-in profile.{1}{2}', state.profile.name, reference, preserved)
 
     def _selected_coding_target(self):
         if not hasattr(self, "cb_coding_module"):
@@ -14697,20 +14563,16 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self._reset_module_coding()
         target = self._selected_coding_target()
         if target is None:
-            self.lbl_module_coding.setText("No built-in coding modules are available.")
+            ui_language.bind(self.lbl_module_coding, "text", "No built-in coding modules are available.")
         elif not target.available:
-            self.lbl_module_coding.setText(target.unavailable_reason)
+            ui_language.bind(self.lbl_module_coding, "text", target.unavailable_reason)
         elif self._ds2 is None:
-            self.lbl_module_coding.setText(
-                f"Connect in normal K-Line mode, then read {target.name}."
-            )
+            ui_language.bind(self.lbl_module_coding, "text", 'Connect in normal K-Line mode, then read {0}.', target.name)
         elif not self._connection_echo:
-            self.lbl_module_coding.setText(
-                "Module coding requires normal K-Line mode. Direct Tap reaches "
-                "the Engine ECU only."
-            )
+            ui_language.bind(self.lbl_module_coding, "text", "Module coding requires normal K-Line mode. Direct Tap reaches "
+                "the Engine ECU only.")
         else:
-            self.lbl_module_coding.setText(f"Ready to read {target.name}.")
+            ui_language.bind(self.lbl_module_coding, "text", 'Ready to read {0}.', target.name)
         self._update_coding_actions()
 
     @staticmethod
@@ -14736,21 +14598,21 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             row_lay.setContentsMargins(0, 0, 0, 4)
             current = values[setting.key]
             if setting.toggle and type(current) is bool:
-                control = QCheckBox(setting.label)
+                control = ui_language.caption(QCheckBox(setting.label))
                 control.setChecked(current)
                 row_lay.addWidget(control)
             else:
-                row_lay.addWidget(QLabel(setting.label))
+                row_lay.addWidget(ui_language.caption(QLabel(setting.label)))
                 control = QComboBox()
                 if current is None:
                     control.addItem("Custom value — leave unchanged", None)
                 for choice in setting.choices:
-                    control.addItem(choice.label, choice.value)
+                    ui_language.choice(control, choice.label, choice.value)
                 if current is not None:
                     control.setCurrentIndex(control.findData(current))
                 row_lay.addWidget(control)
-            control.setToolTip(setting.description)
-            note = QLabel(setting.description)
+            ui_language.bind(control, "toolTip", setting.description)
+            note = ui_language.caption(QLabel(setting.description))
             note.setWordWrap(True)
             note.setStyleSheet("color:#888; padding:0 0 4px 24px;")
             row_lay.addWidget(note)
@@ -14784,10 +14646,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         for control in self._coding_controls.values():
             control.setEnabled(editable and not recovering)
         if self._ds2 is not None and not self._connection_echo:
-            self.lbl_module_coding.setText(
-                "Module coding requires normal K-Line mode. Direct Tap reaches "
-                "the Engine ECU only."
-            )
+            ui_language.bind(self.lbl_module_coding, "text", "Module coding requires normal K-Line mode. Direct Tap reaches "
+                "the Engine ECU only.")
         self._update_transmission_swap_status()
         self._apply_transmission_recovery_quarantine()
 
@@ -14796,9 +14656,9 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if target is None:
             return
         if not target.available:
-            self.lbl_module_coding.setText(target.unavailable_reason)
+            ui_language.bind(self.lbl_module_coding, "text", target.unavailable_reason)
             QMessageBox.warning(
-                self, "Additional Hardware Required", target.unavailable_reason
+                self, ui_language.tr("Additional Hardware Required"), ui_language.tr(target.unavailable_reason)
             )
             return
         if not self._ds2 or not self._connection_echo:
@@ -14807,20 +14667,20 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         target_key = target.key
 
         def task(log_fn, progress_fn):
-            log_fn(f"Reading {target.name} settings…")
+            log_fn(OperatorText('Reading {0} settings…', target.name))
             return read_module_coding(self._diagnostic_link(), target_key)
 
         def on_success(state):
             self._show_module_coding_state(state)
-            self._log(f"{target.name} settings read with {state.profile.key}.", "ok")
+            self._log(OperatorText('{0} settings read with {1}.', target.name, state.profile.key), "ok")
 
         def on_failure(error):
             self._reset_module_coding()
             self.lbl_module_coding.setText(str(error))
-            QMessageBox.critical(self, "Settings Read Failed", str(error))
+            QMessageBox.critical(self, ui_language.tr("Settings Read Failed"), ui_language.operator_message(error))
 
         self._reset_module_coding()
-        self.lbl_module_coding.setText(f"Reading {target.name} settings…")
+        ui_language.bind(self.lbl_module_coding, "text", 'Reading {0} settings…', target.name)
         self._run_task(task, on_success=on_success, on_failure=on_failure)
 
     def _on_write_module_coding(self):
@@ -14851,17 +14711,17 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             requested = {}
             changes = ["Restore the cluster coding saved before the interrupted write."]
         if not changes:
-            QMessageBox.information(self, "Vehicle Coding", "No settings changed.")
+            QMessageBox.information(self, ui_language.tr("Vehicle Coding"), ui_language.tr("No settings changed."))
             return
         voltage_notice = self._prewrite_battery_notice()
         title = "Restore original coding?" if recovering else f"Write {state.profile.name} Settings?"
         answer = QMessageBox.question(
-            self, title,
-            (f"Reference: {state.profile.key}\n\n"
+            self, ui_language.tr(title),
+            ui_language.tr((f"Reference: {state.profile.key}\n\n"
              if self.chk_coding_advanced.isChecked() else "") + "\n".join(changes)
             + f"\n\n{CODING_EXPERIMENTAL_NOTICE}\n\n{voltage_notice}\n\n"
             + ("Keep ignition ON and engine OFF until the original coding is verified." if recovering
-               else "Keep ignition ON and engine OFF. Write these settings?"),
+               else "Keep ignition ON and engine OFF. Write these settings?")),
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         )
         if answer != QMessageBox.Yes:
@@ -14878,18 +14738,16 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         def on_success(updated):
             self._show_module_coding_state(updated)
             result = "Original coding restored" if recovering else f"{state.profile.name} settings written"
-            self._log(f"{result} and verified by exact readback.", "ok")
+            self._log(OperatorText('{0} and verified by exact readback.', result), "ok")
             QMessageBox.information(
-                self, "Vehicle Coding Complete",
-                f"{result} and verified. Cycle the ignition before testing the settings."
+                self, ui_language.tr("Vehicle Coding Complete"),
+                ui_language.tr('{0} and verified. Cycle the ignition before testing the settings.', result)
             )
 
         def on_failure(error):
             self._reset_module_coding()
-            self.lbl_module_coding.setText(
-                f"Write status is not trusted: {error}. Read the module again."
-            )
-            QMessageBox.critical(self, "Vehicle Coding Failed", str(error))
+            ui_language.bind(self.lbl_module_coding, "text", 'Write status is not trusted: {0}. Read the module again.', error)
+            QMessageBox.critical(self, ui_language.tr("Vehicle Coding Failed"), ui_language.operator_message(error))
 
         self._run_state_changing_task(
             task, on_success=on_success, on_failure=on_failure)
@@ -14931,27 +14789,20 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self.btn_clear_dtc.setEnabled(connected and supported)
         self.btn_export_dtc.setEnabled(connected and supported)
         if connected and not self._connection_echo:
-            self.lbl_diag_scan.setText(
-                "Vehicle module scan requires normal K-Line mode. Direct Tap reaches "
+            ui_language.bind(self.lbl_diag_scan, "text", "Vehicle module scan requires normal K-Line mode. Direct Tap reaches "
                 "the Engine ECU only.")
         if engine:
-            self.lbl_diag_module.setText(
-                "Engine ECU fault memory is decoded below. Module addresses and raw "
+            ui_language.bind(self.lbl_diag_module, "text", "Engine ECU fault memory is decoded below. Module addresses and raw "
                 "identification remain technical references only.")
         elif module_key == "abs" and profile is None:
-            self.lbl_diag_module.setText(
-                "Choose the exact fitted brake system before reading or clearing faults. "
+            ui_language.bind(self.lbl_diag_module, "text", "Choose the exact fitted brake system before reading or clearing faults. "
                 "The supported fault-memory layouts are not interchangeable.")
         elif module_key == "egs" and profile is None:
-            self.lbl_diag_module.setText(
-                "Choose the exact fitted transmission before reading or clearing faults.")
+            ui_language.bind(self.lbl_diag_module, "text", "Choose the exact fitted transmission before reading or clearing faults.")
         elif profile is not None:
-            self.lbl_diag_module.setText(
-                f"Faults will use the embedded {profile.name} profile. Raw records remain "
-                "available as technical references.")
+            ui_language.bind(self.lbl_diag_module, "text", 'Faults will use the embedded {0} profile. Raw records remain available as technical references.', profile.name)
         else:
-            self.lbl_diag_module.setText(
-                "This module responded to identification. Its fault format and text "
+            ui_language.bind(self.lbl_diag_module, "text", "This module responded to identification. Its fault format and text "
                 "table are not embedded yet, so fault reading and clearing stay unavailable.")
         self.lbl_diag_module.setVisible(not engine)
         self._apply_transmission_recovery_quarantine()
@@ -14985,7 +14836,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if hasattr(self, "dtc_table"):
             self._populate_dtc_table([])
             self.dtc_detail.clear()
-            self.lbl_dtc_count.setText("No data")
+            ui_language.bind(self.lbl_dtc_count, "text", "No data")
             self.lbl_dtc_count.setStyleSheet("color:#aaa; padding:4px;")
         if hasattr(self, "btn_read_dtc"):
             self._update_diag_actions()
@@ -14999,7 +14850,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             results = scan_modules(self._diagnostic_link())
             for result in results:
                 level = "ok" if result.responded else "warn"
-                log_fn(f"{result.profile.name}: {result.status_text}", level)
+                log_fn(OperatorText('{0}: {1}', result.profile.name, result.status_text), level)
             return results
 
         def on_success(results):
@@ -15048,7 +14899,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             self._on_diag_module_changed()
             self._update_transmission_swap_status()
             self._log(
-                f"Vehicle module scan complete: {len(responsive)} response(s).", "ok")
+                OperatorText('Vehicle module scan complete: {0} response(s).', len(responsive)), "ok")
 
         self._run_task(task, on_success=on_success)
 
@@ -15070,9 +14921,9 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                     self._ds2, self._ecu_program_variant or self._ecu_variant)
                 return {"stored": list(memory.stored), "shadow": list(memory.shadow)}
             else:
-                log_fn(f"Requesting {profile.name} faults…")
+                log_fn(OperatorText('Requesting {0} faults…', profile.name))
                 faults = read_module_faults(self._diagnostic_link(), profile_key)
-            log_fn(f"Decoded {len(faults)} fault(s)")
+            log_fn(OperatorText('Decoded {0} fault(s)', len(faults)))
             return {"stored": faults}
 
         def on_success(memories):
@@ -15083,7 +14934,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             self._log("Fault-memory read complete.", "ok")
 
         def on_failure(_error):
-            self.lbl_dtc_count.setText("Read failed — see log")
+            ui_language.bind(self.lbl_dtc_count, "text", "Read failed — see log")
             self.lbl_dtc_count.setStyleSheet("color:#f47171; padding:4px;")
 
         self._dtcs = []
@@ -15091,10 +14942,10 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self.cb_dtc_memory.setEnabled(False)
         self._populate_dtc_table([])
         self.dtc_detail.clear()
-        self.lbl_dtc_count.setText("Reading…")
+        ui_language.bind(self.lbl_dtc_count, "text", "Reading…")
         self.lbl_dtc_count.setStyleSheet("color:#aaa; padding:4px;")
         if self._run_task(task, on_success=on_success, on_failure=on_failure) is False:
-            self.lbl_dtc_count.setText("Read not started — see log")
+            ui_language.bind(self.lbl_dtc_count, "text", "Read not started — see log")
 
     def _show_dtc_memory(self, _index=None):
         memory = self.cb_dtc_memory.currentData() or "stored"
@@ -15104,8 +14955,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         if self._dtcs:
             self.dtc_table.selectRow(0)
         active = sum(fault.is_active for fault in self._dtcs)
-        self.lbl_dtc_count.setText(
-            f"{len(self._dtcs)} {memory} fault(s), {active} active")
+        ui_language.bind(self.lbl_dtc_count, "text", '{0} {1} fault(s), {2} active', len(self._dtcs), memory, active)
         self.lbl_dtc_count.setStyleSheet(
             "color:#e8c46a; padding:4px;" if self._dtcs else "color:#5f5; padding:4px;")
 
@@ -15121,22 +14971,21 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             return
         target = "Engine ECU" if engine else profile.name
         ans = QMessageBox.question(
-            self, f"Confirm Clear {target} Faults",
-            f"This will erase all stored faults from {target}.\n\nProceed?",
+            self, ui_language.tr('Confirm Clear {0} Faults', target),
+            ui_language.tr('This will erase all stored faults from {0}.\n\nProceed?', target),
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         )
         if ans != QMessageBox.Yes:
             return
 
         def task(log_fn, progress_fn):
-            log_fn(f"Clearing {target} faults…")
+            log_fn(OperatorText('Clearing {0} faults…', target))
             if engine:
                 self._ds2.clear_dtc()
                 try:
-                    records = parse_ds2_dtc_response(
-                        self._ds2.read_dtc(),
-                        variant=self._ecu_program_variant or self._ecu_variant or "common")
-                    return records, None
+                    memory = read_ms41_fault_memory(
+                        self._ds2, self._ecu_program_variant or self._ecu_variant)
+                    return {"stored": list(memory.stored), "shadow": list(memory.shadow)}, None
                 except Exception as error:
                     return None, str(error)
             else:
@@ -15144,20 +14993,23 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             return None, None
 
         def on_success(result):
-            records, error = result
-            self._fault_memories = {"stored": records} if records is not None else {}
-            self.cb_dtc_memory.setEnabled(False)
+            memories, error = result
+            self._fault_memories = memories or {}
+            self.cb_dtc_memory.setEnabled("shadow" in self._fault_memories)
             self.cb_dtc_memory.setCurrentIndex(0)
             self._show_dtc_memory()
-            message = (
-                f"Clear accepted — {len(records)} stored fault(s) remain after readback."
-                if records is not None else
-                f"Clear accepted — confirmation read failed: {error}" if error else
-                "Clear accepted — read again to confirm")
-            self.lbl_dtc_count.setText(message)
-            self.lbl_dtc_count.setStyleSheet("color:#e8c46a; padding:4px;" if error
+            if memories:
+                message = OperatorText("Clear accepted — {0} stored and {1} shadow fault(s) remain after readback.",
+                                       len(memories["stored"]), len(memories["shadow"]))
+            elif error:
+                message = OperatorText("Clear accepted — confirmation read failed: {0}", error)
+            else:
+                message = "Clear accepted — read again to confirm"
+            warning = not memories or any(memories.values())
+            ui_language.bind(self.lbl_dtc_count, "text", message)
+            self.lbl_dtc_count.setStyleSheet("color:#e8c46a; padding:4px;" if warning
                                             else "color:#5f5; padding:4px;")
-            self._log(message, "warn" if error else "ok")
+            self._log(message, "warn" if warning else "ok")
 
         self._run_state_changing_task(task, on_success=on_success)
 
@@ -15166,22 +15018,22 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             return self._ms42_ms43_export_faults()
         memories = getattr(self, "_fault_memories", {})
         if not self._dtcs and not memories:
-            QMessageBox.information(self, "No Data", "Read DTCs first.")
+            QMessageBox.information(self, ui_language.tr("No Data"), ui_language.tr("Read DTCs first."))
             return
         path, _ = QFileDialog.getSaveFileName(
-            self, "Export DTCs", "dtc_report.txt", "Text Files (*.txt);;All Files (*)"
+            self, ui_language.tr("Export DTCs"), "dtc_report.txt", ui_language.file_filters("Text Files (*.txt);;All Files (*)")
         )
         if not path:
             return
         text = "\n\n".join(
-            f"{name.upper()} FAULT MEMORY\n{format_dtc_table(records)}"
-            for name, records in memories.items()) if memories else format_dtc_table(self._dtcs)
+            f"{ui_language.tr(name.upper() + ' FAULT MEMORY')}\n{format_dtc_table(records, ui_language.tr)}"
+            for name, records in memories.items()) if memories else format_dtc_table(self._dtcs, ui_language.tr)
         try:
             Path(path).write_text(text, encoding="utf-8")
         except OSError as error:
-            QMessageBox.warning(self, "Report Not Saved", str(error))
+            QMessageBox.warning(self, ui_language.tr("Report Not Saved"), ui_language.operator_message(error))
             return
-        self._log(f"DTC report saved → {path}", "ok")
+        self._log(OperatorText('DTC report saved → {0}', path), "ok")
 
     def _populate_dtc_table(self, dtcs: list):
         self.dtc_table.setRowCount(0)
@@ -15197,7 +15049,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 dtc.description,
             ]
             for col, text in enumerate(items):
-                item = QTableWidgetItem(text)
+                item = QTableWidgetItem(ui_language.tr(text) if col >= 2 else text)
                 item.setTextAlignment(Qt.AlignVCenter | Qt.AlignLeft)
 
                 # Colour the status cell by status
@@ -15237,14 +15089,14 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         def kv(label, value, val_color="#e0e0e0"):
             return (
                 f'<tr>'
-                f'<td style="color:#888; padding:1px 10px 1px 0; white-space:nowrap;">{label}</td>'
+                f'<td style="color:#888; padding:1px 10px 1px 0; white-space:nowrap;">{escape(ui_language.tr(label))}</td>'
                 f'<td style="color:{val_color}; padding:1px 0;">{value}</td>'
                 f'</tr>'
             )
 
         def flag(yes, yes_label="Yes", no_label="No"):
-            return (f'<span style="color:#5f5;">{yes_label}</span>' if yes
-                    else f'<span style="color:#888;">{no_label}</span>')
+            return (f'<span style="color:#5f5;">{ui_language.tr(yes_label)}</span>' if yes
+                    else f'<span style="color:#888;">{ui_language.tr(no_label)}</span>')
 
         if isinstance(d, DS2DTCRecord):
             active_color = "#f47171" if d.is_active else "#5f5"
@@ -15253,33 +15105,33 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 if d.self_test_reason is not None else ""
             )
             rows_html = (
-                '<tr><td colspan="2" style="color:#d4d4d4; padding:0 0 4px;"><b>Freeze Frame</b></td></tr>'
+                '<tr><td colspan="2" style="color:#d4d4d4; padding:0 0 4px;"><b>' + ui_language.tr("Freeze Frame") + '</b></td></tr>'
                 + ("".join(kv(value.label, f"{value.value:g} {value.unit}")
                            for value in d.freeze_frame)
                    if d.freeze_frame else kv("Snapshot", "No decoded snapshot available for this fault."))
-                + '<tr><td colspan="2" style="color:#d4d4d4; padding:8px 0 4px;"><b>Fault Details</b></td></tr>'
+                + '<tr><td colspan="2" style="color:#d4d4d4; padding:8px 0 4px;"><b>' + ui_language.tr("Fault Details") + '</b></td></tr>'
                 + kv("DS2 Code", f'<b style="color:#7ec8e3;">{d.code}</b>  <span style="color:#888;">({d.sae_code})</span>')
-                + kv("System", d.system, "#c8a85f")
-                + kv("Status", f'{d.status_text}  <span style="color:#555;">raw=0x{d.status_raw:02X}</span>')
+                + kv("System", escape(ui_language.tr(d.system)), "#c8a85f")
+                + kv("Status", f'{escape(ui_language.tr(d.status_text))}  <span style="color:#555;">raw=0x{d.status_raw:02X}</span>')
                 + kv("Active", flag(d.is_active), active_color)
-                + kv("Memory", d.memory.title())
+                + kv("Memory", ui_language.tr(d.memory.title()))
                 + (kv("Frequency", d.frequency) if d.frequency is not None else "")
                 + (kv("Occurred hours ago", f"{d.occurred_hours_ago:g}")
                    if d.occurred_hours_ago is not None else "")
                 + (kv("Operating hours", f"{d.operating_hours:g}")
                    if d.operating_hours is not None else "")
-                + (kv("Conditions", "<br>".join(d.qualifiers)) if d.qualifiers else "")
+                + (kv("Conditions", "<br>".join(escape(ui_language.tr(q)) for q in d.qualifiers)) if d.qualifiers else "")
                 + reason_row
                 + kv("Raw", f'<span style="font-family:\'Courier New\',monospace; font-size:9pt; color:#888;">{d.raw_record.hex(" ").upper()}</span>')
-                + kv("Description", f'<b>{d.description}</b>')
+                + kv("Description", f'<b>{escape(ui_language.tr(d.description))}</b>')
             )
         elif isinstance(d, ModuleFault):
             active_color = "#f47171" if d.is_active else "#5f5"
             conditions = "<br>".join(escape(text) for text in d.conditions) or "No recorded conditions"
             rows_html = (
                 kv("Fault Code", f'<b style="color:#7ec8e3;">{d.code_hex}</b>')
-                + kv("System", d.system, "#c8a85f")
-                + kv("Status", f'{d.status_text}  <span style="color:#555;">raw=0x{d.status:02X}</span>')
+                + kv("System", escape(ui_language.tr(d.system)), "#c8a85f")
+                + kv("Status", f'{escape(ui_language.tr(d.status_text))}  <span style="color:#555;">raw=0x{d.status:02X}</span>')
                 + kv("Current", flag(d.is_active), active_color)
                 + (kv("Frequency", d.frequency) if d.frequency is not None else "")
                 + (kv("Module Fault Count", d.reported_total)
@@ -15289,20 +15141,20 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 + (kv("Unknown Status Bits", f"0x{d.unknown_status_bits:02X}") if d.unknown_status_bits else "")
                 + (kv("Raw environment / detail", d.environment_raw.hex(" ").upper()) if d.environment_raw else "")
                 + kv("Raw", f'<span style="font-family:\'Courier New\',monospace; font-size:9pt; color:#888;">{d.raw_record.hex(" ").upper()}</span>')
-                + kv("Description", f'<b>{d.description}</b>')
+                + kv("Description", f'<b>{escape(ui_language.tr(d.description))}</b>')
             )
         else:
             active_color = "#f47171" if d.is_active else "#5f5"
             rows_html = (
                 kv("BMW Code", f'<b style="color:#7ec8e3;">{d.code_hex}</b>')
                 + kv("SAE Code", d.sae_code, "#aaa")
-                + kv("System", d.system, "#c8a85f")
-                + kv("Status", f'{d.status_text}  <span style="color:#555;">raw=0x{d.status:02X}</span>')
+                + kv("System", escape(ui_language.tr(d.system)), "#c8a85f")
+                + kv("Status", f'{escape(ui_language.tr(d.status_text))}  <span style="color:#555;">raw=0x{d.status:02X}</span>')
                 + kv("Flags",
                      f'Active: {flag(d.is_active)} &nbsp;&nbsp; '
                      f'Confirmed: {flag(d.is_confirmed)} &nbsp;&nbsp; '
                      f'Pending: {flag(d.is_pending)}')
-                + kv("Description", f'<b>{d.description}</b>')
+                + kv("Description", f'<b>{escape(ui_language.tr(d.description))}</b>')
             )
 
         html = (
@@ -15392,13 +15244,13 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self._post_write_cycle_pending = False
         log_fn("Required post-write ignition cycle confirmed (E658=0).", "ok")
 
-    def _read_image_auto(self, which: str, log_fn, progress_fn):
+    def _read_image_auto(self, which: str, log_fn, progress_fn, *, route=None):
         """Use Soft-BSL, otherwise native fast DS2, otherwise normal DS2."""
         if self._is_ms42_ms43():
             read = self._ds2.read_full if which == "full" else self._ds2.read_tune
             with self._ds2.transfer(force_slow=self.chk_force_slow_ds2.isChecked()):
                 return read(progress_cb=progress_fn, log_fn=log_fn)
-        route = self._auto_transfer_route()
+        route = route or self._auto_transfer_route()
         if route == "softbsl":
             entry_mode = self._softbsl_entry_mode()
             if entry_mode == "retained":
@@ -15428,11 +15280,11 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 log_fn, progress_fn)
         if route == "native_ds2":
             log_fn(
-                f"Fast native DS2 read — direct 9600 → {transfer_rates.get_high_baud()}, normal DS2 fallback.",
+                OperatorText('Fast native DS2 read — direct 9600 → {0}, normal DS2 fallback.', transfer_rates.get_high_baud()),
                 "ok",
             )
             return self._native_fast_read_with_fallback(which, log_fn, progress_fn)
-        log_fn(f"Reading {'full 256 KB ROM' if which == 'full' else '24 KB tune'} over DS2 (9600)…")
+        log_fn(OperatorText('Reading {0} over DS2 (9600)…', 'full 256 KB ROM' if which == 'full' else '24 KB tune'))
         return self._ds2_read(which, progress_fn, log_fn)
 
     def _write_tune_auto(
@@ -15451,8 +15303,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         prepared = MS41ECU.graft_coding_family(bytes(image_bytes), family)
         if prepared != bytes(image_bytes):
             log_fn(
-                "Calibration coding family normalized to live boot family "
-                f"{family.decode('ascii')}.",
+                OperatorText('Calibration coding family normalized to live boot family {0}.', family.decode('ascii')),
                 "warn",
             )
             prepared, details = correct_checksums(
@@ -15573,7 +15424,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             return False
         if (getattr(self, "_actuator_cleanup_pending", False)
                 and not self._actuator_retrying_stop):
-            self.lbl_actuator_result.setText("Retry Stop before starting another ECU operation.")
+            ui_language.bind(self.lbl_actuator_result, "text", "Retry Stop before starting another ECU operation.")
             return False
         # A live-data poller owns the same DS2 link from a background thread.
         # Stop and join it before any ECU task so authorization recovery can
@@ -15583,9 +15434,9 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             self._on_live_stop()
         if not self._on_roughness_stop():
             QMessageBox.warning(
-                self, "Roughness Session Still Active",
-                "Wait for roughness cleanup to finish. If Stop is unconfirmed, "
-                "select Retry Stop in Diagnostics → Roughness.")
+                self, ui_language.tr("Roughness Session Still Active"),
+                ui_language.tr("Wait for roughness cleanup to finish. If Stop is unconfirmed, "
+                "select Retry Stop in Diagnostics → Roughness."))
             return False
         self._task_busy = True
         self._update_footer_status()
@@ -15641,26 +15492,26 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 else:
                     if isinstance(result, softbsl_service.SoftBSLRecoveryStateError):
                         self._prepare_softbsl_recovery_failure(result)
-                    if isinstance(result, StockWriteNotStarted):
-                        self._log(f"Write not started: {result}", "warn")
+                    if isinstance(result, MS41WriteNotStarted):
+                        self._log(OperatorText('Write not started: {0}', result), "warn")
                     elif on_failure == self._on_softbsl_crossbank_failure:
                         # This callback presents an actionable message and expandable details.
-                        self._log(f"ERROR: {result}", "debug")
+                        self._log(OperatorText('ERROR: {0}', result), "debug")
                     else:
-                        self._log(f"ERROR: {result}", "error")
+                        self._log(OperatorText('ERROR: {0}', result), "error")
                     if on_failure:
                         on_failure(result)
                     elif getattr(result, "programming_completed", False):
-                        QMessageBox.warning(self, "Programming Completed — Follow-up Failed", str(result))
+                        QMessageBox.warning(self, ui_language.tr("Programming Completed — Follow-up Failed"), ui_language.tr(str(result)))
                     else:
-                        QMessageBox.critical(self, "Operation Failed", str(result))
+                        QMessageBox.critical(self, ui_language.tr("Operation Failed"), ui_language.tr(str(result)))
             finally:
                 if self._worker is worker and not getattr(self, "_closing", False):
                     self._set_all_buttons_enabled(not self._task_busy)
 
         worker.done_signal.connect(_done)
         if connect_attempt is not None:
-            self.btn_connect.setText("Cancel")
+            ui_language.bind(self.btn_connect, "text", "Cancel")
             self.btn_connect.setEnabled(True)
         worker.start()
         return True
@@ -15668,14 +15519,14 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
     def _on_progress(self, done: int, total: int, label: str):
         if (getattr(self, "_actuator_stop_event", None) is not None
                 or getattr(self, "_actuator_cleanup_pending", False)):
-            self.lbl_actuator_result.setText(label)
+            ui_language.bind(self.lbl_actuator_result, "text", label)
         if total == 0:
             # Finalization, baud return, and reconnect are active protocol
             # phases, but they do not transfer another byte range.  Preserve
             # the completed bar and keep the current work visible by label.
             if self.progress_bar.value() == 0:
                 self.progress_bar.setRange(0, 0)
-            self.progress_label.setText(label)
+            ui_language.bind(self.progress_label, "text", label)
             return
         if total > 0:
             self.progress_bar.setRange(0, 100)
@@ -15684,11 +15535,9 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 # Native-fast phase transitions are status-only updates.  They
                 # deliberately reset the completed base-read bar without
                 # pretending that authorization or erase settling are bytes.
-                self.progress_label.setText(label)
+                ui_language.bind(self.progress_label, "text", label)
             else:
-                self.progress_label.setText(
-                    f"{label}  {done//1024}/{total//1024} KB"
-                )
+                ui_language.bind(self.progress_label, "text", '{0}  {1}/{2} KB', label, done // 1024, total // 1024)
 
     # -------------------------------------------------------------------
     # Logging
@@ -15708,6 +15557,17 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 pass
         if level == "debug":
             return
+        message = msg if isinstance(msg, str) else text
+        self._operator_history.append((message, level))
+        self.log_view.append(self._operator_log_html(message, level))
+        self.log_view.moveCursor(QTextCursor.End)
+
+    def _clear_operator_log(self):
+        self._operator_history.clear()
+        self.log_view.clear()
+
+    @staticmethod
+    def _operator_log_html(msg, level):
         colours = {
             "info":  "#d4d4d4",
             "ok":    "#6adf6a",
@@ -15715,9 +15575,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             "error": "#f47171",
         }
         colour  = colours.get(level, "#d4d4d4")
-        escaped = text.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
-        self.log_view.append(f'<span style="color:{colour};">{escaped}</span>')
-        self.log_view.moveCursor(QTextCursor.End)
+        escaped = escape(ui_language.operator_message(msg), quote=False)
+        return f'<span style="color:{colour};">{escaped}</span>'
 
     def _start_session_log(self):
         if self._log_file:
@@ -15832,9 +15691,9 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         cycle_allowed = bool(
             recovery_active and getattr(active_recovery, "power_cycle_required", False))
         recovery_available = enabled and (retry_supported or cycle_allowed)
-        self.btn_native_recovery.setText(
+        ui_language.bind(self.btn_native_recovery, "text",
             "Retry Flash Recovery" if retry_supported else "Confirm Ignition Cycle")
-        self.btn_native_recovery.setToolTip(
+        ui_language.bind(self.btn_native_recovery, "toolTip",
             "Continue the retained session. Keep ignition ON and the adapter connected."
             if retry_supported else
             "Release the old session after confirming ignition OFF for 10 seconds, then ON.")
@@ -15868,15 +15727,17 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             else:
                 self.btn_virginize.setEnabled(False)
             pending = self._ms42_ms43_interrupted()
-            self.btn_native_recovery.setText(self._ms42_ms43_retry_label())
+            ui_language.bind(self.btn_native_recovery, "text", self._ms42_ms43_retry_label())
             self.btn_native_recovery.setVisible(pending)
             self.btn_native_recovery.setEnabled(
                 enabled and pending and getattr(
                     self._ds2, "can_retry_write", not getattr(self._ds2, "baud_uncertain", False)))
+            if pending:
+                ui_language.bind(self.btn_native_recovery, "toolTip", "Continue the interrupted operation with the same ECU powered and connected.")
         self._apply_transmission_recovery_quarantine()
         if self._connect_pending is not None:
             active = self._connect_attempt is not None
-            self.btn_connect.setText("Cancel" if active else "Closing connection")
+            ui_language.bind(self.btn_connect, "text", "Cancel" if active else "Closing connection")
             self.btn_connect.setEnabled(active)
             self.cb_port.setEnabled(False)
             self.chk_direct_tap.setEnabled(False)
@@ -15915,26 +15776,25 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             ):
                 QMessageBox.warning(
                     self,
-                    "EEPROM Operation In Progress",
-                    "An EEPROM operation still owns hardware. Wait for it or for "
-                    "retained-session recovery to return before closing.",
+                    ui_language.tr("EEPROM Operation In Progress"),
+                    ui_language.tr("An EEPROM operation still owns hardware. Wait for it or for "
+                    "retained-session recovery to return before closing."),
                 )
                 event.ignore()
                 return
             if recovery is not None:
                 QMessageBox.warning(
                     self,
-                    "Flash Recovery In Progress",
-                    f"The {recovery_kind} recovery retry is still running. Wait for it "
-                    "to return before retrying again or abandoning the retained session.",
+                    ui_language.tr("Flash Recovery In Progress"),
+                    ui_language.tr('The {0} recovery retry is still running. Wait for it to return before retrying again or abandoning the retained session.', recovery_kind),
                 )
                 event.ignore()
                 return
             if QMessageBox.warning(
-                    self, "Operation In Progress",
-                    "A read / write / flash is still running. Closing now can interrupt it and leave "
+                    self, ui_language.tr("Operation In Progress"),
+                    ui_language.tr("A read / write / flash is still running. Closing now can interrupt it and leave "
                     "the ECU in an intermediate state (a half-written flash may need re-flashing).\n\n"
-                    "Close anyway?",
+                    "Close anyway?"),
                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                 event.ignore()
                 return
@@ -15949,12 +15809,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             )
             answer = QMessageBox.warning(
                 self,
-                "EEPROM Recovery Active",
-                f"{recovery_instruction}\n\nChoose Close only after confirming the "
-                "ECU has been powered OFF continuously for at least 10 seconds. "
-                "This only abandons the live session; it does not clear E740=1 or "
-                "resolve the EEPROM contents. Reconnect through installed Soft-BSL "
-                "and read the EEPROM before normal ECU use.",
+                ui_language.tr("EEPROM Recovery Active"),
+                ui_language.tr('{0}\n\nChoose Close only after confirming the ECU has been powered OFF continuously for at least 10 seconds. This only abandons the live session; it does not clear E740=1 or resolve the EEPROM contents. Reconnect through installed Soft-BSL and read the EEPROM before normal ECU use.', recovery_instruction),
                 QMessageBox.Close | QMessageBox.Cancel,
                 QMessageBox.Cancel,
             )
@@ -15965,13 +15821,11 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 eeprom_recovery.close_after_confirmed_power_cycle()
             except Exception as error:
                 self._log(
-                    f"Retained EEPROM session cleanup failed: {error}", "error")
+                    OperatorText('Retained EEPROM session cleanup failed: {0}', error), "error")
                 QMessageBox.critical(
                     self,
-                    "EEPROM Recovery Cleanup Failed",
-                    f"{error}\n\nThe application will remain open and retain the "
-                    "recovery/audit state. Correct the adapter or storage problem, "
-                    "then close again to retry cleanup.",
+                    ui_language.tr("EEPROM Recovery Cleanup Failed"),
+                    ui_language.tr('{0}\n\nThe application will remain open and retain the recovery/audit state. Correct the adapter or storage problem, then close again to retry cleanup.', error),
                 )
                 self._update_eeprom_buttons()
                 event.ignore()
@@ -16002,12 +15856,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             )
             answer = QMessageBox.warning(
                 self,
-                "Flash Recovery Active",
-                f"A post-erase {recovery_kind} flash recovery session is still active.\n\n"
-                f"{retry_instruction}\n\n"
-                "If you have already turned ignition OFF for at least 10 seconds, recovered "
-                "the ECU by another method, or otherwise know the retained session is no "
-                "longer usable, choose Close to abandon it and exit.",
+                ui_language.tr("Flash Recovery Active"),
+                ui_language.tr('A post-erase {0} flash recovery session is still active.\n\n{1}\n\nIf you have already turned ignition OFF for at least 10 seconds, recovered the ECU by another method, or otherwise know the retained session is no longer usable, choose Close to abandon it and exit.', recovery_kind, retry_instruction),
                 QMessageBox.Close | QMessageBox.Cancel,
                 QMessageBox.Cancel,
             )
@@ -16018,7 +15868,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                 recovery.close_after_confirmed_power_cycle()
             except Exception as error:
                 self._log(
-                    f"Retained {recovery_kind} session close reported: {error}",
+                    OperatorText('Retained {0} session close reported: {1}', recovery_kind, error),
                     "warn",
                 )
             for attribute in (
@@ -16036,8 +15886,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             self.btn_native_recovery.setVisible(False)
             self.btn_native_recovery.setEnabled(False)
             self._log(
-                f"Abandoned the retained {recovery_kind} session after explicit close "
-                "confirmation.",
+                OperatorText('Abandoned the retained {0} session after explicit close confirmation.', recovery_kind),
                 "warn",
             )
         self._on_live_stop()
@@ -16063,7 +15912,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
     # -------------------------------------------------------------------
 
     def _op_btn(self, label: str, colour: str, slot) -> QPushButton:
-        btn = QPushButton(label)
+        btn = ui_language.caption(QPushButton(label))
         btn.setMinimumHeight(max(34, btn.fontMetrics().lineSpacing() + 12))
         btn.setStyleSheet(
             f"QPushButton {{ background:{colour}; color:white; border-radius:4px; "
@@ -16079,11 +15928,12 @@ def run_gui() -> int:
     from PyQt5.QtWidgets import QApplication
     app = QApplication(sys.argv)
     configure_application(app)
+    ui_language.load_preference()
     install_exception_handler()
     try:
         window = MS41FlashGUI()
     except BackupIndexError as error:
-        QMessageBox.critical(None, "Backup Catalogue Error", str(error))
+        QMessageBox.critical(None, ui_language.tr("Backup Catalogue Error"), ui_language.operator_message(error))
         return 1
     window.show_fitted()
     return app.exec_()

@@ -3,6 +3,7 @@ import errno
 import sys
 import hashlib
 import json
+from datetime import datetime
 from pathlib import Path
 from dataclasses import asdict
 from unittest.mock import Mock
@@ -25,6 +26,19 @@ def test_backup_dir_is_absolute_and_anchored_to_configured_data_root():
     install_dir = os.path.dirname(os.path.abspath(backup_manager.__file__))
     expected_root = os.environ.get("BIMMERSTEIN_DATA_DIR") or install_dir
     assert os.path.dirname(backup_manager.BACKUP_DIR) == expected_root
+
+
+def test_catalog_display_converts_offset_dates_and_preserves_legacy_local_time():
+    entry = backup_manager.BackupEntry("tune.bin", "Tune", "MS43", True, 65536,
+                                      "2026-11-26T01:17:00Z")
+    expected = datetime.fromisoformat("2026-11-26T01:17:00+00:00").astimezone()
+    assert entry.display_date == expected.strftime("%Y-%m-%d  %H:%M")
+    entry.date = "2026-11-25T17:17:00-08:00"
+    assert entry.display_date == expected.strftime("%Y-%m-%d  %H:%M")
+    entry.date = "2026-11-25T17:17:00"
+    assert entry.display_date == "2026-11-25  17:17"
+    entry.date = "2026-11-25"
+    assert entry.display_date == "2026-11-25"
 
 
 def test_add_data_full_rom_records_program_and_cal_variant(tmp_path, monkeypatch):

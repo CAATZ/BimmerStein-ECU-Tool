@@ -16,7 +16,7 @@ from tests.conftest import ref
     ("1406464", "MS41.2", "_ms412"),
     ("SHINDE1", "MS41.3", ""),
 ])
-@pytest.mark.parametrize("revision", ["V20", "V19", "V18", "V17", "V16", "V14"])
+@pytest.mark.parametrize("revision", ["V23", "V22", "V21", "V20", "V19", "V18", "V17", "V16", "V14"])
 def test_launch_probe_requires_its_own_hooks_and_matching_state_layout(
         ecu_id, family, suffix, revision):
     image, _ = patch_ms41.build(
@@ -29,13 +29,14 @@ def test_launch_probe_requires_its_own_hooks_and_matching_state_layout(
             assert address < 0x8000 or address >= 0x18000  # Program ROM, including low-segment code.
             return bytes(image[(address + index) ^ 0x4000] for index in range(length))
 
+    launch_revision = "V20" if revision in ("V21", "V22", "V23") else revision
     ds2 = ImageDS2()
-    expected = "V16" if revision in ("V16", "V17", "V18", "V19", "V20") else "legacy"
+    expected = "legacy" if revision == "V14" else "V16"
     assert detect_cut_runtime(ds2, ecu_id) == expected
     assert detect_launch_runtime(ds2, ecu_id) is None
     image, _ = patch_ms41.build(
         ref(family), ["ignition_cut_" + revision.lower() + suffix,
-                      "launch_control_" + revision.lower() + suffix],
+                      "launch_control_" + launch_revision.lower() + suffix],
         allow_deprecated=True)
     image = bytearray(image)
     assert detect_cut_runtime(ds2, ecu_id) == expected
@@ -44,7 +45,7 @@ def test_launch_probe_requires_its_own_hooks_and_matching_state_layout(
     # Leave all calibration/state bytes intact and remove a real Launch hook.
     address, installed_hook = next(
         probes[0] for candidate, probes in launch_runtime_probes(ecu_id)
-        if candidate == revision)
+        if candidate == launch_revision)
     for index in range(len(installed_hook)):
         image[(address + index) ^ 0x4000] = 0
     assert detect_cut_runtime(ds2, ecu_id) == expected
@@ -70,6 +71,7 @@ def test_alphan_probe_requires_complete_revision_on_shinde1(pid, revision):
             assert 0 < length <= 247
             return bytes(image[(address + index) ^ 0x4000] for index in range(length))
 
+    launch_revision = "V20" if revision == "V21" else revision
     ds2 = ImageDS2()
     assert not detect_alphan_failsafe_runtime(ds2, "SHINDE1")
     installed, _ = patch_ms41.build(ref("MS41.3"), [pid], allow_deprecated=True)

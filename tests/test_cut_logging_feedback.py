@@ -4,6 +4,7 @@ from xml.etree import ElementTree as ET
 import pytest
 
 import live_data
+from live_log import parse_log
 from logger_definition import bundled_logger_definition_path, parse_logger_definition
 from tests.test_live_roughness_channels import MemoryDS2
 from tests.test_live_selection import capture_once
@@ -91,8 +92,11 @@ def test_ms410_throttle_channel_can_be_selected_alone(tmp_path, monkeypatch, cha
     assert poller.profile_ready
     assert poller.resolved_rows() == [(name,"° throttle")]
     assert poller.latest_values() == {name:("59.98","° throttle")}
-    assert set(row) == {"Time","Datetime",name}
-    assert row[name] == "59.98"
+    column = f"{name} [° throttle]"
+    assert set(row) == {"Time", "Datetime", column}
+    assert row[column] == "59.98"
+    replay = parse_log((tmp_path / "selected.csv").read_bytes())["series"][0]
+    assert (replay["name"], replay["unit"], replay["values"]) == (name, "° throttle", [59.98])
     if mode == "standard":
         assert fake.reads == [(address,1)] and fake.entries is None
     else:

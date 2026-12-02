@@ -58,7 +58,7 @@ def test_patch_dialog_wheel_scrolls_over_integer_decimal_and_choice_fields(windo
     from PyQt5.QtWidgets import QDialog
     import patch_service
 
-    patch_id = "ignition_cut_v20"
+    patch_id = "ignition_cut_v23"
     patch = patch_service.patch_ms41.load_patches()[patch_id]
     image = bytes(0x40000)
     group = dict(patch_id=patch_id, title=patch["title"], version=patch["version"], editable=True,

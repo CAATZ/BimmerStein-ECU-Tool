@@ -7,7 +7,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest
 
 pytest.importorskip("PyQt5")
-from PyQt5.QtCore import QPoint, Qt
+from PyQt5.QtCore import QPoint, QSettings, Qt
 from PyQt5.QtGui import QFont
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QComboBox, QDialog, QGroupBox, QMessageBox, QPushButton, QSpinBox, QDoubleSpinBox, QLabel
@@ -77,14 +77,48 @@ def _set_number(dialog, parameter_id, value):
     return editor
 
 
+def test_step_arrow_refreshes_dependents_before_focus_leaves_and_after_language_change(patch_window, monkeypatch):
+    window, _, errors = patch_window
+    window._set_patch_base(ref("MS41.3"), "stock.bin")
+    window._patch_checkboxes["ignition_cut_v23"].click()
+    old_language = gui.ui_language.language()
+    def edit(dialog):
+        dialog.show()
+        limit = dialog.findChild(QSpinBox, "CUTRPM")
+        hints = [dialog.findChild(QLabel, key + "_help") for key in ("CUT_HYST", "CUT_RETARD_RANGE")]
+        limit.setFocus()
+        QTest.keyClick(limit, Qt.Key_Down)
+        assert limit.value() == 8128
+        assert all("8128" in hint.text() and "8160" not in hint.text() for hint in hints)
+        gui.ui_language.apply_language("fr-FR")
+        QApplication.processEvents()
+        assert all("8128" in hint.text() and "8160" not in hint.text() for hint in hints)
+        assert "l’allumage" in hints[1].text() or "le calage" in hints[1].text()
+        fuel = dialog.findChild(gui._PatchNumberEditor, "CUT_IPW_editor")
+        fuel.modes[0][1].setChecked(True)
+        assert fuel.input_value() == "@stock"
+        assert fuel.mode_value.text() == gui.ui_language.tr("Calculated by ECU")
+        gui.ui_language.apply_language("es-MX")
+        assert fuel.input_value() == "@stock" and fuel.mode_value.text() == gui.ui_language.tr("Calculated by ECU")
+        QTest.keyClick(limit, Qt.Key_Tab)
+        assert all("8128" in hint.text() for hint in hints)
+        return QDialog.Rejected
+    try:
+        monkeypatch.setattr(QDialog, "exec_", edit)
+        window._on_patch_configure("ignition_cut_v23")
+        assert not errors and not window._patch_parameter_changes
+    finally:
+        gui.ui_language.apply_language(old_language)
+
+
 def test_installed_parameter_patch_has_configure_button(patch_window, monkeypatch):
     window, archived, errors = patch_window
-    image = patch_service.build_image(ref("MS41.3"), ["ignition_cut_v20"])[0]
+    image = patch_service.build_image(ref("MS41.3"), ["ignition_cut_v23"])[0]
     window._set_patch_base(image, "parameter-test.bin")
 
-    group = window._patch_parameter_groups["ignition_cut_v20"]
-    button = window._patch_rows["ignition_cut_v20"].findChild(
-        QPushButton, "patch_configure_ignition_cut_v20")
+    group = window._patch_parameter_groups["ignition_cut_v23"]
+    button = window._patch_rows["ignition_cut_v23"].findChild(
+        QPushButton, "patch_configure_ignition_cut_v23")
     assert group["editable"] is True
     assert len(group["parameters"]) == 6
     assert button is not None and button.isEnabled()
@@ -96,7 +130,7 @@ def test_installed_parameter_patch_has_configure_button(patch_window, monkeypatc
     window._on_patches_build()
 
     expected = patch_service.apply_parameter_changes(
-        image, "ignition_cut_v20", {"CUTRPM": "4000"})[0]
+        image, "ignition_cut_v23", {"CUTRPM": "4000"})[0]
     assert archived == [expected]
     assert window._patch_base == expected
     assert not window._patch_parameter_changes
@@ -104,11 +138,48 @@ def test_installed_parameter_patch_has_configure_button(patch_window, monkeypatc
     assert not errors
 
 
+def test_populated_native_rows_retranslate_and_preserve_drafts(patch_window, tmp_path, monkeypatch):
+    window, _, errors = patch_window
+    settings = QSettings(str(tmp_path / "language.ini"), QSettings.IniFormat)
+    monkeypatch.setattr(window, "_live_settings", lambda: settings)
+    original_language = gui.ui_language.language()
+    image = ref("MS41.3")
+    key = "ignition_cut_v23"
+    try:
+        window._request_language("en")
+        window._set_patch_base(image, "customer.bin")
+        window._patch_checkboxes[key].click()
+        _edit_dialog(monkeypatch, {"CUTRPM": "4000"})
+        window._patch_configure_buttons[key].click()
+        assert window._patch_parameter_changes[key]["changes"] == {"CUTRPM": "4000"}
+        entries = deepcopy(window._patch_entries)
+        for tag in ("fr-FR", "es-MX", "en"):
+            window._request_language(tag)
+            tr = gui.ui_language.tr
+            row = window._patch_rows[key]
+            assert window._patch_status_labels[key].text() == tr("Install pending")
+            assert window._patch_status_labels["launch_control_v20"].text() == tr("Not installed")
+            assert window._patch_configure_buttons[key].text() == tr("Configure *")
+            assert row.findChild(QPushButton, "patch_details_toggle_" + key).text() == tr("Details")
+            assert row.findChild(QPushButton, "patch_remove_" + key).text() == tr("✕ Remove")
+            for column in ("validation", "maturity"):
+                cell = row.findChild(QLabel, "patch_" + column + "_" + key)
+                assert cell.text() == tr(entries[key][column])
+                assert cell.width() >= cell.fontMetrics().horizontalAdvance(cell.text())
+            popup = row.findChild(QDialog, "patch_details_" + key)
+            assert tr(entries[key]["user_description"]) in [label.text() for label in popup.findChildren(QLabel)]
+            assert window._patch_entries == entries and window._patch_base == image
+            assert window._patch_checkboxes[key].isChecked() and window._patch_parameter_changes[key]["changes"] == {"CUTRPM": "4000"}
+        assert not errors
+    finally:
+        window._request_language(original_language)
+
+
 def test_configuration_shows_current_modes_and_reviews_rounded_values(patch_window, monkeypatch):
     window, _archived, errors = patch_window
-    source = patch_service.build_image(ref("MS41.3"), ["ignition_cut_v20"])[0]
+    source = patch_service.build_image(ref("MS41.3"), ["ignition_cut_v23"])[0]
     source = patch_service.apply_parameter_changes(
-        source, "ignition_cut_v20", {"CUTRPM": "4000"})[0]
+        source, "ignition_cut_v23", {"CUTRPM": "4000"})[0]
     window._set_patch_base(source, "current-values.bin")
     reviews = []
     monkeypatch.setattr(QMessageBox, "warning",
@@ -124,11 +195,11 @@ def test_configuration_shows_current_modes_and_reviews_rounded_values(patch_wind
         return QDialog.Accepted
 
     monkeypatch.setattr(QDialog, "exec_", edit)
-    window._on_patch_configure("ignition_cut_v20")
+    window._on_patch_configure("ignition_cut_v23")
     assert "4000 RPM → 4192 RPM" in reviews[0]
-    assert window._patch_parameter_changes["ignition_cut_v20"]["changes"] == {"CUTRPM": "4192"}
+    assert window._patch_parameter_changes["ignition_cut_v23"]["changes"] == {"CUTRPM": "4192"}
     _edit_dialog(monkeypatch, {"CUTRPM": "4200"}, expected={"CUTRPM": "4192"})
-    window._on_patch_configure("ignition_cut_v20")
+    window._on_patch_configure("ignition_cut_v23")
     assert len(reviews) == 1  # Rounding to the existing draft is a harmless no-op.
     assert not errors
 
@@ -136,7 +207,7 @@ def test_configuration_shows_current_modes_and_reviews_rounded_values(patch_wind
 def test_launch_configuration_rejects_zero_arm_speed(patch_window, monkeypatch):
     window, archived, errors = patch_window
     source = patch_service.build_image(
-        ref("MS41.3"), ["ignition_cut_v20", "launch_control_v20"])[0]
+        ref("MS41.3"), ["ignition_cut_v23", "launch_control_v20"])[0]
     window._set_patch_base(source, "launch-arm-speed.bin")
     group = window._patch_parameter_groups["launch_control_v20"]
     arm_speed = next(parameter for parameter in group["parameters"]
@@ -158,7 +229,7 @@ def test_launch_configuration_rejects_zero_arm_speed(patch_window, monkeypatch):
 def test_launch_dialog_rejects_enabled_unknown_choices(patch_window, monkeypatch, mode, strategy, error):
     window, archived, errors = patch_window
     launch = "launch_control_v20_ms410"
-    source = patch_service.build_image(ref("MS41.0"), ["ignition_cut_v20_ms410", launch])[0]
+    source = patch_service.build_image(ref("MS41.0"), ["ignition_cut_v23_ms410", launch])[0]
     window._set_patch_base(source, "unknown-launch-choice.bin")
     changes = {"LC_SW": mode, "LC_ARMSPEED": "1", "LC_MAXSPEED": "10"}
     if strategy:
@@ -172,7 +243,7 @@ def test_launch_dialog_rejects_enabled_unknown_choices(patch_window, monkeypatch
 def test_ms410_throttle_angle_and_launch_rearm_feedback_reach_desktop(patch_window, monkeypatch):
     window, archived, errors = patch_window
     launch = "launch_control_v20_ms410"
-    source = patch_service.build_image(ref("MS41.0"), ["ignition_cut_v20_ms410", launch])[0]
+    source = patch_service.build_image(ref("MS41.0"), ["ignition_cut_v23_ms410", launch])[0]
     window._set_patch_base(source, "throttle-angle.bin")
 
     def edit(dialog):
@@ -202,7 +273,7 @@ def test_ms410_throttle_angle_and_launch_rearm_feedback_reach_desktop(patch_wind
 def test_loaded_zero_arm_speed_requires_an_explicit_edit(patch_window, monkeypatch, mode):
     window, archived, errors = patch_window
     launch = "launch_control_v20"
-    source = patch_service.build_image(ref("MS41.3"), ["ignition_cut_v20", launch])[0]
+    source = patch_service.build_image(ref("MS41.3"), ["ignition_cut_v23", launch])[0]
     source = bytearray(patch_service.apply_parameter_changes(source, launch, {
         "LC_SW": mode, "LC_CUTTYPE": "fuel", "LC_ARMSPEED": "1", "LC_MAXSPEED": "10",
     })[0])
@@ -239,7 +310,7 @@ def test_loaded_zero_arm_speed_requires_an_explicit_edit(patch_window, monkeypat
 def test_launch_configuration_accepts_hard_below_soft(patch_window, monkeypatch):
     window, archived, errors = patch_window
     launch = "launch_control_v20"
-    source = patch_service.build_image(ref("MS41.3"), ["ignition_cut_v20", launch])[0]
+    source = patch_service.build_image(ref("MS41.3"), ["ignition_cut_v23", launch])[0]
     window._set_patch_base(source, "launch-hard-below-soft.bin")
     changes = {
         "LC_SW": "always", "LC_CUTTYPE": "fuel", "LC_ARMSPEED": "1",
@@ -261,7 +332,7 @@ def test_launch_fixed_angle_number_control_accepts_negative_and_keeps_off_distin
         patch_window, monkeypatch):
     window, archived, errors = patch_window
     launch = "launch_control_v20"
-    source = patch_service.build_image(ref("MS41.3"), ["ignition_cut_v20", launch])[0]
+    source = patch_service.build_image(ref("MS41.3"), ["ignition_cut_v23", launch])[0]
     window._set_patch_base(source, "launch-angle.bin")
 
     def edit(dialog):
@@ -285,14 +356,14 @@ def test_launch_fixed_angle_number_control_accepts_negative_and_keeps_off_distin
 
 
 @pytest.mark.parametrize("patch_id,range_id,angle_id,limit_id", [
-    ("ignition_cut_v20", "CUT_RETARD_RANGE", "CUT_IGN_ANGLE", "CUTRPM"),
+    ("ignition_cut_v23", "CUT_RETARD_RANGE", "CUT_IGN_ANGLE", "CUTRPM"),
     ("launch_control_v20", "LC_RETARD_RANGE", "LC_CUT_IGN_ANGLE", "LC_MAXRPM"),
 ])
 def test_ignition_retard_dialog_shows_lower_threshold_and_saves_independent_angle(
         patch_window, monkeypatch, patch_id, range_id, angle_id, limit_id):
     window, archived, errors = patch_window
     source = patch_service.build_image(
-        ref("MS41.3"), ["ignition_cut_v20", "launch_control_v20"])[0]
+        ref("MS41.3"), ["ignition_cut_v23", "launch_control_v20"])[0]
     source = patch_service.apply_parameter_changes(source, patch_id, {limit_id: "4000"})[0]
     window._set_patch_base(source, "ignition-retard.bin")
 
@@ -317,13 +388,13 @@ def test_ignition_retard_dialog_shows_lower_threshold_and_saves_independent_angl
 
 
 @pytest.mark.parametrize("patch_id,prefix,limit_id,angle_id", [
-    ("ignition_cut_v20", "CUT", "CUTRPM", "CUT_IGN_ANGLE"),
+    ("ignition_cut_v23", "CUT", "CUTRPM", "CUT_IGN_ANGLE"),
     ("launch_control_v20", "LC", "LC_MAXRPM", "LC_CUT_IGN_ANGLE"),
 ])
 def test_timing_preview_tracks_hysteresis_and_modes_without_saving(
         patch_window, monkeypatch, patch_id, prefix, limit_id, angle_id):
     window, archived, errors = patch_window
-    source = patch_service.build_image(ref("MS41.3"), ["ignition_cut_v20", "launch_control_v20"])[0]
+    source = patch_service.build_image(ref("MS41.3"), ["ignition_cut_v23", "launch_control_v20"])[0]
     settings = {limit_id: "4000", prefix + "_RETARD_RANGE": "32",
                 prefix + "_HYST": "0", angle_id: "-10.125"}
     if prefix == "LC":
@@ -359,7 +430,7 @@ def test_unknown_launch_angle_stays_disabled_until_explicitly_changed(
     window, archived, errors = patch_window
     launch = "launch_control_v20"
     source = bytearray(patch_service.build_image(
-        ref("MS41.3"), ["ignition_cut_v20", launch])[0])
+        ref("MS41.3"), ["ignition_cut_v23", launch])[0])
     address = patch_service.definitions()[launch]["cave"]["cals"]["LC_IGN_ANGLE"]
     source[address] = raw
     source = bytes(checksum.correct_checksums(source)[0])
@@ -401,7 +472,7 @@ def test_unknown_launch_angle_stays_disabled_until_explicitly_changed(
 def test_launch_fuel_hysteresis_dialog_keeps_stock_and_custom_choices(patch_window, monkeypatch):
     window, archived, errors = patch_window
     launch = "launch_control_v20"
-    source = patch_service.build_image(ref("MS41.3"), ["ignition_cut_v20", launch])[0]
+    source = patch_service.build_image(ref("MS41.3"), ["ignition_cut_v23", launch])[0]
     source = patch_service.apply_parameter_changes(
         source, launch, {"LC_FUEL_HYST_B": "64"})[0]
     window._set_patch_base(source, "launch-fuel-hysteresis.bin")
@@ -433,7 +504,7 @@ def test_selected_patches_configure_before_first_build(
     if alter_checksum_store:
         image[0x5C80] ^= 1
     image = bytes(image)
-    ignition = "ignition_cut_v20"
+    ignition = "ignition_cut_v23"
     launch = "launch_control_v20"
     window._set_patch_base(image, "unpatched-base.bin")
     ignition_button = window._patch_rows[ignition].findChild(
@@ -487,7 +558,7 @@ def test_selected_patches_configure_before_first_build(
 def test_parameter_draft_lifecycle(patch_window, monkeypatch, action):
     window, archived, errors = patch_window
     image = ref("MS41.3")
-    patch_id = "ignition_cut_v20"
+    patch_id = "ignition_cut_v23"
     window._set_patch_base(image, "unpatched-base.bin")
     window._patch_checkboxes[patch_id].setChecked(True)
     _edit_dialog(monkeypatch, {"CUTRPM": "4000"})
@@ -515,6 +586,13 @@ def test_parameter_draft_lifecycle(patch_window, monkeypatch, action):
         def fail_archive(*_a, **_k):
             raise OSError("test archive failure")
 
+        warnings = []
+        def warn(_parent, title, message, *_args):
+            if title == "Save to Bins":
+                warnings.append((title, message))
+            return QMessageBox.Yes
+
+        monkeypatch.setattr(QMessageBox, "warning", warn)
         monkeypatch.setattr(window._backup_mgr, "add_data", fail_archive)
         window._on_patches_build()
     elif action == "stale-descriptor":
@@ -540,32 +618,24 @@ def test_parameter_draft_lifecycle(patch_window, monkeypatch, action):
     else:
         assert window._patch_parameter_changes == pending
         assert window.btn_patches_build.isEnabled()
-    assert bool(errors) == (action in {"invalid-value", "stale-descriptor", "archive-failure"})
+    if action == "archive-failure":
+        assert warnings == [("Save to Bins", "test archive failure")]
+    assert bool(errors) == (action in {"invalid-value", "stale-descriptor"})
 
 
 def test_selected_patch_rejects_incompatible_bytes_before_configure(patch_window, monkeypatch):
     window, archived, errors = patch_window
-    patch_id = "ignition_cut_v20"
+    patch_id = "ignition_cut_v23"
     image = bytearray(ref("MS41.3"))
     image[patch_service.definitions()[patch_id]["edits"][0]["off"]] ^= 1
     window._set_patch_base(image, "incompatible-base.bin")
-    window._patch_checkboxes[patch_id].setChecked(True)
-    button = window._patch_rows[patch_id].findChild(
-        QPushButton, "patch_configure_" + patch_id)
-    warnings = []
-    monkeypatch.setattr(
-        QMessageBox, "warning",
-        lambda _parent, title, message, *_a, **_k: warnings.append((title, message)),
-    )
-    monkeypatch.setattr(QDialog, "exec_", lambda _dialog: pytest.fail(
-        "The Configure dialog must not open when composing the selected patch fails."))
-
-    assert button.isEnabled()
+    checkbox = window._patch_checkboxes[patch_id]
+    button = window._patch_rows[patch_id].findChild(QPushButton, "patch_configure_" + patch_id)
+    assert not checkbox.isEnabled() and not button.isEnabled()
+    assert "Partial or unknown Ignition Cut installation" in checkbox.toolTip()
+    checkbox.click()
     button.click()
-
-    assert len(warnings) == 1
-    assert warnings[0][0] == "Parameters Unavailable"
-    assert "expect" in warnings[0][1]
+    assert not checkbox.isChecked()
     assert window._patch_base == bytes(image)
     assert not window._patch_parameter_changes
     assert not archived and not errors
@@ -575,7 +645,7 @@ def test_removing_unrelated_patch_keeps_selected_parameter_draft(patch_window, m
     window, archived, errors = patch_window
     image = patch_service.build_image(ref("MS41.3"), ["softbsl_loader", "cal_guard"])[0]
     window._set_patch_base(image, "installed-calguard.bin")
-    patch_id = "ignition_cut_v20"
+    patch_id = "ignition_cut_v23"
     window._patch_checkboxes[patch_id].setChecked(True)
     _edit_dialog(monkeypatch, {"CUTRPM": "4000"})
     window._on_patch_configure(patch_id)
@@ -675,7 +745,7 @@ def test_short_configuration_stays_compact_when_resized(patch_window, monkeypatc
 
 def test_configuration_aligns_fields_modes_and_help(patch_window, monkeypatch):
     window, _archived, errors = patch_window
-    image = patch_service.build_image(ref("MS41.3"), ["ignition_cut_v20"])[0]
+    image = patch_service.build_image(ref("MS41.3"), ["ignition_cut_v23"])[0]
     window._set_patch_base(image, "aligned-fields.bin")
 
     def inspect(dialog):
@@ -720,7 +790,7 @@ def test_configuration_aligns_fields_modes_and_help(patch_window, monkeypatch):
         return QDialog.Rejected
 
     monkeypatch.setattr(QDialog, "exec_", inspect)
-    window._on_patch_configure("ignition_cut_v20")
+    window._on_patch_configure("ignition_cut_v23")
     assert not errors
 
 

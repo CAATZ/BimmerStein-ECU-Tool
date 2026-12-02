@@ -14,11 +14,15 @@ import xml.etree.ElementTree as ET
 
 
 HERE = Path(__file__).resolve().parent
-DEFAULT_FRAGMENT = HERE / "ms412_ignition_cut_v20_launch_control_v20.xml"
+DEFAULT_FRAGMENT = HERE / "ms412_ignition_cut_v23_launch_control_v20.xml"
 DEFAULT_OUTPUT = HERE / "BimmerStein MS41 Patch Definitions.xml"
-BEGIN = "<!-- OPENMS41 V20/V20 PATCH TABLES BEGIN -->"
-END = "<!-- OPENMS41 V20/V20 PATCH TABLES END -->"
+BEGIN = "<!-- OPENMS41 V23/V20 PATCH TABLES BEGIN -->"
+END = "<!-- OPENMS41 V23/V20 PATCH TABLES END -->"
 LEGACY_MARKERS = [
+    ("<!-- OPENMS41 V21/V20 PATCH TABLES BEGIN -->",
+     "<!-- OPENMS41 V21/V20 PATCH TABLES END -->"),
+    ("<!-- OPENMS41 V20/V20 PATCH TABLES BEGIN -->",
+     "<!-- OPENMS41 V20/V20 PATCH TABLES END -->"),
     ("<!-- OPENMS41 V19/V19 PATCH TABLES BEGIN -->",
      "<!-- OPENMS41 V19/V19 PATCH TABLES END -->"),
     ("<!-- OPENMS41 V18/V18 PATCH TABLES BEGIN -->",
@@ -236,7 +240,7 @@ def _payload(
     )
     return (
         f"{BEGIN}\n"
-        f"<!-- Ignition Cut V20 + Launch Control V20 controls. "
+        f"<!-- Ignition Cut V23 + Launch Control V20 controls. "
         f"{address_note} -->\n"
         f"{tables}\n"
         f"{END}"

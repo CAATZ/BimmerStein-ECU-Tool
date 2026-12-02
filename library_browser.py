@@ -1,5 +1,6 @@
 """Native file-tree browsing for completed logs and durable recovery artifacts."""
 
+import gui_language as ui_language
 from pathlib import Path
 import shutil
 
@@ -14,7 +15,7 @@ class LibraryBrowser(QDialog):
     def __init__(self, parent, area, roots):
         super().__init__(parent)
         self.setAttribute(Qt.WA_DeleteOnClose)
-        self.setWindowTitle(area)
+        ui_language.bind(self, "windowTitle", area)
         self.resize(850, 550)
         self.roots = [root.resolve() for root in roots if root.is_dir()]
         layout = QVBoxLayout(self)
@@ -23,7 +24,7 @@ class LibraryBrowser(QDialog):
             self.location.addItem(str(root), root)
         layout.addWidget(self.location)
         self.search = QLineEdit()
-        self.search.setPlaceholderText("Filter filenames (wildcards supported)")
+        ui_language.bind(self.search, "placeholderText", "Filter filenames (wildcards supported)")
         self.search.setClearButtonEnabled(True)
         layout.addWidget(self.search)
         self.model = QFileSystemModel(self)
@@ -35,20 +36,20 @@ class LibraryBrowser(QDialog):
         self.tree.setColumnWidth(0, 360)
         self.tree.setSortingEnabled(True)
         layout.addWidget(self.tree, 1)
-        self.notice = QLabel("No files are available yet." if not self.roots else
-                            "Select a completed file to view or export a copy.")
+        self.notice = ui_language.caption(QLabel("No files are available yet." if not self.roots else
+                                                "Select a completed file to view or export a copy."))
         self.notice.setWordWrap(True)
         layout.addWidget(self.notice)
         actions = QHBoxLayout()
-        self.view = QPushButton("View CSV")
+        self.view = ui_language.caption(QPushButton("View CSV"))
         self.view.setVisible(area == "Logs")
         self.view.clicked.connect(self.view_log)
-        self.export = QPushButton("Export copy…")
+        self.export = ui_language.caption(QPushButton("Export copy…"))
         self.export.clicked.connect(self.export_copy)
-        folder = QPushButton("Open folder")
+        folder = ui_language.caption(QPushButton("Open folder"))
         folder.clicked.connect(self.open_folder)
         folder.setEnabled(bool(self.roots))
-        close = QPushButton("Close")
+        close = ui_language.caption(QPushButton("Close"))
         close.clicked.connect(self.close)
         for button in (self.view, self.export, folder, close):
             actions.addWidget(button)
@@ -90,14 +91,14 @@ class LibraryBrowser(QDialog):
         path = self.selected_path()
         if path is None or getattr(self.parent(), "_task_busy", False):
             return
-        name, _filter = QFileDialog.getSaveFileName(self, "Export Copy", path.name, "All Files (*)")
+        name, _filter = QFileDialog.getSaveFileName(self, ui_language.tr("Export Copy"), path.name, ui_language.file_filters("All Files (*)"))
         if name:
             try:
                 shutil.copyfile(path, name)
             except OSError as error:
-                QMessageBox.warning(self, "Export Failed", str(error))
+                QMessageBox.warning(self, ui_language.tr("Export Failed"), ui_language.tr(str(error)))
 
     def open_folder(self):
         root = self.location.currentData()
         if root and not QDesktopServices.openUrl(QUrl.fromLocalFile(str(root))):
-            QMessageBox.warning(self, "Folder Unavailable", str(root))
+            QMessageBox.warning(self, ui_language.tr("Folder Unavailable"), ui_language.tr(str(root)))

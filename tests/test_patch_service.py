@@ -74,13 +74,13 @@ def test_current_ignition_and_launch_validation_is_software_only():
     definitions = patch_service.definitions()
     for kind in ("ignition_cut", "launch_control"):
         for suffix in ("", "_ms410", "_ms411", "_ms412"):
-            revision = "v20"
+            revision = "v23" if kind == "ignition_cut" else "v20"
             patch = definitions[f"{kind}_{revision}{suffix}"]
             display = patch_service._display_metadata(patch)
             assert display["maturity"] == "HIGHLY EXPERIMENTAL"
             assert display["validation"] == "Needs testing"
             assert patch["tested"] is False
-            assert "bench and on-car validation remain required" in display["verification"].lower()
+            assert "focused" in display["verification"].lower()
 
 
 def _deprecated_fixture(base, patch_ids):
@@ -154,7 +154,7 @@ def test_available_patches_filters_by_version():
     assert "launch_control_v2" not in ids             # field-failed V2 is remove-only
     assert "ignition_cut_v6" not in ids              # field-failed V6 is remove-only
     assert "ignition_cut_v7" not in ids              # V7 is remove-only
-    assert "ignition_cut_v20" in ids                  # independent shared-request revision
+    assert "ignition_cut_v23" in ids                  # independent shared-request revision
     assert "launch_control_v3" not in ids            # V3 is retained only for removal
     assert "launch_control_v4" not in ids            # overlapping V4 is remove-only
     assert "launch_control_v5" not in ids            # V5 is remove-only
@@ -176,8 +176,8 @@ def test_available_patches_filters_by_version():
     assert alphan["tested"] is False
     assert next(p for p in avail if p["id"] == "softbsl_loader")["tested"] is True
     assert next(p for p in avail if p["id"] == "door_magic")["tested"] is True
-    ic = next(p for p in avail if p["id"] == "ignition_cut_v20")
-    assert ic["status"] == "OFFLINE EXACT-BYTE VERIFIED - ON-CAR TEST REQUIRED"
+    ic = next(p for p in avail if p["id"] == "ignition_cut_v23")
+    assert ic["status"] == "EXPERIMENTAL - EMULATOR TESTED. VEHICLE VALIDATION PENDING"
     assert ic["tested"] is False
     assert ic["legacy"] == []                          # clean ref base has no predecessor installed
 
@@ -302,7 +302,7 @@ def test_available_patches_exposes_only_latest_ms412_ports():
 
     assert ids == {
         "amd_flash", "cal_guard", "door_magic",
-        "ignition_cut_v20_ms412", "launch_control_v20_ms412", "softbsl_loader",
+        "ignition_cut_v23_ms412", "launch_control_v20_ms412", "softbsl_loader",
     }
     assert all(p["target"] == "MS41.2" for p in avail)
     assert not any(p.get("deprecated") for p in avail)
@@ -350,7 +350,7 @@ def test_ms410_vanos_v3_is_selectable():
     avail = patch_service.available_patches(ref("MS41.0"))
     assert [patch["id"] for patch in avail] == [
         "amd_flash", "cal_guard", "door_magic_ms410",
-        "ignition_cut_v20_ms410", "launch_control_v20_ms410",
+        "ignition_cut_v23_ms410", "launch_control_v20_ms410",
         "softbsl_loader", "vanos_minrpm_v3_ms410",
     ]
     patch = next(
@@ -425,7 +425,7 @@ def test_ms410_vanos_v3_isolated_build_and_revert_have_valid_checksums():
 def test_ms411_exposes_current_feature_ports_and_softbsl():
     assert [patch["id"] for patch in patch_service.available_patches(ref("MS41.1"))] == [
         "amd_flash", "cal_guard", "door_magic_ms411",
-        "ignition_cut_v20_ms411", "launch_control_v20_ms411",
+        "ignition_cut_v23_ms411", "launch_control_v20_ms411",
         "softbsl_loader", "vanos_minrpm_v2_ms411",
     ]
 
@@ -484,8 +484,8 @@ def test_vanos_rejects_damaged_or_occupied_upgrade(variant, old_id, current_id, 
 @pytest.mark.parametrize(
     "variant,ignition_id,launch_id",
     [
-        ("MS41.0", "ignition_cut_v20_ms410", "launch_control_v20_ms410"),
-        ("MS41.1", "ignition_cut_v20_ms411", "launch_control_v20_ms411"),
+        ("MS41.0", "ignition_cut_v23_ms410", "launch_control_v20_ms410"),
+        ("MS41.1", "ignition_cut_v23_ms411", "launch_control_v20_ms411"),
     ],
 )
 def test_older_launch_ports_require_and_compose_with_matching_ignition_port(
@@ -527,21 +527,21 @@ def test_stock_intel_image_is_allowed_on_amd_when_boot_is_preserved(variant):
 
 def test_available_patches_flags_legacy_v1_installed():
     base, _ = _deprecated_fixture(ref("MS41.3"), ["ignition_cut"])
-    ic = next(p for p in patch_service.available_patches(base) if p["id"] == "ignition_cut_v20")
+    ic = next(p for p in patch_service.available_patches(base) if p["id"] == "ignition_cut_v23")
     assert [(l["id"], l["label"]) for l in ic["legacy"]] == [("ignition_cut", "V1")]
     assert ic["installed"] is False                    # V11's own edits aren't present
 
 
 def test_available_patches_flags_legacy_v2_installed():
     base, _ = _deprecated_fixture(ref("MS41.3"), ["ignition_cut_v2"])
-    ic = next(p for p in patch_service.available_patches(base) if p["id"] == "ignition_cut_v20")
+    ic = next(p for p in patch_service.available_patches(base) if p["id"] == "ignition_cut_v23")
     assert [(l["id"], l["label"]) for l in ic["legacy"]] == [("ignition_cut_v2", "V2")]
     assert ic["installed"] is False
 
 
 @pytest.mark.parametrize(
     "variant,ignition_id",
-    [("MS41.2", "ignition_cut_v20_ms412"), ("MS41.3", "ignition_cut_v20")],
+    [("MS41.2", "ignition_cut_v23_ms412"), ("MS41.3", "ignition_cut_v23")],
 )
 def test_field_failed_v6_is_remove_only_and_v10_replaces_it(
         variant, ignition_id):
@@ -572,22 +572,22 @@ def test_launch_control_requires_and_composes_with_ignition_cut_v10():
     with pytest.raises(patch_ms41.PatchError):
         patch_service.build_image(ref("MS41.3"), ["launch_control_v20"])
     out, _ = patch_service.build_image(
-        ref("MS41.3"), ["ignition_cut_v20", "launch_control_v20"])
+        ref("MS41.3"), ["ignition_cut_v23", "launch_control_v20"])
     assert len(out) == patch_ms41.FULL
-    ignition_base, _ = patch_service.build_image(ref("MS41.3"), ["ignition_cut_v20"])
+    ignition_base, _ = patch_service.build_image(ref("MS41.3"), ["ignition_cut_v23"])
     out2, _ = patch_service.build_image(ignition_base, ["launch_control_v20"])
     assert len(out2) == patch_ms41.FULL
-    assert "launch_control_v20" not in patch_service.collisions(["ignition_cut_v20"])
-    assert "ignition_cut_v20" not in patch_service.collisions(["launch_control_v20"])
+    assert "launch_control_v20" not in patch_service.collisions(["ignition_cut_v23"])
+    assert "ignition_cut_v23" not in patch_service.collisions(["launch_control_v20"])
 
 
 @pytest.mark.parametrize(
     "variant,ignition_id,launch_id",
     [
-        ("MS41.0", "ignition_cut_v20_ms410", "launch_control_v20_ms410"),
-        ("MS41.1", "ignition_cut_v20_ms411", "launch_control_v20_ms411"),
-        ("MS41.2", "ignition_cut_v20_ms412", "launch_control_v20_ms412"),
-        ("MS41.3", "ignition_cut_v20", "launch_control_v20"),
+        ("MS41.0", "ignition_cut_v23_ms410", "launch_control_v20_ms410"),
+        ("MS41.1", "ignition_cut_v23_ms411", "launch_control_v20_ms411"),
+        ("MS41.2", "ignition_cut_v23_ms412", "launch_control_v20_ms412"),
+        ("MS41.3", "ignition_cut_v23", "launch_control_v20"),
     ],
 )
 def test_installed_launch_blocks_removing_its_ignition_dependency(
@@ -623,9 +623,9 @@ def test_installed_launch_blocks_removing_its_ignition_dependency(
 @pytest.mark.parametrize(
     "variant,ignition_id,old_id,new_id",
     [
-        ("MS41.3", "ignition_cut_v20",
+        ("MS41.3", "ignition_cut_v23",
          "launch_control_v3", "launch_control_v20"),
-        ("MS41.2", "ignition_cut_v20_ms412",
+        ("MS41.2", "ignition_cut_v23_ms412",
          "launch_control_v3_ms412", "launch_control_v20_ms412"),
     ],
 )
@@ -679,7 +679,7 @@ def test_overlapping_ms413_launch_v4_is_detected_removed_and_replaced():
     assert cleaned_status["program"]
     assert cleaned_status["cal"]
     upgraded, _log = patch_service.build_image(
-        cleaned, ["ignition_cut_v20", "launch_control_v20"])
+        cleaned, ["ignition_cut_v23", "launch_control_v20"])
     assert not patch_service.is_applied(
         upgraded, definitions["launch_control_v4"])
     assert patch_service.is_applied(upgraded, definitions["launch_control_v20"])
@@ -1049,11 +1049,11 @@ def test_upgrade_checks_dependencies_on_resulting_bytes(monkeypatch):
     ("MS41.2", "_ms412"), ("MS41.3", ""),
 ])
 @pytest.mark.parametrize("with_launch", [False, True])
-def test_configured_v9_upgrade_and_v10_removal_preserve_calibration(
+def test_configured_v9_upgrade_and_current_removal_preserve_calibration(
         variant, suffix, with_launch):
     patches = patch_ms41.load_patches()
     old_id = "ignition_cut_v9" + suffix
-    new_id = "ignition_cut_v20" + suffix
+    new_id = "ignition_cut_v23" + suffix
     launch_id = "launch_control_v7" + suffix
     historical = dict(patches)
     historical[launch_id] = dict(patches[launch_id], requires=[old_id])
@@ -1079,7 +1079,7 @@ def test_configured_v9_upgrade_and_v10_removal_preserve_calibration(
     assert not patch_ms41.is_applied(upgraded, patches[old_id])
     assert patch_ms41.checksum.verify_checksum(bytearray(upgraded))[0]
     if with_launch:
-        current_launch = new_id.replace("ignition_cut", "launch_control")
+        current_launch = "launch_control_v20" + suffix
         assert patch_ms41.is_applied(upgraded, patches[current_launch])
         upgraded = patch_service.revert_patch(upgraded, current_launch)
     restored = patch_service.revert_patch(upgraded, new_id)
@@ -1124,10 +1124,10 @@ def test_revert_legacy_v1_then_apply_v9():
     corrected_stock, _ = patch_ms41.checksum.correct_checksums(ref("MS41.3"))
     assert cleaned == bytes(corrected_stock)             # stock bytes plus corrected program CRC
 
-    ic = next(p for p in patch_service.available_patches(cleaned) if p["id"] == "ignition_cut_v20")
+    ic = next(p for p in patch_service.available_patches(cleaned) if p["id"] == "ignition_cut_v23")
     assert ic["legacy"] == []                            # V1 gone, no longer flagged
 
-    out, log = patch_service.build_image(cleaned, ["ignition_cut_v20"])
+    out, log = patch_service.build_image(cleaned, ["ignition_cut_v23"])
     assert len(out) == patch_ms41.FULL
 
 
@@ -1136,7 +1136,7 @@ def test_revert_legacy_v2_then_apply_v9():
     cleaned = patch_service.revert_patch(v2_base, "ignition_cut_v2")
     corrected_stock, _ = patch_ms41.checksum.correct_checksums(ref("MS41.3"))
     assert cleaned == bytes(corrected_stock)             # stock bytes plus corrected program CRC
-    out, _ = patch_service.build_image(cleaned, ["ignition_cut_v20"])
+    out, _ = patch_service.build_image(cleaned, ["ignition_cut_v23"])
     assert len(out) == patch_ms41.FULL
 
 
@@ -1427,12 +1427,12 @@ def test_calguard_removal_rejects_unknown_or_partial_startup(
 def test_available_patches_flags_needs_boot():
     avail = {p["id"]: p for p in patch_service.available_patches(ref("MS41.3"))}
     assert avail["cal_guard"]["needs_boot"] is True          # writes SA1
-    assert avail["ignition_cut_v20"]["needs_boot"] is False   # program region
+    assert avail["ignition_cut_v23"]["needs_boot"] is False   # program region
 
 
 def test_boot_write_patches_detected_in_built_image():
     stock = ref("MS41.3")
-    v9_img, _ = patch_service.build_image(stock, ["ignition_cut_v20"])
+    v9_img, _ = patch_service.build_image(stock, ["ignition_cut_v23"])
     assert patch_service.boot_write_patches_in(v9_img) == []     # program patch, nothing in boot
     cg_img, _ = _calguard_image(stock)
     assert patch_service.boot_write_patches_in(cg_img) == [
@@ -1451,7 +1451,7 @@ def test_missing_boot_patches_gate():
     assert patch_service.missing_boot_patches(cg_img, None) == [
         "cal_guard", "softbsl_loader"]
     # a pure program patch is never gated
-    v9_img, _ = patch_service.build_image(stock, ["ignition_cut_v20"])
+    v9_img, _ = patch_service.build_image(stock, ["ignition_cut_v23"])
     assert patch_service.missing_boot_patches(v9_img, None) == []
 
 

@@ -10,7 +10,7 @@ from engines.patcher.patch_ms41 import load_patches
 
 
 def cut_state_address(revision):
-    return 0xD801 if revision in ("V16", "V17", "V18", "V19", "V20") else 0xE847
+    return 0xD801 if revision in ("V16", "V17", "V18", "V19", "V20", "V21", "V22", "V23") else 0xE847
 
 
 def cut_program_state_probe(patch_id):
@@ -45,7 +45,7 @@ def cut_runtime_probes(ecu_id):
         return ()
     patches = load_patches()
     profiles = []
-    for revision in ("V20", "V19", "V18", "V17", "V16", "V15", "V14", "V13", "V12", "V11", "V10", "V9"):
+    for revision in ("V23", "V22", "V21", "V20", "V19", "V18", "V17", "V16", "V15", "V14", "V13", "V12", "V11", "V10", "V9"):
         patch = patches.get("ignition_cut_" + revision.lower() + suffix)
         if patch is None:
             continue
@@ -67,7 +67,7 @@ def cut_runtime_probes(ecu_id):
 
 
 def detect_cut_runtime(ds2, ecu_id):
-    """Return V16 (D801, including V17–V20) or legacy ABI, or None.
+    """Return V16 (D801, including V17–V23) or legacy ABI, or None.
 
     Historical minor revisions can share these short prefixes. They are all
     labeled legacy rather than claiming an exact minor-revision identity.
@@ -78,7 +78,7 @@ def detect_cut_runtime(ds2, ecu_id):
 def _cut_abi(revision):
     if revision is None:
         return None
-    return "V16" if revision in ("V16", "V17", "V18", "V19", "V20") else "legacy"
+    return "V16" if revision in ("V16", "V17", "V18", "V19", "V20", "V21", "V22", "V23") else "legacy"
 
 
 @lru_cache(maxsize=None)

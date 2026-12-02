@@ -10,7 +10,7 @@ import time
 
 from ds2 import DS2Error
 from live_data import LiveDataPoller, RoughnessReading
-from logger_definition import LoggerParameter, load_logger_definition
+from logger_definition import LoggerParameter, capture_parameters, load_logger_definition
 
 
 @dataclass(frozen=True)
@@ -367,7 +367,7 @@ def catalog_for(family, definition_path=None, ecu_id=None):
         key = {"0110C6": "7500255", "0110C7": "7500255", "7505859": "7500255",
                "430069": "7551615", "MS430069": "7551615",
                "MS43X001": "43X001"}.get(key, key)
-        parameters = definition.parameters_for(key)
+        parameters = capture_parameters(definition.parameters_for(key))
         if not parameters:
             raise ValueError(f"The selected logger definition has no channels for {family} software {key or 'unknown'}")
         channels = []
@@ -520,7 +520,7 @@ class MS42MS43LiveDataPoller(LiveDataPoller):
                          telegram_fallback=telegram_fallback, selected_ids=selected_ids,
                          definition_path=definition_path, **kwargs)
         self._ecu_id = ecu_id
-        self._custom_definition = bool(definition_path)
+        self.definition_path = definition_path
         self._available_params = parameters
         self._tel_params = [p for p in parameters if self._selected_ids is None or p.id in self._selected_ids]
         self._require_measurement_selection(self._tel_params)
@@ -539,7 +539,7 @@ class MS42MS43LiveDataPoller(LiveDataPoller):
 
     def _run_measurements(self, use_telegram):
         self._prepare_live_profile()
-        exact = self._custom_definition or str(self._ecu_id or "").upper() in _EXACT_IDS[self._ds2.family]
+        exact = bool(self.definition_path) or str(self._ecu_id or "").upper() in _EXACT_IDS[self._ds2.family]
         roughness = [p for p in self._tel_params if not p.parameter and p.id in _ROUGHNESS_IDS]
         ordinary = [p for p in self._tel_params if p not in roughness]
         candidates = [p for p in ordinary if p.adc is not None or

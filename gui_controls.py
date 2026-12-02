@@ -67,6 +67,32 @@ class ConfigComboBox(QComboBox):
         scroll_editor_wheel(self, event, self.view() if self.view().isVisible() else None)
 
 
+class ConfigValueCombo(ConfigComboBox):
+    """Keep the configuration engine's option key in the item's data role."""
+
+    def addItem(self, source):
+        from gui_language import tr
+        super().addItem(tr(source), source)
+
+    def addItems(self, sources):
+        for source in sources:
+            self.addItem(source)
+
+    def select_source(self, source):
+        index = self.findData(source)
+        if index >= 0:
+            self.setCurrentIndex(index)
+
+    def refresh_language(self):
+        from gui_language import tr
+        blocked = self.blockSignals(True)
+        try:
+            for index in range(self.count()):
+                self.setItemText(index, tr(self.itemData(index)))
+        finally:
+            self.blockSignals(blocked)
+
+
 class ConfigSpinBox(QSpinBox):
     def wheelEvent(self, event):
         scroll_editor_wheel(self, event)

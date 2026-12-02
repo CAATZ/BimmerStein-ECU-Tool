@@ -4,7 +4,7 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
-from PyQt5.QtWidgets import QApplication, QFileDialog, QMessageBox
+from PyQt5.QtWidgets import QApplication, QFileDialog, QInputDialog, QMessageBox
 
 import ms42_ms43_config as config
 import ms42_ms43_diagnostics as diagnostics
@@ -174,6 +174,121 @@ def test_live_config_keeps_unedited_settings_from_fresh_read(window, worker_runn
     ecu.read_tune = lambda **_: writes[0]
     window._ms42_ms43_config_write()
     assert len(writes) == 1 and not window.btn_config_write_ecu.isEnabled()
+
+
+@pytest.mark.parametrize("family,edit,backup,keep,answer", [
+    ("MS42", "program", True, True, QMessageBox.Yes),
+    ("MS43", "program", True, False, QMessageBox.Yes),
+    ("MS42", "program", False, False, QMessageBox.Yes),
+    ("MS43", "tune", True, False, QMessageBox.Yes),
+    ("MS42", "tune", False, True, QMessageBox.Yes),
+    ("MS43", "program", True, True, QMessageBox.No),
+    ("MS43", "program already matches", True, False, QMessageBox.Yes),
+])
+def test_live_config_reviews_actual_changes_and_archives_the_selected_files(
+        window, worker_runner, monkeypatch, family, edit, backup, keep, answer):
+    from ms42_ms43_config_patches import apply_config, read_config
+    from tests.test_ms42_ms43 import make_write
+    from tests.test_ms42_ms43_config_patches import patch_image
+
+    ecu, _, events = make_write(family)
+    fan, program = "Electrical cooling fan", "Calibration checksum bypass"
+    original = apply_config(patch_image(family), {fan: "Not fitted"})
+    window._ds2 = ecu
+    window._on_connected(images.image_identity(original))
+    window._ms42_ms43_config_values(read_config(original))
+    window._ms42_ms43_config_combos[fan].setCurrentText("Fitted")
+    if edit != "tune":
+        window._ms42_ms43_config_combos[program].setCurrentText("Enabled")
+    if edit == "program already matches":
+        original = apply_config(original, {program: "Enabled"})
+    mode = "full" if edit == "program" else "tune"
+    expected = original if mode == "full" else images.extract_calibration(original)
+    changes = {fan: "Fitted"}
+    if mode == "full":
+        changes[program] = "Enabled"
+    edited = apply_config(expected, changes)
+    reads, reviews = [], []
+    ecu._identity_fields = lambda: images.image_identity(original)
+    ecu.read_full = lambda **kwargs: reads.append("full") or original
+    ecu.read_tune = lambda **kwargs: reads.append("tune") or images.extract_calibration(original)
+    window.chk_force_slow_ds2.setChecked(True)
+    window.chk_correct_cksum.setChecked(False)
+    window.chk_verify.setChecked(False)
+    window.chk_config_backup.setChecked(backup)
+    window.chk_config_keep.setChecked(keep)
+    assert window.chk_backup_before_write.isChecked() == backup
+    monkeypatch.setattr(QInputDialog, "getText", lambda *args, **kwargs: ("edited.bin", True))
+    monkeypatch.setattr(window, "_prewrite_battery_notice", lambda: "12.8 V")
+    monkeypatch.setattr(window, "_show_flash_complete", lambda *args: None)
+    monkeypatch.setattr(QMessageBox, "critical", lambda _, title, text: pytest.fail(f"{title}: {text}"))
+
+    def confirm(title, text, image, filename, **kwargs):
+        assert image == edited
+        assert not events, "No ECU programming should begin before accepting the review"
+        reviews.append(text)
+        return answer
+
+    monkeypatch.setattr(window, "_confirm_edited_write", confirm)
+    window._on_config_write_ecu()
+    assert len(reviews) == 1
+    review = reviews[0]
+    assert f"{fan}: Not fitted → Fitted (tune write)" in review
+    assert (f"{program}: Disabled → Enabled (full write)" in review) == (mode == "full")
+    assert ("program and calibration" if mode == "full" else "calibration only") in review.lower()
+    assert f"Back up original ECU image: {'On (512 KiB)' if backup else 'Off'}" in review
+    assert f"Edited copy: {'Saved in Bins/Configured' if keep else 'Off'}" in review
+    expected_reads = ["tune" if edit == "tune" else "full"]
+    if edit == "tune" and backup and answer == QMessageBox.Yes:
+        expected_reads.append("full")
+    assert reads == expected_reads
+    assert bool(events) == (answer == QMessageBox.Yes)
+    entries = window._backup_mgr.entries
+    copies = [e for e in entries if e.source == "ECU Config"]
+    backups = [e for e in entries if e.source.startswith("Before ")]
+    assert len(copies) == int(keep)
+    assert len(backups) == int(backup and answer == QMessageBox.Yes)
+    assert len(entries) == len(copies) + len(backups)
+    for entry in copies:
+        assert window._backup_mgr.read_data(entry.filename, entry.sha256) == edited
+    for entry in backups:
+        assert "diagnostic DS2" in entry.source
+        assert window._backup_mgr.read_data(entry.filename, entry.sha256) == original
+
+
+@pytest.mark.parametrize("change", ["connection", "intervening write"])
+def test_live_config_rejects_stale_capture_after_modal_review(window, worker_runner, monkeypatch, change):
+    from ms42_ms43_config_patches import read_config
+    from tests.test_ms42_ms43_config_patches import patch_image
+
+    ecu = connect(window, "MS43")
+    ecu.transport._ser = SimpleNamespace()
+    ecu.last_write = None
+    original = patch_image("MS43")
+    window._ms42_ms43_config_values(read_config(original))
+    window._ms42_ms43_config_combos["Calibration checksum bypass"].setCurrentText("Enabled")
+    window.chk_force_slow_ds2.setChecked(True)
+    window.chk_config_keep.setChecked(False)
+    window.chk_config_backup.setChecked(True)
+    window.chk_correct_cksum.setChecked(False)
+    ecu.read_full = lambda **kwargs: original
+    ecu.write_full = lambda *args, **kwargs: pytest.fail("A stale configuration reached the writer")
+    monkeypatch.setattr(window, "_prewrite_battery_notice", lambda: "12.8 V")
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: None)
+    reviews = []
+
+    def confirm(title, text, *args, **kwargs):
+        reviews.append(text)
+        if change == "connection":
+            ecu.transport._ser = SimpleNamespace()
+        else:
+            ecu.last_write = SimpleNamespace(completed=True)
+        return QMessageBox.Yes
+
+    monkeypatch.setattr(window, "_confirm_edited_write", confirm)
+    window._on_config_write_ecu()
+    assert len(reviews) == 1
+    assert not window._backup_mgr.entries
 
 
 @pytest.mark.parametrize("family", ["MS42", "MS43"])
@@ -470,7 +585,10 @@ def test_cancelled_dtc_clear_keeps_previous_results(window, worker_runner, monke
     stored = diagnostics.decode_fault_record(record(), "MS43")
     window._fault_memories = {"stored": [stored], "shadow": []}
     window._show_dtc_memory()
-    monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.No)
+    def decline(_parent, _title, message, *_):
+        assert "stored and shadow" in message and "read back" in message
+        return QMessageBox.No
+    monkeypatch.setattr(QMessageBox, "question", decline)
     window._on_clear_dtc()
     assert worker_runner.results == []
     assert window._dtcs == [stored] and window.dtc_table.rowCount() == 1
@@ -519,6 +637,30 @@ def test_live_start_capture_and_stop_uses_real_family_poller(window, qtbot, monk
     assert window.live_view.series["Engine Speed"]["values"][-1] == 800
     voltage_name = "Battery Voltage (after main relay)" if family == "MS43" else "Battery Voltage"
     assert window.live_view.specs[voltage_name]["maximum"] == 20
+
+
+def test_imported_live_gauges_resolve_same_name_by_capture_id(window, tmp_path):
+    from copy import deepcopy
+    from xml.etree import ElementTree
+    from tests.test_ms42_ms43_live import imported_definition
+
+    path = imported_definition(tmp_path)
+    xml = ElementTree.parse(path)
+    parameters = xml.find(".//ecuparams")
+    parameters[0].find("./conversions/conversion").attrib.update(gauge_min="-10", gauge_max="10", gauge_step="2")
+    second = deepcopy(parameters[0])
+    second.set("id", "OTHER")
+    second.find("./conversions/conversion").attrib.update(gauge_min="0", gauge_max="50", gauge_step="5")
+    parameters.append(second)
+    xml.write(path)
+    connect(window, "MS43")
+    window._live_definition_path = path
+    window._live_definition_key = "test-import"
+    window._refresh_live_channels(force=True)
+    assert window.live_view.specs == {
+        "Test (TEST)": {"kind": "dial", "minimum": -10, "maximum": 10, "step": 2},
+        "Test (OTHER)": {"kind": "dial", "minimum": 0, "maximum": 50, "step": 5},
+    }
 
 
 def test_family_logger_menu_remains_accurate_after_reset(window):

@@ -52,7 +52,7 @@
   <state name="Switch - Pin 80 (MS41.0 FD51.1)" data="01" />
   <state name="Switch - Pin 81 (MS41.0 FD51.0)" data="02" />
   <state name="Switch - Pin 82 (MS41.0 FD50.7)" data="04" />
-  <description>Arms the standalone Ignition Cut V20 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
+  <description>Arms the standalone Ignition Cut V23 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
 </table>
 
 <table type="2D" name="Ignition Cut - RPM Limit" category="Ignition Cut" storagetype="uint8" sizey="1" storageaddress="0x3011">
@@ -70,7 +70,7 @@
 <table type="2D" name="Ignition Cut - Fixed Injector Pulse Width" category="Ignition Cut" storagetype="uint16" endian="little" sizey="1" storageaddress="0x3013">
   <scaling units="ms (-0.00534 = stock)" expression="((x+1)%65536)*.00534-.00534" to_byte="if(x==-0.00534,65535,x/.00534)" format="0.00000" fineincrement="0.00534" coarseincrement="0.1" />
   <table type="Static Y Axis" name="Pulse Width While Spark Is Cut" sizey="1"><data>ms</data></table>
-  <description>Standalone limiter only. Overrides base injector pulse width before native latency and cylinder correction while its spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling if the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. Launch ignition mode has its own fixed-IPW setting.</description>
+  <description>Standalone limiter only. Overrides base injector pulse width before native latency and cylinder correction while its spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling during crank reacquisition, cam fallback, or when the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. Launch ignition mode has its own fixed-IPW setting.</description>
 </table>
 
 <table type="Switch" name="LC - Switch / Mode" category="Launch Control" sizey="1" storageaddress="0x3020">
@@ -84,8 +84,8 @@
 
 <table type="Switch" name="LC - Cut Type" category="Launch Control" sizey="1" storageaddress="0x3021">
   <state name="Fuel cut (stock injector limiter)" data="00" />
-  <state name="Ignition cut (shared V20 engine)" data="01" />
-  <description>Fuel mode uses the native staged limiter with independent soft and hard RPM thresholds. Ignition mode owns a separate request to the installed Ignition Cut V20 engine; the standalone Ignition Cut switch may remain off.</description>
+  <state name="Ignition cut (shared V23 engine)" data="01" />
+  <description>Fuel mode uses the native staged limiter with independent soft and hard RPM thresholds. Ignition mode owns a separate request to the installed Ignition Cut V23 engine; the standalone Ignition Cut switch may remain off.</description>
 </table>
 
 <table type="Switch" name="LC - Clutch Polarity" category="Launch Control" sizey="1" storageaddress="0x3022">
@@ -127,7 +127,7 @@
 <table type="2D" name="LC - Ignition Fixed Injector Pulse Width" category="Launch Control" storagetype="uint16" endian="little" sizey="1" storageaddress="0x3029">
   <scaling units="ms (-0.00534 = stock)" expression="((x+1)%65536)*.00534-.00534" to_byte="if(x==-0.00534,65535,x/.00534)" format="0.00000" fineincrement="0.00534" coarseincrement="0.1" />
   <table type="Static Y Axis" name="Pulse Width During Launch Spark Cut" sizey="1"><data>ms</data></table>
-  <description>Launch ignition mode only. Overrides base injector pulse width before native latency and cylinder correction while the launch spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling if the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. This value wins if both spark-cut requests are active. Fuel mode ignores it.</description>
+  <description>Launch ignition mode only. Overrides base injector pulse width before native latency and cylinder correction while the launch spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling during crank reacquisition, cam fallback, or when the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. This value wins if both spark-cut requests are active. Fuel mode ignores it.</description>
 </table>
 
 <table type="2D" name="LC - Arm Speed" category="Launch Control" storagetype="uint8" sizey="1" storageaddress="0x3024">
@@ -206,7 +206,7 @@
   <state name="Switch - Pin 80 (MS41.0 FD51.1)" data="01" />
   <state name="Switch - Pin 81 (MS41.0 FD51.0)" data="02" />
   <state name="Switch - Pin 82 (MS41.0 FD50.7)" data="04" />
-  <description>Arms the standalone Ignition Cut V20 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
+  <description>Arms the standalone Ignition Cut V23 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
 </table>
 
 <table type="2D" name="Ignition Cut - RPM Limit" category="Ignition Cut" storagetype="uint8" sizey="1" storageaddress="0x17011">
@@ -224,7 +224,7 @@
 <table type="2D" name="Ignition Cut - Fixed Injector Pulse Width" category="Ignition Cut" storagetype="uint16" endian="little" sizey="1" storageaddress="0x17013">
   <scaling units="ms (-0.00534 = stock)" expression="((x+1)%65536)*.00534-.00534" to_byte="if(x==-0.00534,65535,x/.00534)" format="0.00000" fineincrement="0.00534" coarseincrement="0.1" />
   <table type="Static Y Axis" name="Pulse Width While Spark Is Cut" sizey="1"><data>ms</data></table>
-  <description>Standalone limiter only. Overrides base injector pulse width before native latency and cylinder correction while its spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling if the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. Launch ignition mode has its own fixed-IPW setting.</description>
+  <description>Standalone limiter only. Overrides base injector pulse width before native latency and cylinder correction while its spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling during crank reacquisition, cam fallback, or when the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. Launch ignition mode has its own fixed-IPW setting.</description>
 </table>
 
 <table type="Switch" name="LC - Switch / Mode" category="Launch Control" sizey="1" storageaddress="0x17020">
@@ -238,8 +238,8 @@
 
 <table type="Switch" name="LC - Cut Type" category="Launch Control" sizey="1" storageaddress="0x17021">
   <state name="Fuel cut (stock injector limiter)" data="00" />
-  <state name="Ignition cut (shared V20 engine)" data="01" />
-  <description>Fuel mode uses the native staged limiter with independent soft and hard RPM thresholds. Ignition mode owns a separate request to the installed Ignition Cut V20 engine; the standalone Ignition Cut switch may remain off.</description>
+  <state name="Ignition cut (shared V23 engine)" data="01" />
+  <description>Fuel mode uses the native staged limiter with independent soft and hard RPM thresholds. Ignition mode owns a separate request to the installed Ignition Cut V23 engine; the standalone Ignition Cut switch may remain off.</description>
 </table>
 
 <table type="Switch" name="LC - Clutch Polarity" category="Launch Control" sizey="1" storageaddress="0x17022">
@@ -281,7 +281,7 @@
 <table type="2D" name="LC - Ignition Fixed Injector Pulse Width" category="Launch Control" storagetype="uint16" endian="little" sizey="1" storageaddress="0x17029">
   <scaling units="ms (-0.00534 = stock)" expression="((x+1)%65536)*.00534-.00534" to_byte="if(x==-0.00534,65535,x/.00534)" format="0.00000" fineincrement="0.00534" coarseincrement="0.1" />
   <table type="Static Y Axis" name="Pulse Width During Launch Spark Cut" sizey="1"><data>ms</data></table>
-  <description>Launch ignition mode only. Overrides base injector pulse width before native latency and cylinder correction while the launch spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling if the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. This value wins if both spark-cut requests are active. Fuel mode ignores it.</description>
+  <description>Launch ignition mode only. Overrides base injector pulse width before native latency and cylinder correction while the launch spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling during crank reacquisition, cam fallback, or when the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. This value wins if both spark-cut requests are active. Fuel mode ignores it.</description>
 </table>
 
 <table type="2D" name="LC - Arm Speed" category="Launch Control" storagetype="uint8" sizey="1" storageaddress="0x17024">
@@ -360,7 +360,7 @@
   <state name="Switch - Pin 80 (MS41.0 FD51.1)" data="01" />
   <state name="Switch - Pin 81 (MS41.0 FD51.0)" data="02" />
   <state name="Switch - Pin 82 (MS41.0 FD50.7)" data="04" />
-  <description>Arms the standalone Ignition Cut V20 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
+  <description>Arms the standalone Ignition Cut V23 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
 </table>
 
 <table type="2D" name="Ignition Cut - RPM Limit" category="Ignition Cut" storagetype="uint8" sizey="1" storageaddress="0x3011">
@@ -378,7 +378,7 @@
 <table type="2D" name="Ignition Cut - Fixed Injector Pulse Width" category="Ignition Cut" storagetype="uint16" endian="little" sizey="1" storageaddress="0x3013">
   <scaling units="ms (-0.00534 = stock)" expression="((x+1)%65536)*.00534-.00534" to_byte="if(x==-0.00534,65535,x/.00534)" format="0.00000" fineincrement="0.00534" coarseincrement="0.1" />
   <table type="Static Y Axis" name="Pulse Width While Spark Is Cut" sizey="1"><data>ms</data></table>
-  <description>Standalone limiter only. Overrides base injector pulse width before native latency and cylinder correction while its spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling if the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. Launch ignition mode has its own fixed-IPW setting.</description>
+  <description>Standalone limiter only. Overrides base injector pulse width before native latency and cylinder correction while its spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling during crank reacquisition, cam fallback, or when the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. Launch ignition mode has its own fixed-IPW setting.</description>
 </table>
 
 <table type="Switch" name="LC - Switch / Mode" category="Launch Control" sizey="1" storageaddress="0x3020">
@@ -392,8 +392,8 @@
 
 <table type="Switch" name="LC - Cut Type" category="Launch Control" sizey="1" storageaddress="0x3021">
   <state name="Fuel cut (stock injector limiter)" data="00" />
-  <state name="Ignition cut (shared V20 engine)" data="01" />
-  <description>Fuel mode uses the native staged limiter with independent soft and hard RPM thresholds. Ignition mode owns a separate request to the installed Ignition Cut V20 engine; the standalone Ignition Cut switch may remain off.</description>
+  <state name="Ignition cut (shared V23 engine)" data="01" />
+  <description>Fuel mode uses the native staged limiter with independent soft and hard RPM thresholds. Ignition mode owns a separate request to the installed Ignition Cut V23 engine; the standalone Ignition Cut switch may remain off.</description>
 </table>
 
 <table type="Switch" name="LC - Clutch Polarity" category="Launch Control" sizey="1" storageaddress="0x3022">
@@ -435,7 +435,7 @@
 <table type="2D" name="LC - Ignition Fixed Injector Pulse Width" category="Launch Control" storagetype="uint16" endian="little" sizey="1" storageaddress="0x3029">
   <scaling units="ms (-0.00534 = stock)" expression="((x+1)%65536)*.00534-.00534" to_byte="if(x==-0.00534,65535,x/.00534)" format="0.00000" fineincrement="0.00534" coarseincrement="0.1" />
   <table type="Static Y Axis" name="Pulse Width During Launch Spark Cut" sizey="1"><data>ms</data></table>
-  <description>Launch ignition mode only. Overrides base injector pulse width before native latency and cylinder correction while the launch spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling if the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. This value wins if both spark-cut requests are active. Fuel mode ignores it.</description>
+  <description>Launch ignition mode only. Overrides base injector pulse width before native latency and cylinder correction while the launch spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling during crank reacquisition, cam fallback, or when the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. This value wins if both spark-cut requests are active. Fuel mode ignores it.</description>
 </table>
 
 <table type="2D" name="LC - Arm Speed" category="Launch Control" storagetype="uint8" sizey="1" storageaddress="0x3024">
@@ -514,7 +514,7 @@
   <state name="Switch - Pin 80 (MS41.0 FD51.1)" data="01" />
   <state name="Switch - Pin 81 (MS41.0 FD51.0)" data="02" />
   <state name="Switch - Pin 82 (MS41.0 FD50.7)" data="04" />
-  <description>Arms the standalone Ignition Cut V20 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
+  <description>Arms the standalone Ignition Cut V23 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
 </table>
 
 <table type="2D" name="Ignition Cut - RPM Limit" category="Ignition Cut" storagetype="uint8" sizey="1" storageaddress="0x17011">
@@ -532,7 +532,7 @@
 <table type="2D" name="Ignition Cut - Fixed Injector Pulse Width" category="Ignition Cut" storagetype="uint16" endian="little" sizey="1" storageaddress="0x17013">
   <scaling units="ms (-0.00534 = stock)" expression="((x+1)%65536)*.00534-.00534" to_byte="if(x==-0.00534,65535,x/.00534)" format="0.00000" fineincrement="0.00534" coarseincrement="0.1" />
   <table type="Static Y Axis" name="Pulse Width While Spark Is Cut" sizey="1"><data>ms</data></table>
-  <description>Standalone limiter only. Overrides base injector pulse width before native latency and cylinder correction while its spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling if the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. Launch ignition mode has its own fixed-IPW setting.</description>
+  <description>Standalone limiter only. Overrides base injector pulse width before native latency and cylinder correction while its spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling during crank reacquisition, cam fallback, or when the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. Launch ignition mode has its own fixed-IPW setting.</description>
 </table>
 
 <table type="Switch" name="LC - Switch / Mode" category="Launch Control" sizey="1" storageaddress="0x17020">
@@ -546,8 +546,8 @@
 
 <table type="Switch" name="LC - Cut Type" category="Launch Control" sizey="1" storageaddress="0x17021">
   <state name="Fuel cut (stock injector limiter)" data="00" />
-  <state name="Ignition cut (shared V20 engine)" data="01" />
-  <description>Fuel mode uses the native staged limiter with independent soft and hard RPM thresholds. Ignition mode owns a separate request to the installed Ignition Cut V20 engine; the standalone Ignition Cut switch may remain off.</description>
+  <state name="Ignition cut (shared V23 engine)" data="01" />
+  <description>Fuel mode uses the native staged limiter with independent soft and hard RPM thresholds. Ignition mode owns a separate request to the installed Ignition Cut V23 engine; the standalone Ignition Cut switch may remain off.</description>
 </table>
 
 <table type="Switch" name="LC - Clutch Polarity" category="Launch Control" sizey="1" storageaddress="0x17022">
@@ -589,7 +589,7 @@
 <table type="2D" name="LC - Ignition Fixed Injector Pulse Width" category="Launch Control" storagetype="uint16" endian="little" sizey="1" storageaddress="0x17029">
   <scaling units="ms (-0.00534 = stock)" expression="((x+1)%65536)*.00534-.00534" to_byte="if(x==-0.00534,65535,x/.00534)" format="0.00000" fineincrement="0.00534" coarseincrement="0.1" />
   <table type="Static Y Axis" name="Pulse Width During Launch Spark Cut" sizey="1"><data>ms</data></table>
-  <description>Launch ignition mode only. Overrides base injector pulse width before native latency and cylinder correction while the launch spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling if the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. This value wins if both spark-cut requests are active. Fuel mode ignores it.</description>
+  <description>Launch ignition mode only. Overrides base injector pulse width before native latency and cylinder correction while the launch spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling during crank reacquisition, cam fallback, or when the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. This value wins if both spark-cut requests are active. Fuel mode ignores it.</description>
 </table>
 
 <table type="2D" name="LC - Arm Speed" category="Launch Control" storagetype="uint8" sizey="1" storageaddress="0x17024">
@@ -668,7 +668,7 @@
   <state name="Switch - Pin 80 (SIR fd60.9)" data="01" />
   <state name="Switch - Pin 81 (SIR fd60.8)" data="02" />
   <state name="Switch - Pin 82 (SIR fd60.7)" data="04" />
-  <description>Arms the standalone Ignition Cut V20 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
+  <description>Arms the standalone Ignition Cut V23 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
 </table>
 
 <table type="2D" name="Ignition Cut - RPM Limit" category="Ignition Cut" storagetype="uint8" sizey="1" storageaddress="0x3701">
@@ -686,7 +686,7 @@
 <table type="2D" name="Ignition Cut - Fixed Injector Pulse Width" category="Ignition Cut" storagetype="uint16" endian="little" sizey="1" storageaddress="0x3703">
   <scaling units="ms (-0.00534 = stock)" expression="((x+1)%65536)*.00534-.00534" to_byte="if(x==-0.00534,65535,x/.00534)" format="0.00000" fineincrement="0.00534" coarseincrement="0.1" />
   <table type="Static Y Axis" name="Pulse Width While Spark Is Cut" sizey="1"><data>ms</data></table>
-  <description>Standalone limiter only. Overrides base injector pulse width before native latency and cylinder correction while its spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling if the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. Launch ignition mode has its own fixed-IPW setting.</description>
+  <description>Standalone limiter only. Overrides base injector pulse width before native latency and cylinder correction while its spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling during crank reacquisition, cam fallback, or when the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. Launch ignition mode has its own fixed-IPW setting.</description>
 </table>
 
 <table type="Switch" name="LC - Switch / Mode" category="Launch Control" sizey="1" storageaddress="0x3710">
@@ -700,8 +700,8 @@
 
 <table type="Switch" name="LC - Cut Type" category="Launch Control" sizey="1" storageaddress="0x3711">
   <state name="Fuel cut (stock injector limiter)" data="00" />
-  <state name="Ignition cut (shared V20 engine)" data="01" />
-  <description>Fuel mode uses the native staged limiter with independent soft and hard RPM thresholds. Ignition mode owns a separate request to the installed Ignition Cut V20 engine; the standalone Ignition Cut switch may remain off.</description>
+  <state name="Ignition cut (shared V23 engine)" data="01" />
+  <description>Fuel mode uses the native staged limiter with independent soft and hard RPM thresholds. Ignition mode owns a separate request to the installed Ignition Cut V23 engine; the standalone Ignition Cut switch may remain off.</description>
 </table>
 
 <table type="Switch" name="LC - Clutch Polarity" category="Launch Control" sizey="1" storageaddress="0x3712">
@@ -743,7 +743,7 @@
 <table type="2D" name="LC - Ignition Fixed Injector Pulse Width" category="Launch Control" storagetype="uint16" endian="little" sizey="1" storageaddress="0x3719">
   <scaling units="ms (-0.00534 = stock)" expression="((x+1)%65536)*.00534-.00534" to_byte="if(x==-0.00534,65535,x/.00534)" format="0.00000" fineincrement="0.00534" coarseincrement="0.1" />
   <table type="Static Y Axis" name="Pulse Width During Launch Spark Cut" sizey="1"><data>ms</data></table>
-  <description>Launch ignition mode only. Overrides base injector pulse width before native latency and cylinder correction while the launch spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling if the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. This value wins if both spark-cut requests are active. Fuel mode ignores it.</description>
+  <description>Launch ignition mode only. Overrides base injector pulse width before native latency and cylinder correction while the launch spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling during crank reacquisition, cam fallback, or when the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. This value wins if both spark-cut requests are active. Fuel mode ignores it.</description>
 </table>
 
 <table type="2D" name="LC - Arm Speed" category="Launch Control" storagetype="uint8" sizey="1" storageaddress="0x3714">
@@ -822,7 +822,7 @@
   <state name="Switch - Pin 80 (SIR fd60.9)" data="01" />
   <state name="Switch - Pin 81 (SIR fd60.8)" data="02" />
   <state name="Switch - Pin 82 (SIR fd60.7)" data="04" />
-  <description>Arms the standalone Ignition Cut V20 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
+  <description>Arms the standalone Ignition Cut V23 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
 </table>
 
 <table type="2D" name="Ignition Cut - RPM Limit" category="Ignition Cut" storagetype="uint8" sizey="1" storageaddress="0x17701">
@@ -840,7 +840,7 @@
 <table type="2D" name="Ignition Cut - Fixed Injector Pulse Width" category="Ignition Cut" storagetype="uint16" endian="little" sizey="1" storageaddress="0x17703">
   <scaling units="ms (-0.00534 = stock)" expression="((x+1)%65536)*.00534-.00534" to_byte="if(x==-0.00534,65535,x/.00534)" format="0.00000" fineincrement="0.00534" coarseincrement="0.1" />
   <table type="Static Y Axis" name="Pulse Width While Spark Is Cut" sizey="1"><data>ms</data></table>
-  <description>Standalone limiter only. Overrides base injector pulse width before native latency and cylinder correction while its spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling if the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. Launch ignition mode has its own fixed-IPW setting.</description>
+  <description>Standalone limiter only. Overrides base injector pulse width before native latency and cylinder correction while its spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling during crank reacquisition, cam fallback, or when the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. Launch ignition mode has its own fixed-IPW setting.</description>
 </table>
 
 <table type="Switch" name="LC - Switch / Mode" category="Launch Control" sizey="1" storageaddress="0x17710">
@@ -854,8 +854,8 @@
 
 <table type="Switch" name="LC - Cut Type" category="Launch Control" sizey="1" storageaddress="0x17711">
   <state name="Fuel cut (stock injector limiter)" data="00" />
-  <state name="Ignition cut (shared V20 engine)" data="01" />
-  <description>Fuel mode uses the native staged limiter with independent soft and hard RPM thresholds. Ignition mode owns a separate request to the installed Ignition Cut V20 engine; the standalone Ignition Cut switch may remain off.</description>
+  <state name="Ignition cut (shared V23 engine)" data="01" />
+  <description>Fuel mode uses the native staged limiter with independent soft and hard RPM thresholds. Ignition mode owns a separate request to the installed Ignition Cut V23 engine; the standalone Ignition Cut switch may remain off.</description>
 </table>
 
 <table type="Switch" name="LC - Clutch Polarity" category="Launch Control" sizey="1" storageaddress="0x17712">
@@ -897,7 +897,7 @@
 <table type="2D" name="LC - Ignition Fixed Injector Pulse Width" category="Launch Control" storagetype="uint16" endian="little" sizey="1" storageaddress="0x17719">
   <scaling units="ms (-0.00534 = stock)" expression="((x+1)%65536)*.00534-.00534" to_byte="if(x==-0.00534,65535,x/.00534)" format="0.00000" fineincrement="0.00534" coarseincrement="0.1" />
   <table type="Static Y Axis" name="Pulse Width During Launch Spark Cut" sizey="1"><data>ms</data></table>
-  <description>Launch ignition mode only. Overrides base injector pulse width before native latency and cylinder correction while the launch spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling if the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. This value wins if both spark-cut requests are active. Fuel mode ignores it.</description>
+  <description>Launch ignition mode only. Overrides base injector pulse width before native latency and cylinder correction while the launch spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling during crank reacquisition, cam fallback, or when the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. This value wins if both spark-cut requests are active. Fuel mode ignores it.</description>
 </table>
 
 <table type="2D" name="LC - Arm Speed" category="Launch Control" storagetype="uint8" sizey="1" storageaddress="0x17714">
@@ -976,7 +976,7 @@
   <state name="Switch - Pin 80 (SIR fd60.9)" data="01" />
   <state name="Switch - Pin 81 (SIR fd60.8)" data="02" />
   <state name="Switch - Pin 82 (SIR fd60.7)" data="04" />
-  <description>Arms the standalone Ignition Cut V20 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
+  <description>Arms the standalone Ignition Cut V23 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
 </table>
 
 <table type="2D" name="Ignition Cut - RPM Limit" category="Ignition Cut" storagetype="uint8" sizey="1" storageaddress="0x3701">
@@ -994,7 +994,7 @@
 <table type="2D" name="Ignition Cut - Fixed Injector Pulse Width" category="Ignition Cut" storagetype="uint16" endian="little" sizey="1" storageaddress="0x3703">
   <scaling units="ms (-0.00534 = stock)" expression="((x+1)%65536)*.00534-.00534" to_byte="if(x==-0.00534,65535,x/.00534)" format="0.00000" fineincrement="0.00534" coarseincrement="0.1" />
   <table type="Static Y Axis" name="Pulse Width While Spark Is Cut" sizey="1"><data>ms</data></table>
-  <description>Standalone limiter only. Overrides base injector pulse width before native latency and cylinder correction while its spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling if the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. Launch ignition mode has its own fixed-IPW setting.</description>
+  <description>Standalone limiter only. Overrides base injector pulse width before native latency and cylinder correction while its spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling during crank reacquisition, cam fallback, or when the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. Launch ignition mode has its own fixed-IPW setting.</description>
 </table>
 
 <table type="Switch" name="LC - Switch / Mode" category="Launch Control" sizey="1" storageaddress="0x3710">
@@ -1008,8 +1008,8 @@
 
 <table type="Switch" name="LC - Cut Type" category="Launch Control" sizey="1" storageaddress="0x3711">
   <state name="Fuel cut (stock injector limiter)" data="00" />
-  <state name="Ignition cut (shared V20 engine)" data="01" />
-  <description>Fuel mode uses the native staged limiter with independent soft and hard RPM thresholds. Ignition mode owns a separate request to the installed Ignition Cut V20 engine; the standalone Ignition Cut switch may remain off.</description>
+  <state name="Ignition cut (shared V23 engine)" data="01" />
+  <description>Fuel mode uses the native staged limiter with independent soft and hard RPM thresholds. Ignition mode owns a separate request to the installed Ignition Cut V23 engine; the standalone Ignition Cut switch may remain off.</description>
 </table>
 
 <table type="Switch" name="LC - Clutch Polarity" category="Launch Control" sizey="1" storageaddress="0x3712">
@@ -1051,7 +1051,7 @@
 <table type="2D" name="LC - Ignition Fixed Injector Pulse Width" category="Launch Control" storagetype="uint16" endian="little" sizey="1" storageaddress="0x3719">
   <scaling units="ms (-0.00534 = stock)" expression="((x+1)%65536)*.00534-.00534" to_byte="if(x==-0.00534,65535,x/.00534)" format="0.00000" fineincrement="0.00534" coarseincrement="0.1" />
   <table type="Static Y Axis" name="Pulse Width During Launch Spark Cut" sizey="1"><data>ms</data></table>
-  <description>Launch ignition mode only. Overrides base injector pulse width before native latency and cylinder correction while the launch spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling if the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. This value wins if both spark-cut requests are active. Fuel mode ignores it.</description>
+  <description>Launch ignition mode only. Overrides base injector pulse width before native latency and cylinder correction while the launch spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling during crank reacquisition, cam fallback, or when the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. This value wins if both spark-cut requests are active. Fuel mode ignores it.</description>
 </table>
 
 <table type="2D" name="LC - Arm Speed" category="Launch Control" storagetype="uint8" sizey="1" storageaddress="0x3714">
@@ -1130,7 +1130,7 @@
   <state name="Switch - Pin 80 (SIR fd60.9)" data="01" />
   <state name="Switch - Pin 81 (SIR fd60.8)" data="02" />
   <state name="Switch - Pin 82 (SIR fd60.7)" data="04" />
-  <description>Arms the standalone Ignition Cut V20 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
+  <description>Arms the standalone Ignition Cut V23 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
 </table>
 
 <table type="2D" name="Ignition Cut - RPM Limit" category="Ignition Cut" storagetype="uint8" sizey="1" storageaddress="0x17701">
@@ -1148,7 +1148,7 @@
 <table type="2D" name="Ignition Cut - Fixed Injector Pulse Width" category="Ignition Cut" storagetype="uint16" endian="little" sizey="1" storageaddress="0x17703">
   <scaling units="ms (-0.00534 = stock)" expression="((x+1)%65536)*.00534-.00534" to_byte="if(x==-0.00534,65535,x/.00534)" format="0.00000" fineincrement="0.00534" coarseincrement="0.1" />
   <table type="Static Y Axis" name="Pulse Width While Spark Is Cut" sizey="1"><data>ms</data></table>
-  <description>Standalone limiter only. Overrides base injector pulse width before native latency and cylinder correction while its spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling if the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. Launch ignition mode has its own fixed-IPW setting.</description>
+  <description>Standalone limiter only. Overrides base injector pulse width before native latency and cylinder correction while its spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling during crank reacquisition, cam fallback, or when the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. Launch ignition mode has its own fixed-IPW setting.</description>
 </table>
 
 <table type="Switch" name="LC - Switch / Mode" category="Launch Control" sizey="1" storageaddress="0x17710">
@@ -1162,8 +1162,8 @@
 
 <table type="Switch" name="LC - Cut Type" category="Launch Control" sizey="1" storageaddress="0x17711">
   <state name="Fuel cut (stock injector limiter)" data="00" />
-  <state name="Ignition cut (shared V20 engine)" data="01" />
-  <description>Fuel mode uses the native staged limiter with independent soft and hard RPM thresholds. Ignition mode owns a separate request to the installed Ignition Cut V20 engine; the standalone Ignition Cut switch may remain off.</description>
+  <state name="Ignition cut (shared V23 engine)" data="01" />
+  <description>Fuel mode uses the native staged limiter with independent soft and hard RPM thresholds. Ignition mode owns a separate request to the installed Ignition Cut V23 engine; the standalone Ignition Cut switch may remain off.</description>
 </table>
 
 <table type="Switch" name="LC - Clutch Polarity" category="Launch Control" sizey="1" storageaddress="0x17712">
@@ -1205,7 +1205,7 @@
 <table type="2D" name="LC - Ignition Fixed Injector Pulse Width" category="Launch Control" storagetype="uint16" endian="little" sizey="1" storageaddress="0x17719">
   <scaling units="ms (-0.00534 = stock)" expression="((x+1)%65536)*.00534-.00534" to_byte="if(x==-0.00534,65535,x/.00534)" format="0.00000" fineincrement="0.00534" coarseincrement="0.1" />
   <table type="Static Y Axis" name="Pulse Width During Launch Spark Cut" sizey="1"><data>ms</data></table>
-  <description>Launch ignition mode only. Overrides base injector pulse width before native latency and cylinder correction while the launch spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling if the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. This value wins if both spark-cut requests are active. Fuel mode ignores it.</description>
+  <description>Launch ignition mode only. Overrides base injector pulse width before native latency and cylinder correction while the launch spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling during crank reacquisition, cam fallback, or when the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. This value wins if both spark-cut requests are active. Fuel mode ignores it.</description>
 </table>
 
 <table type="2D" name="LC - Arm Speed" category="Launch Control" storagetype="uint8" sizey="1" storageaddress="0x17714">
@@ -1284,7 +1284,7 @@
   <state name="Switch - Pin 80 (SIR fd60.9)" data="01" />
   <state name="Switch - Pin 81 (SIR fd60.8)" data="02" />
   <state name="Switch - Pin 82 (SIR fd60.7)" data="04" />
-  <description>Arms the standalone Ignition Cut V20 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
+  <description>Arms the standalone Ignition Cut V23 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
 </table>
 
 <table type="2D" name="Ignition Cut - RPM Limit" category="Ignition Cut" storagetype="uint8" sizey="1" storageaddress="0x2A66">
@@ -1302,7 +1302,7 @@
 <table type="2D" name="Ignition Cut - Fixed Injector Pulse Width" category="Ignition Cut" storagetype="uint16" endian="little" sizey="1" storageaddress="0x2A68">
   <scaling units="ms (-0.00534 = stock)" expression="((x+1)%65536)*.00534-.00534" to_byte="if(x==-0.00534,65535,x/.00534)" format="0.00000" fineincrement="0.00534" coarseincrement="0.1" />
   <table type="Static Y Axis" name="Pulse Width While Spark Is Cut" sizey="1"><data>ms</data></table>
-  <description>Standalone limiter only. Overrides base injector pulse width before native latency and cylinder correction while its spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling if the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. Launch ignition mode has its own fixed-IPW setting.</description>
+  <description>Standalone limiter only. Overrides base injector pulse width before native latency and cylinder correction while its spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling during crank reacquisition, cam fallback, or when the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. Launch ignition mode has its own fixed-IPW setting.</description>
 </table>
 
 <table type="Switch" name="LC - Switch / Mode" category="Launch Control" sizey="1" storageaddress="0x47E0">
@@ -1316,8 +1316,8 @@
 
 <table type="Switch" name="LC - Cut Type" category="Launch Control" sizey="1" storageaddress="0x47E1">
   <state name="Fuel cut (stock injector limiter)" data="00" />
-  <state name="Ignition cut (shared V20 engine)" data="01" />
-  <description>Fuel mode uses the native staged limiter with independent soft and hard RPM thresholds. Ignition mode owns a separate request to the installed Ignition Cut V20 engine; the standalone Ignition Cut switch may remain off.</description>
+  <state name="Ignition cut (shared V23 engine)" data="01" />
+  <description>Fuel mode uses the native staged limiter with independent soft and hard RPM thresholds. Ignition mode owns a separate request to the installed Ignition Cut V23 engine; the standalone Ignition Cut switch may remain off.</description>
 </table>
 
 <table type="Switch" name="LC - Clutch Polarity" category="Launch Control" sizey="1" storageaddress="0x47E2">
@@ -1359,7 +1359,7 @@
 <table type="2D" name="LC - Ignition Fixed Injector Pulse Width" category="Launch Control" storagetype="uint16" endian="little" sizey="1" storageaddress="0x47E9">
   <scaling units="ms (-0.00534 = stock)" expression="((x+1)%65536)*.00534-.00534" to_byte="if(x==-0.00534,65535,x/.00534)" format="0.00000" fineincrement="0.00534" coarseincrement="0.1" />
   <table type="Static Y Axis" name="Pulse Width During Launch Spark Cut" sizey="1"><data>ms</data></table>
-  <description>Launch ignition mode only. Overrides base injector pulse width before native latency and cylinder correction while the launch spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling if the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. This value wins if both spark-cut requests are active. Fuel mode ignores it.</description>
+  <description>Launch ignition mode only. Overrides base injector pulse width before native latency and cylinder correction while the launch spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling during crank reacquisition, cam fallback, or when the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. This value wins if both spark-cut requests are active. Fuel mode ignores it.</description>
 </table>
 
 <table type="2D" name="LC - Arm Speed" category="Launch Control" storagetype="uint8" sizey="1" storageaddress="0x47E4">
@@ -1432,7 +1432,7 @@
   <state name="Switch - Pin 80 (SIR fd60.9)" data="01" />
   <state name="Switch - Pin 81 (SIR fd60.8)" data="02" />
   <state name="Switch - Pin 82 (SIR fd60.7)" data="04" />
-  <description>Arms the standalone Ignition Cut V20 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
+  <description>Arms the standalone Ignition Cut V23 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
 </table>
 
 <table type="2D" name="Ignition Cut - RPM Limit" category="Ignition Cut" storagetype="uint8" sizey="1" storageaddress="0x16A66">
@@ -1450,7 +1450,7 @@
 <table type="2D" name="Ignition Cut - Fixed Injector Pulse Width" category="Ignition Cut" storagetype="uint16" endian="little" sizey="1" storageaddress="0x16A68">
   <scaling units="ms (-0.00534 = stock)" expression="((x+1)%65536)*.00534-.00534" to_byte="if(x==-0.00534,65535,x/.00534)" format="0.00000" fineincrement="0.00534" coarseincrement="0.1" />
   <table type="Static Y Axis" name="Pulse Width While Spark Is Cut" sizey="1"><data>ms</data></table>
-  <description>Standalone limiter only. Overrides base injector pulse width before native latency and cylinder correction while its spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling if the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. Launch ignition mode has its own fixed-IPW setting.</description>
+  <description>Standalone limiter only. Overrides base injector pulse width before native latency and cylinder correction while its spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling during crank reacquisition, cam fallback, or when the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. Launch ignition mode has its own fixed-IPW setting.</description>
 </table>
 
 <table type="Switch" name="LC - Switch / Mode" category="Launch Control" sizey="1" storageaddress="0x107E0">
@@ -1464,8 +1464,8 @@
 
 <table type="Switch" name="LC - Cut Type" category="Launch Control" sizey="1" storageaddress="0x107E1">
   <state name="Fuel cut (stock injector limiter)" data="00" />
-  <state name="Ignition cut (shared V20 engine)" data="01" />
-  <description>Fuel mode uses the native staged limiter with independent soft and hard RPM thresholds. Ignition mode owns a separate request to the installed Ignition Cut V20 engine; the standalone Ignition Cut switch may remain off.</description>
+  <state name="Ignition cut (shared V23 engine)" data="01" />
+  <description>Fuel mode uses the native staged limiter with independent soft and hard RPM thresholds. Ignition mode owns a separate request to the installed Ignition Cut V23 engine; the standalone Ignition Cut switch may remain off.</description>
 </table>
 
 <table type="Switch" name="LC - Clutch Polarity" category="Launch Control" sizey="1" storageaddress="0x107E2">
@@ -1507,7 +1507,7 @@
 <table type="2D" name="LC - Ignition Fixed Injector Pulse Width" category="Launch Control" storagetype="uint16" endian="little" sizey="1" storageaddress="0x107E9">
   <scaling units="ms (-0.00534 = stock)" expression="((x+1)%65536)*.00534-.00534" to_byte="if(x==-0.00534,65535,x/.00534)" format="0.00000" fineincrement="0.00534" coarseincrement="0.1" />
   <table type="Static Y Axis" name="Pulse Width During Launch Spark Cut" sizey="1"><data>ms</data></table>
-  <description>Launch ignition mode only. Overrides base injector pulse width before native latency and cylinder correction while the launch spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling if the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. This value wins if both spark-cut requests are active. Fuel mode ignores it.</description>
+  <description>Launch ignition mode only. Overrides base injector pulse width before native latency and cylinder correction while the launch spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling during crank reacquisition, cam fallback, or when the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. This value wins if both spark-cut requests are active. Fuel mode ignores it.</description>
 </table>
 
 <table type="2D" name="LC - Arm Speed" category="Launch Control" storagetype="uint8" sizey="1" storageaddress="0x107E4">
@@ -1580,7 +1580,7 @@
   <state name="Switch - Pin 80 (SIR fd60.9)" data="01" />
   <state name="Switch - Pin 81 (SIR fd60.8)" data="02" />
   <state name="Switch - Pin 82 (SIR fd60.7)" data="04" />
-  <description>Arms the standalone Ignition Cut V20 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
+  <description>Arms the standalone Ignition Cut V23 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
 </table>
 
 <table type="2D" name="Ignition Cut - RPM Limit" category="Ignition Cut" storagetype="uint8" sizey="1" storageaddress="0x2A66">
@@ -1598,7 +1598,7 @@
 <table type="2D" name="Ignition Cut - Fixed Injector Pulse Width" category="Ignition Cut" storagetype="uint16" endian="little" sizey="1" storageaddress="0x2A68">
   <scaling units="ms (-0.00534 = stock)" expression="((x+1)%65536)*.00534-.00534" to_byte="if(x==-0.00534,65535,x/.00534)" format="0.00000" fineincrement="0.00534" coarseincrement="0.1" />
   <table type="Static Y Axis" name="Pulse Width While Spark Is Cut" sizey="1"><data>ms</data></table>
-  <description>Standalone limiter only. Overrides base injector pulse width before native latency and cylinder correction while its spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling if the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. Launch ignition mode has its own fixed-IPW setting.</description>
+  <description>Standalone limiter only. Overrides base injector pulse width before native latency and cylinder correction while its spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling during crank reacquisition, cam fallback, or when the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. Launch ignition mode has its own fixed-IPW setting.</description>
 </table>
 
 <table type="Switch" name="LC - Switch / Mode" category="Launch Control" sizey="1" storageaddress="0x352C">
@@ -1612,8 +1612,8 @@
 
 <table type="Switch" name="LC - Cut Type" category="Launch Control" sizey="1" storageaddress="0x352D">
   <state name="Fuel cut (stock injector limiter)" data="00" />
-  <state name="Ignition cut (shared V20 engine)" data="01" />
-  <description>Fuel mode uses the native staged limiter with independent soft and hard RPM thresholds. Ignition mode owns a separate request to the installed Ignition Cut V20 engine; the standalone Ignition Cut switch may remain off.</description>
+  <state name="Ignition cut (shared V23 engine)" data="01" />
+  <description>Fuel mode uses the native staged limiter with independent soft and hard RPM thresholds. Ignition mode owns a separate request to the installed Ignition Cut V23 engine; the standalone Ignition Cut switch may remain off.</description>
 </table>
 
 <table type="Switch" name="LC - Clutch Polarity" category="Launch Control" sizey="1" storageaddress="0x352E">
@@ -1655,7 +1655,7 @@
 <table type="2D" name="LC - Ignition Fixed Injector Pulse Width" category="Launch Control" storagetype="uint16" endian="little" sizey="1" storageaddress="0x3535">
   <scaling units="ms (-0.00534 = stock)" expression="((x+1)%65536)*.00534-.00534" to_byte="if(x==-0.00534,65535,x/.00534)" format="0.00000" fineincrement="0.00534" coarseincrement="0.1" />
   <table type="Static Y Axis" name="Pulse Width During Launch Spark Cut" sizey="1"><data>ms</data></table>
-  <description>Launch ignition mode only. Overrides base injector pulse width before native latency and cylinder correction while the launch spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling if the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. This value wins if both spark-cut requests are active. Fuel mode ignores it.</description>
+  <description>Launch ignition mode only. Overrides base injector pulse width before native latency and cylinder correction while the launch spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling during crank reacquisition, cam fallback, or when the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. This value wins if both spark-cut requests are active. Fuel mode ignores it.</description>
 </table>
 
 <table type="2D" name="LC - Arm Speed" category="Launch Control" storagetype="uint8" sizey="1" storageaddress="0x3530">
@@ -1728,7 +1728,7 @@
   <state name="Switch - Pin 80 (SIR fd60.9)" data="01" />
   <state name="Switch - Pin 81 (SIR fd60.8)" data="02" />
   <state name="Switch - Pin 82 (SIR fd60.7)" data="04" />
-  <description>Arms the standalone Ignition Cut V20 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
+  <description>Arms the standalone Ignition Cut V23 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
 </table>
 
 <table type="2D" name="Ignition Cut - RPM Limit" category="Ignition Cut" storagetype="uint8" sizey="1" storageaddress="0x16A66">
@@ -1746,7 +1746,7 @@
 <table type="2D" name="Ignition Cut - Fixed Injector Pulse Width" category="Ignition Cut" storagetype="uint16" endian="little" sizey="1" storageaddress="0x16A68">
   <scaling units="ms (-0.00534 = stock)" expression="((x+1)%65536)*.00534-.00534" to_byte="if(x==-0.00534,65535,x/.00534)" format="0.00000" fineincrement="0.00534" coarseincrement="0.1" />
   <table type="Static Y Axis" name="Pulse Width While Spark Is Cut" sizey="1"><data>ms</data></table>
-  <description>Standalone limiter only. Overrides base injector pulse width before native latency and cylinder correction while its spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling if the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. Launch ignition mode has its own fixed-IPW setting.</description>
+  <description>Standalone limiter only. Overrides base injector pulse width before native latency and cylinder correction while its spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling during crank reacquisition, cam fallback, or when the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. Launch ignition mode has its own fixed-IPW setting.</description>
 </table>
 
 <table type="Switch" name="LC - Switch / Mode" category="Launch Control" sizey="1" storageaddress="0x1752C">
@@ -1760,8 +1760,8 @@
 
 <table type="Switch" name="LC - Cut Type" category="Launch Control" sizey="1" storageaddress="0x1752D">
   <state name="Fuel cut (stock injector limiter)" data="00" />
-  <state name="Ignition cut (shared V20 engine)" data="01" />
-  <description>Fuel mode uses the native staged limiter with independent soft and hard RPM thresholds. Ignition mode owns a separate request to the installed Ignition Cut V20 engine; the standalone Ignition Cut switch may remain off.</description>
+  <state name="Ignition cut (shared V23 engine)" data="01" />
+  <description>Fuel mode uses the native staged limiter with independent soft and hard RPM thresholds. Ignition mode owns a separate request to the installed Ignition Cut V23 engine; the standalone Ignition Cut switch may remain off.</description>
 </table>
 
 <table type="Switch" name="LC - Clutch Polarity" category="Launch Control" sizey="1" storageaddress="0x1752E">
@@ -1803,7 +1803,7 @@
 <table type="2D" name="LC - Ignition Fixed Injector Pulse Width" category="Launch Control" storagetype="uint16" endian="little" sizey="1" storageaddress="0x17535">
   <scaling units="ms (-0.00534 = stock)" expression="((x+1)%65536)*.00534-.00534" to_byte="if(x==-0.00534,65535,x/.00534)" format="0.00000" fineincrement="0.00534" coarseincrement="0.1" />
   <table type="Static Y Axis" name="Pulse Width During Launch Spark Cut" sizey="1"><data>ms</data></table>
-  <description>Launch ignition mode only. Overrides base injector pulse width before native latency and cylinder correction while the launch spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling if the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. This value wins if both spark-cut requests are active. Fuel mode ignores it.</description>
+  <description>Launch ignition mode only. Overrides base injector pulse width before native latency and cylinder correction while the launch spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling during crank reacquisition, cam fallback, or when the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. This value wins if both spark-cut requests are active. Fuel mode ignores it.</description>
 </table>
 
 <table type="2D" name="LC - Arm Speed" category="Launch Control" storagetype="uint8" sizey="1" storageaddress="0x17530">
@@ -1876,7 +1876,7 @@
   <state name="Switch - Pin 80 (MS41.0 FD51.1)" data="01" />
   <state name="Switch - Pin 81 (MS41.0 FD51.0)" data="02" />
   <state name="Switch - Pin 82 (MS41.0 FD50.7)" data="04" />
-  <description>Arms the standalone Ignition Cut V20 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
+  <description>Arms the standalone Ignition Cut V23 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
 </table>
 
 <table type="2D" name="Ignition Cut - RPM Limit" category="Ignition Cut" storagetype="uint8" sizey="1" storageaddress="0x3011">
@@ -1894,7 +1894,7 @@
 <table type="2D" name="Ignition Cut - Fixed Injector Pulse Width" category="Ignition Cut" storagetype="uint16" endian="little" sizey="1" storageaddress="0x3013">
   <scaling units="ms (-0.00534 = stock)" expression="((x+1)%65536)*.00534-.00534" to_byte="if(x==-0.00534,65535,x/.00534)" format="0.00000" fineincrement="0.00534" coarseincrement="0.1" />
   <table type="Static Y Axis" name="Pulse Width While Spark Is Cut" sizey="1"><data>ms</data></table>
-  <description>Standalone limiter only. Overrides base injector pulse width before native latency and cylinder correction while its spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling if the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. Launch ignition mode has its own fixed-IPW setting.</description>
+  <description>Standalone limiter only. Overrides base injector pulse width before native latency and cylinder correction while its spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling during crank reacquisition, cam fallback, or when the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. Launch ignition mode has its own fixed-IPW setting.</description>
 </table>
 
 <table type="Switch" name="LC - Switch / Mode" category="Launch Control" sizey="1" storageaddress="0x3020">
@@ -1908,8 +1908,8 @@
 
 <table type="Switch" name="LC - Cut Type" category="Launch Control" sizey="1" storageaddress="0x3021">
   <state name="Fuel cut (stock injector limiter)" data="00" />
-  <state name="Ignition cut (shared V20 engine)" data="01" />
-  <description>Fuel mode uses the native staged limiter with independent soft and hard RPM thresholds. Ignition mode owns a separate request to the installed Ignition Cut V20 engine; the standalone Ignition Cut switch may remain off.</description>
+  <state name="Ignition cut (shared V23 engine)" data="01" />
+  <description>Fuel mode uses the native staged limiter with independent soft and hard RPM thresholds. Ignition mode owns a separate request to the installed Ignition Cut V23 engine; the standalone Ignition Cut switch may remain off.</description>
 </table>
 
 <table type="Switch" name="LC - Clutch Polarity" category="Launch Control" sizey="1" storageaddress="0x3022">
@@ -1951,7 +1951,7 @@
 <table type="2D" name="LC - Ignition Fixed Injector Pulse Width" category="Launch Control" storagetype="uint16" endian="little" sizey="1" storageaddress="0x3029">
   <scaling units="ms (-0.00534 = stock)" expression="((x+1)%65536)*.00534-.00534" to_byte="if(x==-0.00534,65535,x/.00534)" format="0.00000" fineincrement="0.00534" coarseincrement="0.1" />
   <table type="Static Y Axis" name="Pulse Width During Launch Spark Cut" sizey="1"><data>ms</data></table>
-  <description>Launch ignition mode only. Overrides base injector pulse width before native latency and cylinder correction while the launch spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling if the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. This value wins if both spark-cut requests are active. Fuel mode ignores it.</description>
+  <description>Launch ignition mode only. Overrides base injector pulse width before native latency and cylinder correction while the launch spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling during crank reacquisition, cam fallback, or when the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. This value wins if both spark-cut requests are active. Fuel mode ignores it.</description>
 </table>
 
 <table type="2D" name="LC - Arm Speed" category="Launch Control" storagetype="uint8" sizey="1" storageaddress="0x3024">
@@ -2024,7 +2024,7 @@
   <state name="Switch - Pin 80 (MS41.0 FD51.1)" data="01" />
   <state name="Switch - Pin 81 (MS41.0 FD51.0)" data="02" />
   <state name="Switch - Pin 82 (MS41.0 FD50.7)" data="04" />
-  <description>Arms the standalone Ignition Cut V20 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
+  <description>Arms the standalone Ignition Cut V23 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
 </table>
 
 <table type="2D" name="Ignition Cut - RPM Limit" category="Ignition Cut" storagetype="uint8" sizey="1" storageaddress="0x17011">
@@ -2042,7 +2042,7 @@
 <table type="2D" name="Ignition Cut - Fixed Injector Pulse Width" category="Ignition Cut" storagetype="uint16" endian="little" sizey="1" storageaddress="0x17013">
   <scaling units="ms (-0.00534 = stock)" expression="((x+1)%65536)*.00534-.00534" to_byte="if(x==-0.00534,65535,x/.00534)" format="0.00000" fineincrement="0.00534" coarseincrement="0.1" />
   <table type="Static Y Axis" name="Pulse Width While Spark Is Cut" sizey="1"><data>ms</data></table>
-  <description>Standalone limiter only. Overrides base injector pulse width before native latency and cylinder correction while its spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling if the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. Launch ignition mode has its own fixed-IPW setting.</description>
+  <description>Standalone limiter only. Overrides base injector pulse width before native latency and cylinder correction while its spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling during crank reacquisition, cam fallback, or when the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. Launch ignition mode has its own fixed-IPW setting.</description>
 </table>
 
 <table type="Switch" name="LC - Switch / Mode" category="Launch Control" sizey="1" storageaddress="0x17020">
@@ -2056,8 +2056,8 @@
 
 <table type="Switch" name="LC - Cut Type" category="Launch Control" sizey="1" storageaddress="0x17021">
   <state name="Fuel cut (stock injector limiter)" data="00" />
-  <state name="Ignition cut (shared V20 engine)" data="01" />
-  <description>Fuel mode uses the native staged limiter with independent soft and hard RPM thresholds. Ignition mode owns a separate request to the installed Ignition Cut V20 engine; the standalone Ignition Cut switch may remain off.</description>
+  <state name="Ignition cut (shared V23 engine)" data="01" />
+  <description>Fuel mode uses the native staged limiter with independent soft and hard RPM thresholds. Ignition mode owns a separate request to the installed Ignition Cut V23 engine; the standalone Ignition Cut switch may remain off.</description>
 </table>
 
 <table type="Switch" name="LC - Clutch Polarity" category="Launch Control" sizey="1" storageaddress="0x17022">
@@ -2099,7 +2099,7 @@
 <table type="2D" name="LC - Ignition Fixed Injector Pulse Width" category="Launch Control" storagetype="uint16" endian="little" sizey="1" storageaddress="0x17029">
   <scaling units="ms (-0.00534 = stock)" expression="((x+1)%65536)*.00534-.00534" to_byte="if(x==-0.00534,65535,x/.00534)" format="0.00000" fineincrement="0.00534" coarseincrement="0.1" />
   <table type="Static Y Axis" name="Pulse Width During Launch Spark Cut" sizey="1"><data>ms</data></table>
-  <description>Launch ignition mode only. Overrides base injector pulse width before native latency and cylinder correction while the launch spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling if the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. This value wins if both spark-cut requests are active. Fuel mode ignores it.</description>
+  <description>Launch ignition mode only. Overrides base injector pulse width before native latency and cylinder correction while the launch spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling during crank reacquisition, cam fallback, or when the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. This value wins if both spark-cut requests are active. Fuel mode ignores it.</description>
 </table>
 
 <table type="2D" name="LC - Arm Speed" category="Launch Control" storagetype="uint8" sizey="1" storageaddress="0x17024">
@@ -2172,7 +2172,7 @@
   <state name="Switch - Pin 80 (SIR fd60.9)" data="01" />
   <state name="Switch - Pin 81 (SIR fd60.8)" data="02" />
   <state name="Switch - Pin 82 (SIR fd60.7)" data="04" />
-  <description>Arms the standalone Ignition Cut V20 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
+  <description>Arms the standalone Ignition Cut V23 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
 </table>
 
 <table type="2D" name="Ignition Cut - RPM Limit" category="Ignition Cut" storagetype="uint8" sizey="1" storageaddress="0x3701">
@@ -2190,7 +2190,7 @@
 <table type="2D" name="Ignition Cut - Fixed Injector Pulse Width" category="Ignition Cut" storagetype="uint16" endian="little" sizey="1" storageaddress="0x3703">
   <scaling units="ms (-0.00534 = stock)" expression="((x+1)%65536)*.00534-.00534" to_byte="if(x==-0.00534,65535,x/.00534)" format="0.00000" fineincrement="0.00534" coarseincrement="0.1" />
   <table type="Static Y Axis" name="Pulse Width While Spark Is Cut" sizey="1"><data>ms</data></table>
-  <description>Standalone limiter only. Overrides base injector pulse width before native latency and cylinder correction while its spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling if the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. Launch ignition mode has its own fixed-IPW setting.</description>
+  <description>Standalone limiter only. Overrides base injector pulse width before native latency and cylinder correction while its spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling during crank reacquisition, cam fallback, or when the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. Launch ignition mode has its own fixed-IPW setting.</description>
 </table>
 
 <table type="Switch" name="LC - Switch / Mode" category="Launch Control" sizey="1" storageaddress="0x3710">
@@ -2204,8 +2204,8 @@
 
 <table type="Switch" name="LC - Cut Type" category="Launch Control" sizey="1" storageaddress="0x3711">
   <state name="Fuel cut (stock injector limiter)" data="00" />
-  <state name="Ignition cut (shared V20 engine)" data="01" />
-  <description>Fuel mode uses the native staged limiter with independent soft and hard RPM thresholds. Ignition mode owns a separate request to the installed Ignition Cut V20 engine; the standalone Ignition Cut switch may remain off.</description>
+  <state name="Ignition cut (shared V23 engine)" data="01" />
+  <description>Fuel mode uses the native staged limiter with independent soft and hard RPM thresholds. Ignition mode owns a separate request to the installed Ignition Cut V23 engine; the standalone Ignition Cut switch may remain off.</description>
 </table>
 
 <table type="Switch" name="LC - Clutch Polarity" category="Launch Control" sizey="1" storageaddress="0x3712">
@@ -2247,7 +2247,7 @@
 <table type="2D" name="LC - Ignition Fixed Injector Pulse Width" category="Launch Control" storagetype="uint16" endian="little" sizey="1" storageaddress="0x3719">
   <scaling units="ms (-0.00534 = stock)" expression="((x+1)%65536)*.00534-.00534" to_byte="if(x==-0.00534,65535,x/.00534)" format="0.00000" fineincrement="0.00534" coarseincrement="0.1" />
   <table type="Static Y Axis" name="Pulse Width During Launch Spark Cut" sizey="1"><data>ms</data></table>
-  <description>Launch ignition mode only. Overrides base injector pulse width before native latency and cylinder correction while the launch spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling if the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. This value wins if both spark-cut requests are active. Fuel mode ignores it.</description>
+  <description>Launch ignition mode only. Overrides base injector pulse width before native latency and cylinder correction while the launch spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling during crank reacquisition, cam fallback, or when the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. This value wins if both spark-cut requests are active. Fuel mode ignores it.</description>
 </table>
 
 <table type="2D" name="LC - Arm Speed" category="Launch Control" storagetype="uint8" sizey="1" storageaddress="0x3714">
@@ -2320,7 +2320,7 @@
   <state name="Switch - Pin 80 (SIR fd60.9)" data="01" />
   <state name="Switch - Pin 81 (SIR fd60.8)" data="02" />
   <state name="Switch - Pin 82 (SIR fd60.7)" data="04" />
-  <description>Arms the standalone Ignition Cut V20 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
+  <description>Arms the standalone Ignition Cut V23 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
 </table>
 
 <table type="2D" name="Ignition Cut - RPM Limit" category="Ignition Cut" storagetype="uint8" sizey="1" storageaddress="0x17701">
@@ -2338,7 +2338,7 @@
 <table type="2D" name="Ignition Cut - Fixed Injector Pulse Width" category="Ignition Cut" storagetype="uint16" endian="little" sizey="1" storageaddress="0x17703">
   <scaling units="ms (-0.00534 = stock)" expression="((x+1)%65536)*.00534-.00534" to_byte="if(x==-0.00534,65535,x/.00534)" format="0.00000" fineincrement="0.00534" coarseincrement="0.1" />
   <table type="Static Y Axis" name="Pulse Width While Spark Is Cut" sizey="1"><data>ms</data></table>
-  <description>Standalone limiter only. Overrides base injector pulse width before native latency and cylinder correction while its spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling if the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. Launch ignition mode has its own fixed-IPW setting.</description>
+  <description>Standalone limiter only. Overrides base injector pulse width before native latency and cylinder correction while its spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling during crank reacquisition, cam fallback, or when the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. Launch ignition mode has its own fixed-IPW setting.</description>
 </table>
 
 <table type="Switch" name="LC - Switch / Mode" category="Launch Control" sizey="1" storageaddress="0x17710">
@@ -2352,8 +2352,8 @@
 
 <table type="Switch" name="LC - Cut Type" category="Launch Control" sizey="1" storageaddress="0x17711">
   <state name="Fuel cut (stock injector limiter)" data="00" />
-  <state name="Ignition cut (shared V20 engine)" data="01" />
-  <description>Fuel mode uses the native staged limiter with independent soft and hard RPM thresholds. Ignition mode owns a separate request to the installed Ignition Cut V20 engine; the standalone Ignition Cut switch may remain off.</description>
+  <state name="Ignition cut (shared V23 engine)" data="01" />
+  <description>Fuel mode uses the native staged limiter with independent soft and hard RPM thresholds. Ignition mode owns a separate request to the installed Ignition Cut V23 engine; the standalone Ignition Cut switch may remain off.</description>
 </table>
 
 <table type="Switch" name="LC - Clutch Polarity" category="Launch Control" sizey="1" storageaddress="0x17712">
@@ -2395,7 +2395,7 @@
 <table type="2D" name="LC - Ignition Fixed Injector Pulse Width" category="Launch Control" storagetype="uint16" endian="little" sizey="1" storageaddress="0x17719">
   <scaling units="ms (-0.00534 = stock)" expression="((x+1)%65536)*.00534-.00534" to_byte="if(x==-0.00534,65535,x/.00534)" format="0.00000" fineincrement="0.00534" coarseincrement="0.1" />
   <table type="Static Y Axis" name="Pulse Width During Launch Spark Cut" sizey="1"><data>ms</data></table>
-  <description>Launch ignition mode only. Overrides base injector pulse width before native latency and cylinder correction while the launch spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling if the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. This value wins if both spark-cut requests are active. Fuel mode ignores it.</description>
+  <description>Launch ignition mode only. Overrides base injector pulse width before native latency and cylinder correction while the launch spark-cut request is active. Raw 0xFFFF preserves stock injection and displays as -0.00534 ms; entering -0.00534 writes the stock sentinel. Raw 0x0000 means zero base width, not injector disable. Uses native fueling during crank reacquisition, cam fallback, or when the requested pulse cannot fit the validated timing interval. Native fuel shutoffs remain active. This value wins if both spark-cut requests are active. Fuel mode ignores it.</description>
 </table>
 
 <table type="2D" name="LC - Arm Speed" category="Launch Control" storagetype="uint8" sizey="1" storageaddress="0x17714">

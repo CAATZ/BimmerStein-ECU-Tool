@@ -1,7 +1,7 @@
 """Exact native fixed-IPW execution in canonical ms41emu, without device I/O.
 
-The bound is the last synchronized segment in the native clock domain. It is
-not a prediction of the next crank interval or physical injector behavior.
+Exercise the historical segment limit and the current per-injector limit
+with the same native timer, trim and release fixtures.
 """
 
 LAYOUTS = {
@@ -23,6 +23,14 @@ LAYOUTS = {
         flags=0xFD5E, rpm=0xFC3C, cut=0x2A68, launch=0x47E9),
 }
 METRICS = {}
+
+# SCXT CP operands at the native T4, CC15 and CC13 interrupt entries.
+IRQ_BANKS = {
+    "MS41.0": (0xFC3C, 0xFC42, 0xFC34),
+    "MS41.1": (0xFCBC, 0xFCC2, 0xFCB4),
+    "MS41.2": (0xFB00, 0xFB06, 0xFAF8),
+    "MS41.3": (0xFB00, 0xFB06, 0xFAF8),
+}
 
 
 def _tuned(gate, image, p, ipw, launch=0xFFFF):
@@ -51,7 +59,7 @@ def _seed(gate, image, p, *, trim=128, latency=100, state=0xA1, status=0xA0,
     emu.reg.r[0] = 0xFA40
     emu.reg.psw.unpack(0x0800)
     for address,value in ((p['avg'],400),(p['banks'][0],500),(p['banks'][1],600),
-            (p['latency'],latency),(0xFA74,period),(p['flags'],0x400),
+            (p['latency'],latency),(0xFA74,period),(p['flags'],p.get('running_sync',0x400)),
             (0xFF50,0x4340),(0xFF46,0x6041),(0xFE46,0),(0xFE52,1000),
             (0xFD02,0),(0xFD12,0)):
         emu.write(address,value)
@@ -84,11 +92,36 @@ def _corrected(base,trim):
     return min(65535,base*(0x800+16*trim)//0x1000)
 
 
+def _verify_same_injector_bounds(gate, image, p):
+    """Check the T1 limits at two reference speeds and the largest valid period."""
+    cases = [
+        # period, latency, trims, base, admitted
+        (7500, 100, 128, 2247, True), (4401, 100, 128, 2247, True),
+        (7500, 100, 128, 5524, True), (7500, 100, 128, 5525, False),
+        (4401, 100, 128, 3199, True), (4401, 100, 128, 3200, False),
+        # One nonselected channel can exhaust the budget.
+        (4401, 100, [128]*5+[255], 2247, False),
+        # Different remainders distinguish floor(3*period/4) from 6*floor(period/8).
+        (4407, 100, 128, 3204, True), (4407, 100, 128, 3205, False),
+        # Do the bank addition in full precision even when a small trim fits.
+        (65535, 5000, 0, 60535, True), (65535, 5000, 0, 60536, False),
+        (65535, 0, 128, 49150, True), (65535, 0, 128, 49151, False),
+    ]
+    for period,latency,trims,width,admit in cases:
+        emu = _seed(gate,_tuned(gate,image,p,width),p,period=period,latency=latency,trim=trims)
+        _run(emu,p['hook'],p['end'])
+        assert emu.read_byte(0xD80C) == (0xA1 if admit else 0xA2), (period,latency,trims,width)
+        banks,timers,_ = _values(emu,p)
+        assert banks == ([width,width] if admit else [500,600])
+        assert timers == [w+latency for w in banks]
+    return len(cases)
+
+
 def _consumer(emu,p,version,stage=0,mask=0,transient=0,inhibit=False):
     """Exact bounded native six-output publisher, explicit timer/context."""
     older = version=='MS41.0'
     start,end = (0x592E,0x5A6A) if older else (0x59B0,0x5AEC)
-    emu.reg.cp = 0xFB20
+    emu.reg.cp = IRQ_BANKS[version][0]
     emu.reg.r[0],emu.reg.r[1],emu.reg.r[3] = 0x3F00,0x0469,0x3F00
     emu.write(0xFF50,0)  # Freeze T1 only for the exact interval arithmetic check.
     emu.write(0xFF46,0)
@@ -96,13 +129,61 @@ def _consumer(emu,p,version,stage=0,mask=0,transient=0,inhibit=False):
     emu.write_byte(0xFADE if older else 0xFC34,stage)
     emu.write_byte(0xFADF if older else 0xFC35,mask)
     emu.write_byte(0xFABE,transient)
-    emu.write(p['flags'],0x100 if inhibit else 0)
+    emu.write(p['flags'],p.get('running_sync',0) | (0x100 if inhibit else 0))
     emu.write(0xFFC0,0xFFFF)
     emu.write(0xFFC2,63)
     for i in range(6):
         emu.write(0xFE80+2*i,0xDEAD)
     _run(emu,start,end)
     return [emu.read(0xFE80+2*i) for i in range(6)]
+
+
+def _verify_live_compares(gate, version, image, p, fixed):
+    """Revisit six live primary deadlines through CC15 and the T4 catch-up path."""
+    older = version == 'MS41.0'
+    t4, end = (0x592E,0x5A6A) if older else (0x59B0,0x5AEC)
+    crank, next_task = (0x41AC,0x427A) if older else (0x422E,0x42FC)
+    emu = _seed(gate,_tuned(gate,image,p,2247),p,period=7500,state=0xA1 if fixed else 0xA0)
+    for i in range(6):
+        emu.write(p['delta']+2*i,0)
+    _run(emu,p['hook'],p['end'])
+    assert emu.read_byte(0xD80C) == (0xA1 if fixed else 0xA0)
+    initial = _consumer(emu,p,version)
+    expected = [3347]*6 if fixed else [1600,1700]*3
+    assert initial == expected and emu.port2.output_latch & 0x3F == 0
+    _run(emu,end,end+4)  # Release T4's reservation before the separate CC15 events.
+    assert emu.read_byte(0xFDD9) == 0
+    emu.write(0xFE52,1200)
+    for ch in range(6):
+        emu.reg.cp = IRQ_BANKS[version][1]
+        emu.reg.r[0],emu.reg.r[1] = 0x3F12,0xFAB8
+        emu.write(0xFAB8,(2*ch << 8) | 0x12)
+        _run(emu,crank,next_task)
+        if not fixed:
+            expected[ch] = initial[ch]+200
+        assert [emu.read(0xFE80+2*i) for i in range(6)] == expected, (version,'CC15',ch,fixed)
+    emu.write(0xFE52,1450)
+    emu.reg.cp = IRQ_BANKS[version][0]
+    emu.reg.r[0],emu.reg.r[1],emu.reg.r[3] = 0x3F00,0x0469,0x3F00
+    _run(emu,t4,end)
+    _run(emu,end,end+4)
+    expected = initial if fixed else [value+450 for value in initial]
+    assert [emu.read(0xFE80+2*i) for i in range(6)] == expected, (version,'T4',fixed)
+    assert emu.port2.output_latch & 0x3F == 0
+    return 7
+
+
+def _verify_zero_on_release(gate, version, image, p):
+    """A fresh native zero must leave each idle pin high and its compare untouched."""
+    emu = _seed(gate, _tuned(gate, image, p, 2247), p, period=7500, latency=0)
+    emu.write(p['banks'][0], 0)
+    emu.write(p['banks'][1], 20)
+    _run(emu, p['hook'], p['end'])
+    assert emu.read_byte(0xD80C) == 0xA1
+    emu.write_byte(0xD801, 0xA0)
+    assert _consumer(emu, p, version) == [0xDEAD, 1020] * 3
+    assert emu.port2.output_latch & 0x3F == 0x15
+    return 1
 
 
 def _preemption(gate,version,image,p):
@@ -157,8 +238,15 @@ def _preemption(gate,version,image,p):
             count+=1
 
     # Actual current-state changes during unmasked preparation force fallback.
-    for address,value,width in ((0xFA74,32000,2),(0xFA80,1,1),(0xD801,0xA0,1),
-            (p['flags'],0,2),(0xFA81,1,1)):
+    changes = [(0xFA74,32000,2),(0xFA80,1,1),(0xD801,0xA0,1),
+               (p['flags'],0,2),(0xFA81,1,1)]
+    if 'running_sync' in p:
+        changes += [(p['flags'],flags,2) for flags in (0x1005,0x1014,0x1024,0x1044,0x1404)]
+        changes += [(0xFD02,4,2),(0xFD02,8,2)]
+    if p.get('same_injector'):
+        supplement = p['timers'][1] + 2
+        changes += [(p['flags'],0x1104,2),(supplement,1,2),(supplement+2,1,2),(0xFD00,0x1000,2)]
+    for address,value,width in changes:
         emu=seed(0xA1)
         changed=[False]
         def change(pc,op):
@@ -172,27 +260,101 @@ def _preemption(gate,version,image,p):
         assert changed[0] and emu.read_byte(0xD80C)==0xA2,(version,address)
         assert _values(emu,p)[0]==[500,600]
         count+=1
-    METRICS[version]={'irq_boundary_cases':count-5,'masked_sections':masked,
+    METRICS[version]={'irq_boundary_cases':count-len(changes),'masked_sections':masked,
         'max_masked_instructions':max(r['instructions'] for r in masked),
         'max_masked_normalized_units':max(r['normalized_time_units'] for r in masked)}
     return count
 
 
+def _verify_crank_period_sources(gate, version, image, p):
+    """Run native gap/cam acquisition, period publication and the V21 fuel hook."""
+    # gap, CC13 fallback, Task04 tail, regular CC15 period path and its return.
+    sites = {
+        'MS41.0': (0x4BD6, 0x321C2, 0x2C696, 0x4DCC, 0x406C),
+        'MS41.1': (0x4C58, 0x3E9CE, 0x369C6, 0x4E4E, 0x40EE),
+        'MS41.2': (0x4C58, 0x3CE6C, 0x34F4A, 0x4E4E, 0x40EE),
+        'MS41.3': (0x4C58, 0x3CE6C, 0x34F4A, 0x4E4E, 0x40EE),
+    }
+    gap, cam, task, period, resume = sites[version]
+    _, crank_cp, cam_cp = IRQ_BANKS[version]
+    count = 0
+    for rpm in (4000,6816):
+        capture = 30_000_000 // rpm
+        for width in (100,2247):
+            candidate = _tuned(gate,image,p,width)
+            for fallback, stage in ((False,'acquisition'),(False,'copied'),(False,'ordinary'),
+                                    (True,'ordinary')):
+                emu = _seed(gate,candidate,p)
+                emu.reg.cp = cam_cp if fallback else crank_cp
+                emu.write(p['flags'],0x1000 if fallback else 0)
+                if fallback:
+                    # Native CC13 fallback after the calibrated error threshold.
+                    emu.reg.r[3] = 0
+                    emu.write_byte(p['index']+1,20)
+                    emu.write_byte(p['index']+2,20)
+                    emu.write(0xFA7C,1000)
+                    _run(emu,cam,cam+126)
+                else:
+                    # Matching cam polarity and a three-tooth interval in T6.
+                    emu.write(0xFD00,(emu.read(0xFFC0)>>7) & 0x40)
+                    emu.reg.r[4] = emu.reg.r[5] = 1000
+                    emu.write(0xFE9E,4000)
+                    emu.write(0xFA78,1000)
+                    _run(emu,gap,gap+70)
+                sync = 0x1404 if fallback else 0x1004
+                assert emu.read(p['flags']) == sync
+                assert emu.read(0xFD02) & 12 == 8 and emu.read(0xFA74) == 8000
+                if stage != 'acquisition':
+                    emu.reg.cp = 0xFC00
+                    _run(emu,task,task+22)
+                    assert emu.read(0xFD02) & 12 == 4
+                if stage == 'ordinary':
+                    # With equivalent CAPREL input even cam fallback must reject.
+                    emu.reg.cp = crank_cp
+                    emu.write(0xFA7A,80)
+                    emu.write(0xFE4A,capture)
+                    _run(emu,period,resume)
+                    assert emu.read(0xFA74) == capture
+                    emu.reg.cp = 0xFC00
+                    _run(emu,task,task+22)
+                    assert emu.read(0xFD02) & 12 == 0
+                emu.reg.cp = 0xFC00
+                _run(emu,p['hook'],p['end'])
+                accepted = stage == 'ordinary' and not fallback and (width == 100 or p.get('same_injector'))
+                assert emu.read_byte(0xD80C) == (0xA1 if accepted else 0xA2), (version,rpm,width,fallback,stage)
+                assert _values(emu,p)[0] == ([width,width] if accepted else [500,600])
+                count += 1
+    return count
+
+
 def verify_fixed_ipw(gate,version,installed_image):
     """Run accepted/fallback/native/transition/whole-caller contracts."""
-    p = LAYOUTS[version]
     reference = gate._cut_reference(version)
     # V20 moves eligibility to CC6 on every family. The fuel caller still
     # initializes state before the unchanged fixed-IPW calculation.
     suffix = "" if version=="MS41.3" else "_ms41"+version[-1]
     current = gate.PATCHES.get("ignition_cut_v20"+suffix)
-    event_owned = bool(current and gate.patch_ms41.is_applied(installed_image,current))
+    active = gate.PATCHES["ignition_cut_v21" + suffix]
+    candidates = [active] + [gate.PATCHES[key] for key in reversed(active["allow_direct_upgrade"])
+                             if key.startswith("ignition_cut_v21_r")]
+    primary = next((desc for desc in candidates
+                    if gate.patch_ms41.is_applied(installed_image, desc)), None)
+    primary_guard = primary is not None
+    event_owned = primary_guard or bool(current and gate.patch_ms41.is_applied(installed_image,current))
+    p = dict(LAYOUTS[version])
+    if primary_guard:
+        p['running_sync'] = 0x1004
+        p['same_injector'] = primary['cave']['fixed_ipw'].get('window_basis') == 'same_injector'
     count = 0
     # Relocated native tail is byte-for-byte stock, including real arithmetic
     # calls and relative branches. Its return adds only the enclosing CALLS.
     from pathlib import Path
     family = version.lower().replace('.','')
-    raw = bytes.fromhex((Path(__file__).parent/f'ignition_cut_v18_{family}_fuel.hex').read_text())
+    if primary_guard:
+        off = p['base'] ^ 0x4000
+        raw = bytes.fromhex(next(edit['data'] for edit in primary['edits'] if edit['off'] == off))
+    else:
+        raw = bytes.fromhex((Path(__file__).parent/f'ignition_cut_v18_{family}_fuel.hex').read_text())
     assert installed_image[p['base']^0x4000:(p['base']^0x4000)+len(raw)] == raw
     assert raw[-146:-2] == reference[p['hook']^0x4000:p['end']^0x4000]
     assert raw[-2:] == bytes.fromhex('DB00')
@@ -201,8 +363,9 @@ def verify_fixed_ipw(gate,version,installed_image):
 
     # All six trims are checked and all six deltas are published together;
     # the selected native channel cannot conceal another cylinder's overflow.
+    window = 30000 if p.get('same_injector') else 5000  # T1 ticks from a 40,000-T5-tick segment
     for trim in (0,64,128,129,192,255):
-        limit = 40000//8-100-1
+        limit = window-100-1
         boundary = min(65534,((limit+1)*4096-1)//(2048+16*trim))
         for ipw in sorted({0,1,1000,boundary,boundary+1,43738,65534}):
             image = _tuned(gate,installed_image,p,ipw)
@@ -217,7 +380,7 @@ def verify_fixed_ipw(gate,version,installed_image):
                 if accepted:
                     assert banks == [ipw,ipw] and timers == [ipw+100]*2
                     assert deltas == [(corrected-ipw)&65535]*6
-                    assert all(0 < (timer+deltas[i])&65535 < 5000 for i,timer in enumerate(timers*3))
+                    assert all(0 < (timer+deltas[i])&65535 < window for i,timer in enumerate(timers*3))
                 else:
                     assert banks == [500,600] and timers == [600,700]
                     assert deltas[cylinder] == (_corrected(banks[cylinder%2],trim)-banks[cylinder%2])&65535
@@ -230,6 +393,19 @@ def verify_fixed_ipw(gate,version,installed_image):
     invalid = ((p['flags'],0),(p['flags'],0x2400),(p['flags'],0x8400),
         (0xFD02,8),(0xFF50,0x4240),(0xFF50,0),(0xFF46,0x6040),
         (0xFF46,0x60C1),(0xFA74,0),(0xFA74,800),(0xFE46,40000))
+    if primary_guard:
+        invalid += tuple((p['flags'],flags) for flags in
+                         (4,0x1000,0x1005,0x1014,0x1024,0x1044,0x1404,0x3004,0x9004))
+        invalid += ((0xFD02,4),)
+        count += _verify_crank_period_sources(gate, version, installed_image, p)
+    if p.get('same_injector'):
+        supplement = p['timers'][1] + 2
+        invalid += ((p['flags'],0x1104),(supplement,1),(supplement+2,1),(0xFD00,0x1000))
+        count += _verify_same_injector_bounds(gate,installed_image,p)
+        for fixed in (False,True):
+            count += _verify_live_compares(gate,version,installed_image,p,fixed)
+        if primary['id'] == 'ignition_cut_v21' + suffix:
+            count += _verify_zero_on_release(gate, version, installed_image, p)
     image = _tuned(gate,installed_image,p,1000)
     for address,value in invalid:
         emu = _seed(gate,image,p)
@@ -248,7 +424,7 @@ def verify_fixed_ipw(gate,version,installed_image):
         _call(emu,p['base'])
         assert emu.read_byte(0xD80C)==0xA2
         count += 1
-    for latency,expected in ((0,0xA2),(1,0xA1),(4999,0xA1),(5000,0xA2),(65535,0xA2)):
+    for latency,expected in ((0,0xA2),(1,0xA1),(window-1,0xA1),(window,0xA2),(65535,0xA2)):
         emu = _seed(gate,_tuned(gate,installed_image,p,0),p,latency=latency)
         _call(emu,p['base'])
         assert emu.read_byte(0xD80C)==expected,(latency,hex(emu.read_byte(0xD80C)))

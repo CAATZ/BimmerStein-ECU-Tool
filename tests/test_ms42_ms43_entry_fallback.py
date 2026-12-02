@@ -100,9 +100,15 @@ def test_entry_fallback_writes_and_verifies_original_target(agent_workflow, monk
     inject_entry_failure(peer, monkeypatch, fault)
     model_stock_writes(peer, monkeypatch)
     target, journal, logs = target_image(peer, mode), Journal(), []
+    captured = []
+    def save_original(data, source):
+        assert not peer.erases and not peer.programs
+        captured.append((len(data), source))
     with ecu.transfer():
         state = getattr(ecu, "write_" + mode)(
-            target, use_ram=True, use_agent=True, verify=True, journal=journal, log_fn=logs.append)
+            target, use_ram=True, use_agent=True, verify=True, journal=journal, log_fn=logs.append,
+            prewrite_backup=save_original)
+    assert captured == [(len(peer.original), "diagnostic-ds2")]
     assert state.completed and state.verified and state.finalized
     regions = list(ecu.profile.program_write_regions) if mode == "full" else []
     regions.append((ecu.profile.calibration_offset,
@@ -120,6 +126,25 @@ def test_entry_fallback_writes_and_verifies_original_target(agent_workflow, monk
     bmw_requests = [args for mode, command, args in peer.requests
                     if mode == "ds2" and command == 0x90 and args.startswith(b"BMW")]
     assert len(bmw_requests) == (2 if fault == "bridge_readback" else 1)
+
+
+def test_recovered_ds2_write_can_reuse_prior_diagnostic_config_capture(agent_workflow, monkeypatch):
+    ecu, peer = agent_workflow
+    inject_entry_failure(peer, monkeypatch, "preflight")
+    model_stock_writes(peer, monkeypatch)
+    original = bytearray(peer.original)
+    original[0x3F00:0x3F64] = b"\xff" * 100
+    candidate = protocol.ConfigBackupCandidate.from_read(ecu, ecu, original)
+    monkeypatch.setattr(ecu, "read_full", lambda **kw: pytest.fail("Unexpected second diagnostic full read"))
+    backups, journal = [], Journal()
+    def save_original(data, source):
+        assert not peer.erases and not peer.programs
+        backups.append((data, source))
+    with ecu.transfer():
+        state = ecu.write_full(target_image(peer, "full"), use_ram=True, use_agent=True,
+                               journal=journal, config_backup=candidate, prewrite_backup=save_original)
+    assert state.completed and backups == [(bytes(original), "diagnostic-ds2")]
+    assert any(name == "route_fallback" for name, _ in journal.events)
 
 
 @pytest.mark.parametrize("fault", ("challenge", "key_ack", "handoff", "resident_switch_ack"))

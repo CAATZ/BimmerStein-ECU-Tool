@@ -186,7 +186,8 @@ def test_batch_reuses_core_bytes_for_patch_aliases(tmp_path, monkeypatch, ecu_id
     assert poller.terminal_error is None and not poller.pop_errors()
     assert len(rows) == 1 and 1 <= len(fake.entries) <= 49
     assert rows[0]["Throttle Position"] == "50.2"
-    assert rows[0]["Launch TPS (threshold scale)"] == ("59.98" if ecu_id == "1429861" else "60.16")
+    unit, value = ("° throttle", "59.98") if ecu_id == "1429861" else ("%", "60.16")
+    assert rows[0][f"Launch TPS (threshold scale) [{unit}]"] == value
     assert not any(address <= 0xE8D0 < address + length for address, length in fake.reads)
 
 

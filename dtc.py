@@ -9,24 +9,24 @@ MS41.3 response builder.
 from dataclasses import dataclass
 
 
-def format_dtc_table(dtcs: list) -> str:
-    """Return a human-readable plain-text table of DTCs."""
+def format_dtc_table(dtcs: list, translate=str) -> str:
+    """Return a plain-text table of DTCs."""
     if not dtcs:
-        return "No DTCs stored."
+        return translate("No DTCs stored.")
     lines = [
-        f"{'Fault Code':<10} {'Reference':<10} {'System':<22} {'Status':<30} Description",
+        f"{translate('Fault Code'):<10} {translate('Reference'):<10} {translate('System'):<22} {translate('Status'):<30} {translate('Description')}",
         "-" * 115,
     ]
     for d in dtcs:
         lines.append(
-            f"{d.code_hex:<10} {d.sae_code:<10} {d.system:<22} {d.status_text:<30} {d.description}"
+            f"{d.code_hex:<10} {d.sae_code:<10} {translate(d.system):<22} {translate(d.status_text):<30} {translate(d.description)}"
         )
 
     lines.extend((
         "",
-        "Raw DTC Records",
+        translate("Raw DTC Records"),
         "-" * 115,
-        f"{'Fault Code':<10} {'Reference':<10} Raw Record",
+        f"{translate('Fault Code'):<10} {translate('Reference'):<10} {translate('Raw Record')}",
         "-" * 115,
     ))
     for d in dtcs:
@@ -35,29 +35,29 @@ def format_dtc_table(dtcs: list) -> str:
         )
         conditions = getattr(d, "conditions", ())
         if conditions:
-            lines.append(f"{'':<21}Conditions: {'; '.join(conditions)}")
+            lines.append(f"{'':<21}{translate('Conditions')}: {'; '.join(map(translate, conditions))}")
         environment = getattr(d, "environment_raw", b"")
         if environment:
-            lines.append(f"{'':<21}Raw environment / detail: {environment.hex(' ').upper()}")
+            lines.append(f"{'':<21}{translate('Raw environment / detail')}: {environment.hex(' ').upper()}")
         qualifiers = getattr(d, "qualifiers", ())
         if qualifiers:
-            lines.append(f"{'':<21}Conditions: {'; '.join(qualifiers)}")
+            lines.append(f"{'':<21}{translate('Conditions')}: {'; '.join(map(translate, qualifiers))}")
         for attribute, label in (("memory", "Memory"), ("frequency", "Frequency"),
                                  ("occurred_hours_ago", "Occurred hours ago"),
                                  ("operating_hours", "Operating hours")):
             value = getattr(d, attribute, None)
             if value is not None:
-                lines.append(f"{'':<21}{label}: {value}")
+                lines.append(f"{'':<21}{translate(label)}: {translate(value) if isinstance(value, str) else value}")
         freeze_frame = getattr(d, "freeze_frame", ())
         if freeze_frame:
-            lines.append(f"{'':<21}Freeze Frame:")
+            lines.append(f"{'':<21}{translate('Freeze Frame')}:")
         for value in freeze_frame:
-            lines.append(f"{'':<21}{value.label}: {value.value:g} {value.unit}")
+            lines.append(f"{'':<21}{translate(value.label)}: {value.value:g} {value.unit}")
         reported_total = getattr(d, "reported_total", None)
         if reported_total is not None:
-            lines.append(f"{'':<21}Module Fault Count: {reported_total}")
+            lines.append(f"{'':<21}{translate('Module Fault Count')}: {reported_total}")
         if d.self_test_reason is not None:
-            lines.append(f"{'':<21}Self-Test Reason: {d.self_test_reason}")
+            lines.append(f"{'':<21}{translate('Self-Test Reason')}: {d.self_test_reason}")
     return "\n".join(lines)
 
 # ---------------------------------------------------------------------------

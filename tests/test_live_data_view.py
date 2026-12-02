@@ -94,7 +94,11 @@ def test_graph_and_instrument_keep_the_same_channel_color_after_filtering(qt_app
     for index, widget in ((1, view.plot), (2, view.gauges)):
         view.tabs.setCurrentIndex(index)
         qt_app.processEvents()
-        image = widget.grab().toImage().convertToFormat(QImage.Format_RGBA8888)
+        # Sample at 2x so an antialiased 1.5-pixel trace has opaque interior pixels.
+        image = QImage(widget.size() * 2, QImage.Format_RGBA8888)
+        image.setDevicePixelRatio(2.0)
+        image.fill(Qt.transparent)
+        widget.render(image)
         pixels = image.constBits().asstring(image.sizeInBytes())
         assert bytes.fromhex(COLORS[1][1:] + "ff") in pixels
         assert bytes.fromhex(COLORS[0][1:] + "ff") not in pixels

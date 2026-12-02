@@ -1,5 +1,7 @@
 """Explicit MS42/MS43 storage backups, separate from ROM identity grafting."""
 
+from operator_text import OperatorText
+import gui_language as ui_language
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
@@ -87,14 +89,14 @@ class _StorageBackupDialog(QDialog):
         self._populating = False
         self._restoring = False
         self._comparison_active = False
-        self.setWindowTitle(f"{snapshot['family']} Storage Backup")
+        ui_language.bind(self, "windowTitle", '{0} Storage Backup', snapshot['family'])
         area = QApplication.primaryScreen().availableGeometry()
         self.resize(min(840, area.width() - 60), min(620, area.height() - 60))
         layout = QVBoxLayout(self)
         toolbar = QHBoxLayout()
-        self.undo_button = QPushButton("Undo")
-        self.redo_button = QPushButton("Redo")
-        self.compare_button = QPushButton("Compare file…")
+        self.undo_button = ui_language.caption(QPushButton("Undo"))
+        self.redo_button = ui_language.caption(QPushButton("Redo"))
+        self.compare_button = ui_language.caption(QPushButton("Compare file…"))
         self.undo_button.clicked.connect(lambda: self._restore_history(-1))
         self.redo_button.clicked.connect(lambda: self._restore_history(1))
         self.compare_button.clicked.connect(self._compare_file)
@@ -114,7 +116,7 @@ class _StorageBackupDialog(QDialog):
         text.setPlainText(inspection + "\n\nRaw bytes (file offsets)\n" + "\n".join(
             f"{offset:04X}  {data[offset:offset + 16].hex(' ').upper()}"
             for offset in range(0, len(data), 16)))
-        self.tabs.addTab(text, "Original / raw bytes")
+        ui_language.tab(self.tabs, text, "Original / raw bytes")
 
         page = QWidget()
         fields_layout = QVBoxLayout(page)
@@ -122,16 +124,15 @@ class _StorageBackupDialog(QDialog):
         self.note = QLabel(self._draft_note)
         self.note.setWordWrap(True)
         fields_layout.addWidget(self.note)
-        self.calibration_button = QPushButton("Load matching calibration…")
-        self.calibration_button.setToolTip(
-            "Use the calibration saved from this ECU to supply limits for additional stored fields. No ECU read is performed.")
+        self.calibration_button = ui_language.caption(QPushButton("Load matching calibration…"))
+        ui_language.bind(self.calibration_button, "toolTip", "Use the calibration saved from this ECU to supply limits for additional stored fields. No ECU read is performed.")
         self.calibration_button.clicked.connect(self._load_calibration)
         fields_layout.addWidget(self.calibration_button)
-        self.calibration_note = QLabel("Optional calibration context: no file loaded.")
+        self.calibration_note = ui_language.caption(QLabel("Optional calibration context: no file loaded."))
         self.calibration_note.setWordWrap(True)
         fields_layout.addWidget(self.calibration_note)
         self.fields = QTableWidget(0, 4)
-        self.fields.setHorizontalHeaderLabels(("Stored field", "Original", "Draft", "File offset"))
+        ui_language.headers(self.fields, ("Stored field", "Original", "Draft", "File offset"))
         self.fields.verticalHeader().hide()
         self.fields.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.fields.setSelectionMode(QAbstractItemView.NoSelection)
@@ -142,21 +143,21 @@ class _StorageBackupDialog(QDialog):
             self.fields.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeToContents)
         self.fields.horizontalHeader().sectionResized.connect(lambda *_: self.fields.resizeRowsToContents())
         fields_layout.addWidget(self.fields, 1)
-        self.tabs.addTab(page, "Verified fields")
+        ui_language.tab(self.tabs, page, "Verified fields")
         knock_page = QWidget()
         knock_layout = QVBoxLayout(knock_page)
-        self.knock_note = QLabel("Stored averaged knock values (raw). Load matching calibration under Verified fields for axes.")
+        self.knock_note = ui_language.caption(QLabel("Stored averaged knock values (raw). Load matching calibration under Verified fields for axes."))
         self.knock_note.setWordWrap(True)
         knock_layout.addWidget(self.knock_note)
         self.knock_table = QTableWidget(16, 4)
         self.knock_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.knock_table.itemChanged.connect(self._knock_changed)
         knock_layout.addWidget(self.knock_table, 1)
-        self.tabs.addTab(knock_page, "Learned knock")
+        ui_language.tab(self.tabs, knock_page, "Learned knock")
         checks_page = QWidget()
         checks_layout = QVBoxLayout(checks_page)
         self.checks = QTableWidget(0, 4)
-        self.checks.setHorizontalHeaderLabels(("Record", "File offset", "Check", "Details"))
+        ui_language.headers(self.checks, ("Record", "File offset", "Check", "Details"))
         self.checks.verticalHeader().hide()
         self.checks.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.checks.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -166,18 +167,18 @@ class _StorageBackupDialog(QDialog):
             self.checks.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeToContents)
         self.checks.itemSelectionChanged.connect(self._update_repair_button)
         checks_layout.addWidget(self.checks, 1)
-        self.repair_button = QPushButton("Repair selected invalid checks")
-        self.repair_button.setToolTip("Preserve the selected records' stored values and repair their checks in this draft. Undo is available.")
+        self.repair_button = ui_language.caption(QPushButton("Repair selected invalid checks"))
+        ui_language.bind(self.repair_button, "toolTip", "Preserve the selected records' stored values and repair their checks in this draft. Undo is available.")
         self.repair_button.clicked.connect(self._repair_checks)
         checks_layout.addWidget(self.repair_button)
-        self.checks_note = QLabel("Checks update automatically for edited fields. Repair accepts the selected record's existing payload.")
+        self.checks_note = ui_language.caption(QLabel("Checks update automatically for edited fields. Repair accepts the selected record's existing payload."))
         self.checks_note.setWordWrap(True)
         checks_layout.addWidget(self.checks_note)
-        self.tabs.addTab(checks_page, "Record checks")
+        ui_language.tab(self.tabs, checks_page, "Record checks")
         self.comparison = QPlainTextEdit()
         self.comparison.setReadOnly(True)
         self.comparison.setPlainText("Choose Compare file to compare the current draft with a saved backup.")
-        self.tabs.addTab(self.comparison, "Comparison")
+        ui_language.tab(self.tabs, self.comparison, "Comparison")
         buttons = QDialogButtonBox(QDialogButtonBox.Cancel)
         self.apply_button = buttons.addButton("Apply to loaded backup", QDialogButtonBox.AcceptRole)
         self.apply_button.setEnabled(False)
@@ -248,14 +249,14 @@ class _StorageBackupDialog(QDialog):
             self.note.setText(str(error))
         else:
             if not definitions:
-                self.note.setText("No verified editable records are available in this backup. Inspection remains available.")
+                ui_language.bind(self.note, "text", "No verified editable records are available in this backup. Inspection remains available.")
         self.fields.setRowCount(len(definitions))
         for row, field in enumerate(definitions):
             label = QTableWidgetItem(f"{field['group']}\n{field['label']}")
             label.setToolTip(label.text())
             self.fields.setItem(row, 0, label)
             self.fields.setItem(row, 1, QTableWidgetItem(storage_format_value(field, field["value"])))
-            self.fields.item(row, 1).setToolTip(f"Stored value: {field['value']}")
+            ui_language.bind(self.fields.item(row, 1), "toolTip", 'Stored value: {0}', field['value'])
             self.fields.item(row, 1).setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             self.fields.setItem(row, 3, QTableWidgetItem(f"0x{field['offset']:04X}"))
             if field["choices"] is not None:
@@ -276,8 +277,7 @@ class _StorageBackupDialog(QDialog):
                 editor.set_raw_value(draft)
                 minimum, maximum = sorted((field["minimum"], field["maximum"]),
                                           key=lambda raw: storage_display_value(field, raw))
-                editor.setToolTip(f"Allowed: {storage_format_value(field, minimum)} to "
-                                  f"{storage_format_value(field, maximum)}. Original stored value: {field['value']}.")
+                ui_language.bind(editor, "toolTip", 'Allowed: {0} to {1}. Original stored value: {2}.', storage_format_value(field, minimum), storage_format_value(field, maximum), field['value'])
                 editor.valueChanged.connect(self._update_changes)
                 editor.lineEdit().textEdited.connect(self._update_changes)
             if field["choices"] is not None and field["offset"] in drafts:
@@ -303,7 +303,7 @@ class _StorageBackupDialog(QDialog):
             self._populate_fields()
             return
         path, _ = QFileDialog.getOpenFileName(
-            self, "Calibration saved from this ECU", "", "Binary Files (*.bin)")
+            self, ui_language.tr("Calibration saved from this ECU"), "", ui_language.file_filters("Binary Files (*.bin)"))
         if not path:
             return
         try:
@@ -313,8 +313,7 @@ class _StorageBackupDialog(QDialog):
             self.note.setText(str(error))
             return
         self._calibration = data
-        self.calibration_note.setText(
-            f"Limits from {Path(path).name}. Use the ECU's current calibration; matching software alone cannot identify tuning changes.")
+        ui_language.bind(self.calibration_note, "text", "Limits from {0}. Use the ECU's current calibration; matching software alone cannot identify tuning changes.", Path(path).name)
         self._populate_fields()
         self._remember_state()
 
@@ -336,15 +335,14 @@ class _StorageBackupDialog(QDialog):
                 display = storage_display_value(field, value)
                 item = QTableWidgetItem(f"{display:.{field.get('decimals', 0)}f}")
                 item.setTextAlignment(Qt.AlignCenter)
-                item.setToolTip(f"0x{field['offset']:04X} · Stored value: {value} · Allowed: "
-                                f"{storage_format_value(field, field['minimum'])} to {storage_format_value(field, field['maximum'])}")
+                ui_language.bind(item, "toolTip", '0x{0} · Stored value: {1} · Allowed: {2} to {3}', f"{field['offset']:04X}", value, storage_format_value(field, field['minimum']), storage_format_value(field, field['maximum']))
                 self.knock_table.setItem(index // 4, index % 4, item)
             if self._calibration is not None:
                 from ms42_ms43_storage_edit import storage_knock_axes
                 axes = storage_knock_axes(self._base_snapshot(), self._calibration)
                 self.knock_table.setVerticalHeaderLabels([f"{value:g} rpm" for value in axes["rpm"]])
                 self.knock_table.setHorizontalHeaderLabels([f"{value:.1f} mg/stroke" for value in axes["load"]])
-                self.knock_note.setText(f"Stored averaged knock values ({unit}), with axes from the loaded calibration.")
+                ui_language.bind(self.knock_note, "text", 'Stored averaged knock values ({0}), with axes from the loaded calibration.', unit)
         except ValueError as error:
             self.knock_note.setText(str(error))
         finally:
@@ -360,8 +358,7 @@ class _StorageBackupDialog(QDialog):
                 raise ValueError()
         except ValueError:
             self._sync_knock()
-            self.knock_note.setText(f"Enter a value from {storage_format_value(field, field['minimum'])} "
-                                   f"to {storage_format_value(field, field['maximum'])}.")
+            ui_language.bind(self.knock_note, "text", 'Enter a value from {0} to {1}.', storage_format_value(field, field['minimum']), storage_format_value(field, field['maximum']))
             return
         self._editors[field["offset"]][1].set_raw_value(value)
         self._sync_knock()
@@ -424,8 +421,8 @@ class _StorageBackupDialog(QDialog):
         from ms42_ms43_storage_edit import compare_storage_fields
 
         path, _ = QFileDialog.getOpenFileName(
-            self, "Compare with saved backup — raw BIN uses the loaded layout", "",
-            "Storage Backups (*.json *.bin);;All Files (*)")
+            self, ui_language.tr("Compare with saved backup — raw BIN uses the loaded layout"), "",
+            ui_language.file_filters("Storage Backups (*.json *.bin);;All Files (*)"))
         if not path:
             return
         try:
@@ -510,17 +507,16 @@ class MS42MS43StorageDesktop:
         self._ms42_ms43_storage_snapshot = None
         self._ms42_ms43_storage_source = ""
         self._ms42_ms43_storage_dirty = False
-        group = QGroupBox("Memory backup and restore")
+        group = ui_language.caption(QGroupBox("Memory backup and restore"), "title")
         grid = QGridLayout(group)
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
         self._ms42_ms43_storage_layout = ConfigComboBox()
-        self._ms42_ms43_storage_layout.setToolTip(
-            "Select the memory to read, or the layout for loading a raw BIN. "
+        ui_language.bind(self._ms42_ms43_storage_layout, "toolTip", "Select the memory to read, or the layout for loading a raw BIN. "
             "Changing this selection does not change the loaded backup.")
         self._ms42_ms43_select_storage_layout()
         grid.addWidget(self._ms42_ms43_storage_layout, 0, 0, 1, 2)
-        self._ms42_ms43_storage_status = QLabel("No storage backup loaded.")
+        self._ms42_ms43_storage_status = ui_language.caption(QLabel("No storage backup loaded."))
         self._ms42_ms43_storage_status.setWordWrap(True)
         grid.addWidget(self._ms42_ms43_storage_status, 1, 0, 1, 2)
         self._ms42_ms43_storage_read = self._op_btn(
@@ -583,7 +579,7 @@ class MS42MS43StorageDesktop:
         self._ms42_ms43_select_storage_layout()
         family, kind = self._ms42_ms43_storage_layout.currentData()
         memory = "EEPROM" if kind == "eeprom" else "Flash Journal" if family == "MS42" else "Flash Banks"
-        self._ms42_ms43_storage_read.setText(f"Read {memory}")
+        ui_language.bind(self._ms42_ms43_storage_read, "text", 'Read {0}', memory)
         self._ms42_ms43_storage_read.setToolTip(
             "Read the selected memory using its RAM agent. " +
             ("This EEPROM has no stock DS2 read fallback." if kind == "eeprom" else
@@ -592,7 +588,7 @@ class MS42MS43StorageDesktop:
                    if (family, kind) == ("MS43", "retained") else
                    "MS42 stores learned values and diagnostic records in this flash journal. "
                    if kind == "retained" else "This is the separate MS43 serial EEPROM. ")
-        self._ms42_ms43_storage_note.setText(
+        ui_language.bind(self._ms42_ms43_storage_note, "text",
             purpose + "Restore Loaded Backup writes the loaded backup to the ECU. "
             "ROM flashing and identity grafting do not run this operation.")
         available = connected and not self._ms42_ms43_link_unavailable()
@@ -612,8 +608,8 @@ class MS42MS43StorageDesktop:
 
     def _ms42_ms43_confirm_storage_discard(self):
         return not self._ms42_ms43_storage_dirty or QMessageBox.question(
-            self, "Discard Edited Storage Backup?",
-            "The loaded storage backup contains unsaved edits. Discard them?",
+            self, ui_language.tr("Discard Edited Storage Backup?"),
+            ui_language.tr("The loaded storage backup contains unsaved edits. Discard them?"),
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
 
     def _ms42_ms43_show_storage(self, snapshot, source, *, edited=False):
@@ -639,14 +635,15 @@ class MS42MS43StorageDesktop:
             status += "\nThis backup contains only FF bytes (empty / erased data)."
             if (snapshot["family"], snapshot["kind"]) == ("MS43", "retained"):
                 status += " Select EEPROM, then Read EEPROM to back up the separate EEPROM."
-        self._ms42_ms43_storage_status.setText(status)
-        self._ms42_ms43_storage_status.setToolTip(f"SHA-256: {sha256(snapshot['data']).hexdigest()}")
+        ui_language.bind(self._ms42_ms43_storage_status, "text", status)
+        ui_language.bind(self._ms42_ms43_storage_status, "toolTip", 'SHA-256: {0}', sha256(snapshot['data']).hexdigest())
 
     def _ms42_ms43_catalog_storage(self, snapshot, source):
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         name = f"{snapshot['family'].lower()}_{snapshot['software_id']}_{snapshot['kind']}_{stamp}.bin"
         return self._backup_mgr.add_data(
-            snapshot["data"], name, variant=snapshot["family"], source=source)
+            snapshot["data"], name, variant=snapshot["family"], source=source,
+            storage_software=snapshot["software_id"])
 
     def _ms42_ms43_read_storage(self):
         from ms42_ms43_storage import read_storage
@@ -667,7 +664,7 @@ class MS42MS43StorageDesktop:
                 self._ms42_ms43_show_storage(snapshot, source)
                 self._save_unarchived_read(snapshot["data"], f"{snapshot['family']}_{kind}.bin", error)
                 return
-            self._log(f"Storage backup saved in Bins: {entry.filename}", "ok")
+            self._log(OperatorText('Storage backup saved in Bins: {0}', entry.filename), "ok")
             self._ms42_ms43_show_storage(snapshot, entry.filename)
             self._refresh_backup_table()
 
@@ -696,9 +693,9 @@ class MS42MS43StorageDesktop:
         elif not connected or (matching and software not in matching):
             choices = matching or revisions
             software, accepted = QInputDialog.getItem(
-                self, f"{family} Storage Firmware",
-                "Select the firmware used by this raw backup.\n"
-                "JSON snapshots retain this information automatically.", choices,
+                self, ui_language.tr('{0} Storage Firmware', family),
+                ui_language.tr("Select the firmware used by this raw backup.\n"
+                "JSON snapshots retain this information automatically."), choices,
                 choices.index(software) if software in choices else 0, False)
             if not accepted:
                 return
@@ -709,8 +706,8 @@ class MS42MS43StorageDesktop:
         from ms42_ms43_storage import decode_snapshot
 
         path, _ = QFileDialog.getOpenFileName(
-            self, "Load Storage Backup — raw BIN uses the selected layout", "",
-            "Storage Backups (*.json *.bin);;All Files (*)")
+            self, ui_language.tr("Load Storage Backup — raw BIN uses the selected layout"), "",
+            ui_language.file_filters("Storage Backups (*.json *.bin);;All Files (*)"))
         if path:
             try:
                 if Path(path).suffix.lower() == ".json":
@@ -719,7 +716,7 @@ class MS42MS43StorageDesktop:
                 else:
                     self._ms42_ms43_load_storage_bytes(Path(path).read_bytes(), Path(path).name)
             except (OSError, ValueError) as error:
-                QMessageBox.warning(self, "Storage Backup Unavailable", str(error))
+                QMessageBox.warning(self, ui_language.tr("Storage Backup Unavailable"), ui_language.operator_message(error))
 
     def _ms42_ms43_save_storage(self):
         from ms42_ms43_storage import encode_snapshot
@@ -728,8 +725,8 @@ class MS42MS43StorageDesktop:
         if snapshot is None:
             return
         path, _ = QFileDialog.getSaveFileName(
-            self, "Save Storage Backup", f"{snapshot['family'].lower()}_{snapshot['kind']}.json",
-            "Storage Snapshot (*.json);;Raw Binary (*.bin)")
+            self, ui_language.tr("Save Storage Backup"), f"{snapshot['family'].lower()}_{snapshot['kind']}.json",
+            ui_language.file_filters("Storage Snapshot (*.json);;Raw Binary (*.bin)"))
         if path:
             try:
                 if Path(path).suffix.lower() == ".bin":
@@ -737,7 +734,7 @@ class MS42MS43StorageDesktop:
                 else:
                     Path(path).write_text(encode_snapshot(snapshot), encoding="utf-8")
             except (OSError, ValueError) as error:
-                QMessageBox.warning(self, "Storage Backup Not Saved", str(error))
+                QMessageBox.warning(self, ui_language.tr("Storage Backup Not Saved"), ui_language.operator_message(error))
             else:
                 self._ms42_ms43_storage_dirty = False
                 self._ms42_ms43_set_storage_source(Path(path).name)
@@ -762,18 +759,15 @@ class MS42MS43StorageDesktop:
         label = ("serial EEPROM" if snapshot["kind"] == "eeprom" else
                  "retained-data journal" if snapshot["family"] == "MS42" else "raw flash banks")
         if QMessageBox.question(
-                self, "Restore Storage Backup",
-                f"Restore {self._ms42_ms43_storage_source} to the {snapshot['family']} {label}?\n\n"
-                "This replaces the selected storage bytes with the loaded backup. "
-                "A complete before-image will be saved before writing; readback is required.\n\n"
-                "Keep ignition ON, the engine STOPPED and the connection stable.",
+                self, ui_language.tr("Restore Storage Backup"),
+                ui_language.tr('Restore {0} to the {1} {2}?\n\nThis replaces the selected storage bytes with the loaded backup. A complete before-image will be saved before writing; readback is required.\n\nKeep ignition ON, the engine STOPPED and the connection stable.', self._ms42_ms43_storage_source, snapshot['family'], label),
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
 
         def task(log_fn, progress_fn):
             def save_before(before, journal_path):
                 entry = self._ms42_ms43_catalog_storage(before, f"ECU {before['kind']} before restore")
-                log_fn(f"Before-image saved in Bins: {entry.filename}; journal: {journal_path}")
+                log_fn(OperatorText('Before-image saved in Bins: {0}; journal: {1}', entry.filename, journal_path))
 
             return restore_storage(self._ds2, snapshot, log_fn=log_fn, progress_cb=progress_fn,
                                    backup_cb=save_before)
@@ -789,17 +783,16 @@ class MS42MS43StorageDesktop:
             source = entry.filename
             self._refresh_backup_table()
         except (OSError, ValueError, BackupIndexError) as error:
-            self._log(f"Storage restore verified; Bins save failed: {error}. "
-                      f"Recovery journal: {result.get('backup_journal', '')}", "warn")
+            self._log(OperatorText('Storage restore verified; Bins save failed: {0}. Recovery journal: {1}', error, result.get('backup_journal', '')), "warn")
         if source is not None or snapshot != self._ms42_ms43_storage_snapshot:
             self._ms42_ms43_show_storage(snapshot, source or "Verified restore")
-        QMessageBox.information(self, "Storage Restored", "The loaded storage backup was written and read back successfully.")
+        QMessageBox.information(self, ui_language.tr("Storage Restored"), ui_language.tr("The loaded storage backup was written and read back successfully."))
 
     def _ms42_ms43_storage_failed(self, error):
         try:
             self._refresh_backup_table()
         except (OSError, ValueError, BackupIndexError) as refresh_error:
-            self._log(f"Bins refresh failed: {refresh_error}", "warn")
+            self._log(OperatorText('Bins refresh failed: {0}', refresh_error), "warn")
         self._ms42_ms43_update_data()
         title = "Storage Verified — Reconnect Required" if getattr(error, "programming_completed", False) else "Storage Restore Stopped"
-        QMessageBox.warning(self, title, str(error))
+        QMessageBox.warning(self, ui_language.tr(title), ui_language.operator_message(error))

@@ -4,7 +4,9 @@ from types import SimpleNamespace
 import pytest
 
 from ds2 import DS2Error, DS2Interface, _xor
+import ms42_ms43_resident as resident
 from ms42_ms43_resident import ResidentReader, ResidentRejected
+from tests.test_ms42_ms43_ram_workflow import response, workflow as workflow
 
 
 class Serial:
@@ -110,6 +112,7 @@ def test_rejected_reply_reports_link_context_without_replaying_request(reader, b
     with pytest.raises(ResidentRejected) as failure:
         reader._exchange(0x02, count=12)
     assert (failure.value.command, failure.value.status) == (0x02, status)
+    assert failure.value.response == bytes((3, 1, status, 3 ^ 1 ^ status))
     detail = " (flash manufacturer check failed)" if status == 0xD0 else ""
     assert str(failure.value) == (
         f"Resident command 0x02 rejected (0x{status:02X}){detail} ({baud} baud, parity N)")
@@ -119,8 +122,14 @@ def test_rejected_reply_reports_link_context_without_replaying_request(reader, b
 
 
 def test_resident_rejection_keeps_two_argument_constructor():
-    assert str(ResidentRejected(0x73, 0xD0)) == (
+    error = ResidentRejected(0x73, 0xD0)
+    assert error.response == b""
+    assert str(error) == (
         "Resident command 0x73 rejected (0xD0) (flash manufacturer check failed)")
+    reply = bytearray.fromhex("03 01 B4 B6")
+    error = ResidentRejected(2, 0xB4, response=reply)
+    reply[2] = 0
+    assert error.response == bytes.fromhex("03 01 B4 B6")
 
 
 @pytest.mark.parametrize("address,length", [(-2, 2), (1, 2), (0, 3), (0, -2), (0xFFFFFE, 4)])
@@ -152,3 +161,156 @@ def test_cancellation_after_one_chunk_does_not_send_another(reader):
     with pytest.raises(RuntimeError, match="cancelled"):
         reader._read(0x80000, 512, progress)
     assert len(reader.transport._ser.requests) == 1
+
+
+def _entry_probe(workflow, monkeypatch, replies=()):
+    """Reuse the existing qualified fake peer and production enter/parser."""
+    ecu, peer = workflow
+    entry = resident.select_reader(ecu)
+    trace = dict(formats=[], requests=[], terminals=[])
+    pending = list(replies)
+    loader, purge, write = peer.loader, peer.reset_input_buffer, peer.write
+    host_format = entry._host_format
+    purged_at = [None]
+
+    def scripted_loader(command, args):
+        if command == 2 and not peer.resident_baud_selected and pending:
+            reply = pending.pop(0)
+            if reply is not None:
+                peer.initial_probes += 1
+                return reply
+        return loader(command, args)
+
+    def record_format(baud, parity):
+        host_format(baud, parity)
+        trace["formats"].append((baud, parity, resident.time.monotonic()))
+
+    def record_purge():
+        purge()
+        purged_at[0] = resident.time.monotonic()
+
+    def record_write(message):
+        if peer.mode == "resident":
+            now = resident.time.monotonic()
+            trace["requests"].append((message[2], peer.baudrate, now, now - purged_at[0]))
+        return write(message)
+
+    def diagnostic(event, fields):
+        trace["terminals"].append((event, dict(fields), resident.time.monotonic()))
+
+    monkeypatch.setattr(peer, "loader", scripted_loader)
+    monkeypatch.setattr(peer, "reset_input_buffer", record_purge)
+    monkeypatch.setattr(peer, "write", record_write)
+    monkeypatch.setattr(entry, "_host_format", record_format)
+    ecu.transport.diagnostic_fn = diagnostic
+    return ecu, peer, entry, trace
+
+
+def _assert_entry_not_replayed(peer):
+    assert [args for mode, command, args in peer.requests if mode == "ds2" and command == 0x90] == [
+        bytes.fromhex("FC 00 00 00"), peer.image[0x3F60:0x3F64]]
+    uploads = [args for mode, command, args in peer.requests if mode == "ds2" and command == 7]
+    assert len(uploads) == 1
+    assert uploads[0][:5] == b"\x00" + peer.profile["ram"].to_bytes(3, "big") + b"\x18"
+    assert peer.requests.count(("ds2", 0x53, b"\xFC")) == 1
+    assert not any(mode == "resident" and command in (0x71, 0x78, 0x79)
+                   for mode, command, _ in peer.requests)
+
+
+def test_startup_wait_changes_ms43_only(workflow, monkeypatch):
+    ecu, peer, entry, trace = _entry_probe(workflow, monkeypatch)
+    entry.enter()
+    first = trace["requests"][0]
+    assert first[:2] == (2, 9600)
+    assert first[2] - trace["formats"][0][2] == pytest.approx(.25 if ecu.family == "MS43" else .1)
+    assert peer.initial_probes == 1 and entry._entry_protocol == "resident"
+    _assert_entry_not_replayed(peer)
+
+
+@pytest.mark.parametrize("workflow", ["MS43"], indirect=True)
+def test_first_exact_b4_retries_only_identity_after_settle(workflow, monkeypatch):
+    ecu, peer, entry, trace = _entry_probe(workflow, monkeypatch, [response(stock=False, status=0xB4)])
+    logs = []
+    entry.enter(log_fn=logs.append)
+    initial = [item for item in trace["requests"] if item[:2] == (2, 9600)]
+    failure_time = next(at for event, fields, at in trace["terminals"]
+                        if event == "request_failed" and fields.get("status") == 0xB4)
+    assert len(initial) == 2
+    assert initial[0][2] - trace["formats"][0][2] == pytest.approx(.25)
+    assert [item[3] for item in initial] == pytest.approx([0, 0])
+    assert initial[1][2] - failure_time == pytest.approx(.1)
+    assert len([line for line in logs if "B4" in line]) == 1
+    assert entry._entry_protocol == "resident"
+    assert [command for mode, command, _ in peer.requests if mode == "resident"] == [2, 2, 1, 2]
+    _assert_entry_not_replayed(peer)
+
+
+@pytest.mark.parametrize("workflow", ["MS43"], indirect=True)
+@pytest.mark.parametrize("second", ["B4", "timeout", "bad_xor", "wrong_identity"])
+def test_b4_retry_second_fault_is_terminal(workflow, monkeypatch, second):
+    bad = response(stock=False, status=0xB4)
+    second_reply = {
+        "B4": bad,
+        "timeout": b"",
+        "bad_xor": bad[:-1] + bytes((bad[-1] ^ 1,)),
+        "wrong_identity": response(b"WRONG-ID0000", stock=False),
+    }[second]
+    _, peer, entry, _ = _entry_probe(workflow, monkeypatch, [bad, second_reply])
+    with pytest.raises(DS2Error):
+        entry.enter()
+    assert peer.initial_probes == 2 and entry._entry_protocol is None
+    assert [command for mode, command, _ in peer.requests if mode == "resident"] == [2, 2]
+    _assert_entry_not_replayed(peer)
+
+
+@pytest.mark.parametrize("workflow", ["MS43"], indirect=True)
+@pytest.mark.parametrize("fault", ["oversized_B4", "bad_xor", "wrong_address", "truncated", "other_status"])
+def test_initial_b4_requires_exact_validated_negative_frame(workflow, monkeypatch, fault):
+    bad = response(stock=False, status=0xB4)
+    wrong_address = bytes((3, 2, 0xB4))
+    reply = {
+        "oversized_B4": response(b"\x00", stock=False, status=0xB4),
+        "bad_xor": bad[:-1] + bytes((bad[-1] ^ 1,)),
+        "wrong_address": wrong_address + bytes((_xor(wrong_address),)),
+        "truncated": bad[:-1],
+        "other_status": response(stock=False, status=0xB5),
+    }[fault]
+    _, peer, entry, _ = _entry_probe(workflow, monkeypatch, [reply])
+    with pytest.raises(DS2Error):
+        entry.enter()
+    assert peer.initial_probes == 1 and entry._entry_protocol is None
+    assert [command for mode, command, _ in peer.requests if mode == "resident"] == [2]
+    _assert_entry_not_replayed(peer)
+
+
+@pytest.mark.parametrize("workflow", ["MS42"], indirect=True)
+def test_ms42_initial_b4_remains_terminal(workflow, monkeypatch):
+    _, peer, entry, _ = _entry_probe(workflow, monkeypatch, [response(stock=False, status=0xB4)])
+    with pytest.raises(ResidentRejected):
+        entry.enter()
+    assert peer.initial_probes == 1
+    _assert_entry_not_replayed(peer)
+
+
+@pytest.mark.parametrize("workflow", ["MS43"], indirect=True)
+def test_b4_after_an_initial_timeout_does_not_gain_another_probe(workflow, monkeypatch):
+    _, peer, entry, _ = _entry_probe(workflow, monkeypatch, [b"", response(stock=False, status=0xB4)])
+    with pytest.raises(ResidentRejected):
+        entry.enter()
+    assert peer.initial_probes == 2 and entry._entry_protocol is None
+    _assert_entry_not_replayed(peer)
+
+
+@pytest.mark.parametrize("workflow", ["MS43"], indirect=True)
+def test_cancellation_after_b4_prevents_retry_transmission(workflow, monkeypatch):
+    ecu, peer, entry, trace = _entry_probe(workflow, monkeypatch, [response(stock=False, status=0xB4)])
+
+    def check():
+        if any(fields.get("status") == 0xB4 for _, fields, _ in trace["terminals"]):
+            raise RuntimeError("cancelled before identity retry")
+
+    ecu.operation_check = check
+    with pytest.raises(RuntimeError, match="cancelled before identity retry"):
+        entry.enter()
+    assert peer.initial_probes == 1 and entry._entry_protocol is None
+    _assert_entry_not_replayed(peer)

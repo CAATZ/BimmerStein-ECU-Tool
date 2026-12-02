@@ -141,6 +141,42 @@ def test_ms43_partial_requires_context_and_accepts_exact_small_context():
         image.correct_checksums(partial, "MS43", source)
 
 
+def test_ms43_read_reports_crc_and_monitor_independently():
+    full, _ = image.correct_checksums(synthetic_image("MS43"), "MS43")
+    tune = bytearray(image.extract_calibration(full))
+    context = bytearray(full[0x6FDB8:0x6FDE0])
+
+    def summary(data, reference=None):
+        return image.calibration_read_summary(image.checksum_status(data, "MS43", reference))
+
+    assert summary(full) == summary(tune, context) == "Calibration CRC16 valid. Monitor checksum valid."
+    assert summary(tune) == "Calibration CRC16 valid. Monitor checksum unverified."
+    context[0] ^= 1  # Change only the monitor's seed.
+    assert summary(tune, context) == "Calibration CRC16 valid. Monitor checksum mismatch."
+    tune[0x3FE0] ^= 1  # Change only the stored calibration CRC.
+    assert summary(tune) == "Calibration CRC16 mismatch. Monitor checksum unverified."
+
+
+def test_ms43_capture_only_accepts_a_usable_reference_from_the_matching_program():
+    source = synthetic_image("MS43")
+    tune = image.extract_calibration(source)
+    requested = []
+
+    def fetch(address, size):
+        requested.append((address, size))
+        return source[0x6FDB8:0x6FDE0]
+
+    with pytest.raises(ValueError, match="does not match"):
+        image.ms43_tune_read_context(tune, "430056", fetch)
+    assert requested == []
+    assert image.ms43_tune_read_context(tune, "430069", fetch) == source[0x6FDB8:0x6FDE0]
+    assert requested == [(0xEFDB8, 40)]
+    with pytest.raises(ValueError, match="40 bytes"):
+        image.ms43_tune_read_context(tune, "430069", lambda address, size: bytes(39))
+    with pytest.raises(ValueError, match="word range"):
+        image.ms43_tune_read_context(tune, "430069", lambda address, size: b"\xff" * size)
+
+
 @pytest.mark.parametrize("family", ["MS42", "MS43"])
 @pytest.mark.parametrize("malformation", ["zero_count", "too_many", "reversed", "outside", "self"])
 def test_invalid_crc_descriptors_refuse_without_mutation(family, malformation):

@@ -287,6 +287,9 @@ for _family in ("ignition_cut_v18", "launch_control_v18"):
 _EDITABLE_PARAMETER_FAMILIES["ignition_cut_v19"] = _EDITABLE_PARAMETER_FAMILIES["ignition_cut_v18"]
 _EDITABLE_PARAMETER_FAMILIES["launch_control_v19"] = _EDITABLE_PARAMETER_FAMILIES["launch_control_v18"]
 _EDITABLE_PARAMETER_FAMILIES["ignition_cut_v20"] = _EDITABLE_PARAMETER_FAMILIES["ignition_cut_v19"]
+_EDITABLE_PARAMETER_FAMILIES["ignition_cut_v21"] = _EDITABLE_PARAMETER_FAMILIES["ignition_cut_v20"]
+_EDITABLE_PARAMETER_FAMILIES["ignition_cut_v22"] = _EDITABLE_PARAMETER_FAMILIES["ignition_cut_v20"]
+_EDITABLE_PARAMETER_FAMILIES["ignition_cut_v23"] = _EDITABLE_PARAMETER_FAMILIES["ignition_cut_v22"]
 _EDITABLE_PARAMETER_FAMILIES["launch_control_v20"] = _EDITABLE_PARAMETER_FAMILIES["launch_control_v19"]
 
 
@@ -445,7 +448,7 @@ def normalize_parameter_value(parameter, value):
                            int(parameter.get("decimals", 0)))
 
 
-def parameter_feedback(parameters, values=None, *, revision=None):
+def parameter_feedback(parameters, values=None, *, revision=None, translate=str.format):
     """Explain draft control relationships without changing or saving any values."""
     specs = {parameter["id"]: parameter for parameter in parameters}
     drafts = values or {}
@@ -459,14 +462,14 @@ def parameter_feedback(parameters, values=None, *, revision=None):
     feedback = {}
     if all(key in specs for key in ("LC_SW", "LC_ARMSPEED", "LC_MAXSPEED", "LC_MINTPS")):
         if selected("LC_SW") == "off":
-            feedback["LC_ARMSPEED"] = "Launch is off; arming and release settings are retained."
+            feedback["LC_ARMSPEED"] = translate("Launch is off; arming and release settings are retained.")
         elif selected("LC_SW") not in ("always", "pin80", "pin81", "pin82"):
-            feedback["LC_ARMSPEED"] = "Choose Always or a supported switch input before enabling launch."
+            feedback["LC_ARMSPEED"] = translate("Choose Always or a supported switch input before enabling launch.")
         elif "LC_CUTTYPE" in specs and selected("LC_CUTTYPE") not in ("fuel", "ignition"):
-            feedback["LC_ARMSPEED"] = "Choose Fuel cut or Ignition cut before enabling launch."
+            feedback["LC_ARMSPEED"] = translate("Choose Fuel cut or Ignition cut before enabling launch.")
         elif (selected("LC_SW") != "always" and "LC_CLUTCHPOL" in specs
               and selected("LC_CLUTCHPOL") not in ("active_high", "active_low")):
-            feedback["LC_ARMSPEED"] = "Choose Active-high or Active-low for the selected switch input."
+            feedback["LC_ARMSPEED"] = translate("Choose Active-high or Active-low for the selected switch input.")
         else:
             try:
                 arm, release, throttle = (number(key) for key in
@@ -474,14 +477,14 @@ def parameter_feedback(parameters, values=None, *, revision=None):
                 if release <= arm:
                     raise ValueError
                 feedback["LC_ARMSPEED"] = (
-                    f"Arms below {arm:.0f} km/h with throttle at least {throttle} {specs['LC_MINTPS']['units']}. "
-                    f"Releases at {release:.0f} km/h or below that throttle. "
-                    f"After release, rearming requires speed below {arm:.0f} km/h. "
-                    + ("Always skips the switch only." if selected("LC_SW") == "always" else
+                    translate("Arms below {0} km/h with throttle at least {1} {2}. Releases at {3} km/h or below that throttle. "
+                              "After release, rearming requires speed below {4} km/h.",
+                              f"{arm:.0f}", throttle, specs['LC_MINTPS']['units'], f"{release:.0f}", f"{arm:.0f}")
+                    + " " + translate("Always skips the switch only." if selected("LC_SW") == "always" else
                        "The switch must be asserted to arm. Switch release keeps the limiter latch but ends optional fixed timing.")
                 )
             except (PatchError, InvalidOperation, ValueError):
-                feedback["LC_ARMSPEED"] = "Choose valid throttle and speeds, with maximum speed above arm speed, to preview launch arming."
+                feedback["LC_ARMSPEED"] = translate("Choose valid throttle and speeds, with maximum speed above arm speed, to preview launch arming.")
     for prefix, limit_id, angle_id in (("CUT", "CUTRPM", "CUT_IGN_ANGLE"),
                                       ("LC", "LC_MAXRPM", "LC_CUT_IGN_ANGLE")):
         hyst_id, range_id, ipw_id = (prefix + suffix for suffix in ("_HYST", "_RETARD_RANGE", "_IPW"))
@@ -497,16 +500,16 @@ def parameter_feedback(parameters, values=None, *, revision=None):
                 raise PatchError("invalid cut RPM")
             hyst = Decimal(0) if selected(hyst_id) == "@legacy_zero" else number(hyst_id)
             effective_hyst = hyst if hyst < limit else Decimal(0)
-            fallback = "Hysteresis at or above cut RPM uses zero hysteresis. " if hyst >= limit and hyst else ""
+            fallback = translate("Hysteresis at or above cut RPM uses zero hysteresis.") + " " if hyst >= limit and hyst else ""
             feedback[hyst_id] = (
-                f"{fallback}Spark cut starts at {limit:.0f} RPM when armed. "
-                + (f"Spark resumes below {limit - effective_hyst:.0f} RPM." if limit else
-                   "RPM alone cannot release spark cut at a zero cut RPM.")
+                translate("{0}Spark cut starts at {1} RPM when armed.", fallback, f"{limit:.0f}") + " "
+                + (translate("Spark resumes below {0} RPM.", f"{limit - effective_hyst:.0f}") if limit else
+                   translate("RPM alone cannot release spark cut at a zero cut RPM."))
             )
             if inactive:
-                feedback[hyst_id] = "Ignition mode only. " + feedback[hyst_id]
+                feedback[hyst_id] = translate("Ignition mode only.") + " " + feedback[hyst_id]
         except (PatchError, InvalidOperation):
-            feedback[hyst_id] = "Enter valid cut RPM and hysteresis values to preview spark release."
+            feedback[hyst_id] = translate("Enter valid cut RPM and hysteresis values to preview spark release.")
             effective_hyst = None
         if range_id in specs and angle_id in specs:
             angle = selected(angle_id)
@@ -514,29 +517,29 @@ def parameter_feedback(parameters, values=None, *, revision=None):
                 width = number(range_id)
                 if limit is None or not 0 < width < limit:
                     raise ValueError
-                text = f"Timing range: {limit - width:.0f} RPM to below {limit:.0f} RPM when enabled."
+                text = translate("Timing range: {0} RPM to below {1} RPM when enabled.", f"{limit - width:.0f}", f"{limit:.0f}")
                 if angle.startswith("@"):
-                    text += " Fixed angle is off." if angle == "@off" else " Fixed angle is disabled."
+                    text += " " + translate("Fixed angle is off." if angle == "@off" else "Fixed angle is disabled.")
                 else:
                     number(angle_id)
                     if not inactive and effective_hyst is not None and effective_hyst >= width:
-                        text += " As RPM falls, spark stays cut through this range and resumes below it."
+                        text += " " + translate("As RPM falls, spark stays cut through this range and resumes below it.")
                 if inactive:
-                    text += " Inactive for the selected cut type."
-                text += " Native fuel limits and fault protection can suspend this timing range."
+                    text += " " + translate("Inactive for the selected cut type.")
+                text += " " + translate("Native fuel limits and fault protection can suspend this timing range.")
             except (PatchError, InvalidOperation, ValueError):
-                text = ("Fixed angle is off. To preview its unused range, choose valid cut RPM "
+                text = translate("Fixed angle is off. To preview its unused range, choose valid cut RPM "
                         "and a positive timing range smaller than cut RPM." if angle == "@off" else
                         "Choose valid cut RPM and a positive timing range smaller than cut RPM.")
             feedback[range_id] = text
         if ipw_id in specs and not inactive and not selected(ipw_id).startswith("@"):
-            feedback[ipw_id] = (
+            feedback[ipw_id] = translate(
                 "Fixed base pulse applies only during spark cut, not throughout the timing range. "
                 "ECU injector corrections still apply; native fuel cuts can still stop injection. "
                 "0 ms is a zero base pulse, not a command to switch injection off."
             )
-            if revision in ("V18", "V19", "V20"):
-                feedback[ipw_id] += " Uses native fueling if the requested pulse cannot fit the validated timing interval."
+            if revision in ("V18", "V19", "V20", "V21", "V22", "V23"):
+                feedback[ipw_id] += " " + translate("Uses native fueling if the requested pulse cannot fit the validated timing interval.")
     return feedback
 
 
@@ -889,6 +892,19 @@ def _dependent_ids(data, all_patches, effective_ids, patch_id):
     return dependents
 
 
+def missing_selected_requirements(patch, present_ids):
+    """Default requirements still missing after accounting for selected or installed alternatives."""
+    return [required for required in patch.get("requires", ())
+            if required not in present_ids
+            and present_ids.isdisjoint(patch_ms41.compatible_requirements(patch, required))]
+
+
+def _missing_requirements(patch, all_patches, installed_ids):
+    return [required for required in missing_selected_requirements(patch, installed_ids)
+            if not (required == "amd_flash" and any(
+                _installed_revision_satisfies(all_patches, required, pid) for pid in installed_ids))]
+
+
 def installed_dependents(data, patch_id):
     """Effective installed patches that directly require ``patch_id``."""
     all_patches = patch_ms41.load_patches()
@@ -969,15 +985,7 @@ def available_patches(data):
                 errs.append(problem)
         # Prior AMD drivers still support TOP protection. Other dependencies
         # require exact current bytes; supersession alone does not prove compatibility.
-        missing_requirements = [
-            required_id for required_id in p.get("requires", [])
-            if installed and not any(
-                required_id == installed_id or (
-                    required_id == "amd_flash"
-                    and _installed_revision_satisfies(
-                        all_patches, required_id, installed_id))
-                for installed_id in effective_ids)
-        ]
+        missing_requirements = _missing_requirements(p, all_patches, effective_ids) if installed else []
         if missing_requirements:
             errs.append(
                 "MISSING REQUIRED PATCH: " + ", ".join(missing_requirements))
@@ -992,6 +1000,11 @@ def available_patches(data):
             "tested": p.get("tested", False),
             **_display_metadata(p),
             "requires": p.get("requires", []),
+            "compatible_requires": {
+                default: [pid for pid in alternatives if pid in all_patches and
+                          (not all_patches[pid].get("deprecated") or installed and pid in effective_ids)]
+                for default, alternatives in p.get("compatible_requires", {}).items()
+            },
             "conflicts": p.get("conflicts", []),
             "ok": len(errs) == 0,
             "badge": "OK" if not errs else "; ".join(errs),
@@ -1015,24 +1028,31 @@ def available_patches(data):
             if legacy_required_by:
                 legacy["required_by"] = legacy_required_by
             entry["legacy"].append(legacy)
-        if p.get("allow_direct_upgrade") and entry["legacy"]:
+        direct = p.get("allow_direct_upgrade")
+        if entry["legacy"] and (direct is True or direct and all(
+                item["id"] in direct for item in entry["legacy"])):
             entry["can_upgrade"] = not errs
         out.append(entry)
     return out
 
 
-def collisions(selected_ids):
-    """Return the set of OTHER patch ids whose byte-edits overlap the current selection."""
-    patches = patch_ms41.load_patches()
+def collisions(selected_ids, patches=None):
+    """Return unselected patch IDs excluded by a declared conflict or overlapping edits."""
+    if patches is None:
+        patches = patch_ms41.load_patches()
+    selected_ids = set(selected_ids)
     sel_ranges = []
+    declared_conflicts = set()
     for pid in selected_ids:
         if pid in patches:
             sel_ranges += patch_ms41._ranges(patches[pid])
+            declared_conflicts.update(patches[pid].get("conflicts", ()))
     blocked = set()
     for pid, p in patches.items():
         if pid in selected_ids:
             continue
-        if any(patch_ms41._overlap(a, b) for a in sel_ranges for b in patch_ms41._ranges(p)):
+        if (pid in declared_conflicts or selected_ids.intersection(p.get("conflicts", ()))
+                or any(patch_ms41._overlap(a, b) for b in patch_ms41._ranges(p) for a in sel_ranges)):
             blocked.add(pid)
     return blocked
 
@@ -1087,16 +1107,7 @@ def build_image(base_data, selected_ids, marker=None):
         result, all_patches)
     effective_after_build = installed_ids - shadowed_ids
     missing = {
-        patch_id: [
-            required_id
-            for required_id in all_patches[patch_id].get("requires", [])
-            if not any(
-                required_id == installed_id or (
-                    required_id == "amd_flash"
-                    and _installed_revision_satisfies(
-                        all_patches, required_id, installed_id))
-                for installed_id in effective_after_build)
-        ]
+        patch_id: _missing_requirements(all_patches[patch_id], all_patches, effective_after_build)
         for patch_id in installed_ids - shadowed_ids
     }
     missing = {

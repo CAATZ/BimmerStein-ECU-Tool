@@ -333,11 +333,19 @@ def test_worker_reports_failure_without_success_or_completed_write_replay(
     monkeypatch.setattr(window, "_show_flash_complete", lambda *args: completed.append(args))
     programmed = fault != "finalize"
     error_type = protocol.ProgrammingCompletedError if programmed else protocol.FlashInterrupted
-    with pytest.raises(error_type):
-        window._ms42_ms43_write(target_image(peer, "tune"), "offline.bin", "tune")
+    notices = []
+    monkeypatch.setattr(QMessageBox, "critical", lambda _, title, body: notices.append((title, body)))
+    monkeypatch.setattr(QMessageBox, "warning", lambda _, title, body: notices.append((title, body)))
+    window._ms42_ms43_write(target_image(peer, "tune"), "offline.bin", "tune")
     assert len(worker_runner.results) == 1 and worker_runner.results[0][0] is False
+    assert isinstance(worker_runner.results[0][1], error_type)
+    assert notices == [("Programming Completed — Follow-up Failed" if programmed else "Operation Failed",
+                        str(worker_runner.results[0][1]))]
     assert not completed and ecu.last_write.completed is programmed
     assert ecu.can_retry_write is not programmed
     assert peer.agent_finalizations == 1 and peer.restored is programmed
     window._set_all_buttons_enabled(True)
-    assert window.btn_native_recovery.isEnabled() is not programmed
+    if programmed:
+        assert window.btn_native_recovery.isHidden() and not window.btn_native_recovery.isEnabled()
+    else:
+        assert window.btn_native_recovery.isEnabled() and window.btn_native_recovery.text() == "Retry Same Image"

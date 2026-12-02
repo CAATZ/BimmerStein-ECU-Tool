@@ -1,6 +1,7 @@
 import hashlib
 import importlib.util
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -9,6 +10,13 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def _documented_beta_version():
+    notes = (ROOT / "RELEASE_NOTES.md").read_text(encoding="utf-8")
+    match = re.search(r"(?m)^Version (\d+\.\d+\.\d+b\d+)\b", notes)
+    assert match, "RELEASE_NOTES.md must identify the beta version"
+    return match.group(1)
 
 
 def test_default_windows_build_uses_the_supported_compiler():
@@ -199,6 +207,60 @@ def test_msvc_runtime_verifier_rejects_modified_dependency_copy(tmp_path, monkey
         module._verify_msvc_runtime(packaged.parent)
 
 
+@pytest.mark.parametrize("architecture", ["x86", "x64"])
+def test_nuitka_msvc_runtime_uses_one_registered_crt(tmp_path, monkeypatch, architecture):
+    spec = importlib.util.spec_from_file_location("verify_redist", ROOT / "packaging/verify_dist.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "HOST_ARCHITECTURE", architecture)
+    monkeypatch.setattr(module.sys, "version_info", (3, 14, 6))
+    monkeypatch.setattr(module.sys, "base_prefix", str(tmp_path))
+    monkeypatch.setenv("ProgramFiles(x86)", str(tmp_path / "Program Files (x86)"))
+    vswhere = tmp_path / "Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+    vswhere.parent.mkdir(parents=True)
+    vswhere.touch()
+    install = tmp_path / "custom location/BuildTools"
+    monkeypatch.setattr(module.subprocess, "check_output", lambda *args, **kwargs: str(install) + "\n")
+    package = tmp_path / "dist"
+    package.mkdir()
+    cpp_names = ("MSVCP140.dll", "MSVCP140_1.dll", "CONCRT140.dll")
+    for name in cpp_names:
+        (package / name).write_bytes(b"Qt wheel")
+    other_arch = "x86" if architecture == "x64" else "x64"
+    wrong_arch = install / "VC/Redist/MSVC/14.99" / other_arch / "Microsoft.VC143.CRT"
+    wrong_arch.mkdir(parents=True)
+    for name in cpp_names:
+        (wrong_arch / name).write_bytes(b"Qt wheel")
+    with pytest.raises(RuntimeError, match="No matching installed"):
+        module._nuitka_msvc_runtime_sources(package, staging=True)
+    for version in ("14.9", "14.44"):
+        directory = install / "VC/Redist/MSVC" / version / architecture / "Microsoft.VC143.CRT"
+        directory.mkdir(parents=True)
+        for name in cpp_names:
+            (directory / name).write_bytes(f"{architecture}-{version}-{name}".encode())
+    for name in module.NUITKA_MSVC_RUNTIME_FILES[:2]:
+        (tmp_path / name).write_bytes(b"CPython")
+
+    with pytest.raises(RuntimeError, match="No matching installed"):
+        module._verify_msvc_runtime(package, backend="nuitka")
+    sources = module._nuitka_msvc_runtime_sources(package, staging=True)
+    assert (Path("VCRUNTIME140_1.dll") in sources) == (architecture == "x64")
+    for name, (source, _) in sources.items():
+        (package / name).write_bytes(source.read_bytes())
+    verified = module._verify_msvc_runtime(package, backend="nuitka")
+    assert {verified[name]["source"] for name in cpp_names} == {"MSVC 14.44 redistributable"}
+    for name in cpp_names:
+        (package / name).write_bytes(f"{architecture}-14.9-{name}".encode())
+    assert module._verify_msvc_runtime(package, backend="nuitka")[cpp_names[0]]["source"] == (
+        "MSVC 14.9 redistributable")
+    (package / cpp_names[-1]).write_bytes(f"{architecture}-14.44-{cpp_names[-1]}".encode())
+    with pytest.raises(RuntimeError, match="No matching installed"):
+        module._verify_msvc_runtime(package, backend="nuitka")
+    monkeypatch.setattr(module.sys, "version_info", (3, 14, 5))
+    with pytest.raises(RuntimeError, match="requires CPython 3.14.6"):
+        module._nuitka_msvc_runtime_sources(package, staging=True)
+
+
 def test_tracked_license_inventory_matches_verifier():
     path = ROOT / "packaging" / "verify_dist.py"
     spec = importlib.util.spec_from_file_location("bimmerstein_verify_licenses", path)
@@ -295,8 +357,9 @@ def test_release_packaging_requires_explicit_license_gates():
     assert "b[1-9]\\d*" in build_text
 
     building = (ROOT / "BUILDING.md").read_text(encoding="utf-8")
-    assert "-Version 0.1.0b20" in building
-    assert "v0.1.0b20" in building
+    version = _documented_beta_version()
+    assert f"-Version {version}" in building
+    assert f"v{version}" in building
     assert "Nuitka" in building and "x86" in building
 
 
@@ -310,10 +373,12 @@ def test_inno_installer_uses_bimmerstein_identity_and_per_user_install():
     assert "SetupShortcutSuffix" not in installer
     assert "ArchitecturesAllowed=x86compatible" in installer
     assert 'Name: "{app}\\plugins\\__pycache__"' in installer
-    assert '#define AppVersion "0.1.0b20"' in installer
-    assert '#define AppDisplayVersion "0.1.0 Beta 20"' in installer
-    assert '#define AppNumericVersion "0.1.0.20"' in installer
-    assert r'#define SourceDir "..\release\BimmerStein-ECU-Tool-0.1.0b20-Windows-x64"' in installer
+    version = _documented_beta_version()
+    base, beta = version.rsplit("b", 1)
+    assert f'#define AppVersion "{version}"' in installer
+    assert f'#define AppDisplayVersion "{base} Beta {beta}"' in installer
+    assert f'#define AppNumericVersion "{base}.{beta}"' in installer
+    assert rf'#define SourceDir "..\release\BimmerStein-ECU-Tool-{version}-Windows-x64"' in installer
     assert 'SetupAppName "BimmerStein ECU Tool (' not in installer
     assert "AppPublisher=CAATZ" in installer
     assert "PrivilegesRequired=lowest" in installer
@@ -323,7 +388,13 @@ def test_inno_installer_uses_bimmerstein_identity_and_per_user_install():
     assert "BimmerStein-ECU-Tool-{#AppVersion}-Windows-{#Architecture}-Setup" in installer
     assert "SetupIconFile=..\\assets\\bimmerstein_ecu_tool.ico" in installer
     assert "LicenseFile={#SourceDir}\\LICENSE.txt" in installer
-    assert "InfoBeforeFile={#SourceDir}\\RELEASE_NOTES.md" in installer
+    for language, release_notes in (("en", "RELEASE_NOTES.md"),
+                                    ("esMX", r"languages\es-MX\RELEASE_NOTES.md"),
+                                    ("frFR", r"languages\fr-FR\RELEASE_NOTES.md")):
+        rule = next(line for line in installer.splitlines() if line.startswith(f'Name: "{language}";'))
+        assert f'InfoBeforeFile: "{{#SourceDir}}\\{release_notes}"' in rule
+    assert "esMX.LanguageName=Spanish" in installer.splitlines()
+    assert "frFR.LanguageName=French" in installer.splitlines()
     assert 'Name: "desktopicon"' in installer
     assert 'Filename: "{app}\\BimmerStein ECU Tool.exe"' in installer
     assert "DefaultGroupName={#SetupAppName}" in installer
@@ -383,13 +454,34 @@ def test_nuitka_build_is_explicit_and_separate():
 
     entry = (ROOT / "packaging" / "nuitka_entry.py").read_text(encoding="utf-8")
     assert "sys.frozen = True" in entry
-    assert "MS41FlashGUI" in entry
-    assert "window.show_fitted()" in entry
+    assert entry.index("sys.frozen = True") < entry.index("from gui import run_gui")
+    assert "raise SystemExit(run_gui())" in entry
 
     requirements = (ROOT / "requirements-build.txt").read_text(encoding="utf-8")
     assert "nuitka==4.1.3" in requirements
     assert "ordered-set==4.1.0" in requirements
     assert "zstandard==0.25.0" in requirements
+
+
+def test_nuitka_startup_reports_unreadable_catalogue(monkeypatch):
+    import runpy
+    from unittest.mock import Mock
+    from PyQt5 import QtWidgets
+    import gui
+    from backup_manager import BackupIndexError
+
+    error = BackupIndexError("Cannot read the Bins index")
+    message = Mock()
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    monkeypatch.setattr(QtWidgets, "QApplication", Mock())
+    monkeypatch.setattr(gui, "configure_application", Mock())
+    monkeypatch.setattr(gui, "install_exception_handler", Mock())
+    monkeypatch.setattr(gui, "MS41FlashGUI", Mock(side_effect=error))
+    monkeypatch.setattr(QtWidgets.QMessageBox, "critical", message)
+    with pytest.raises(SystemExit) as stopped:
+        runpy.run_path(str(ROOT / "packaging/nuitka_entry.py"), run_name="__main__")
+    assert stopped.value.code == 1 and sys.frozen
+    message.assert_called_once_with(None, "Backup Catalogue Error", str(error))
 
 
 def test_nuitka_checks_both_ms42_ms43_payloads_even_when_tests_are_skipped():
@@ -609,8 +701,9 @@ def test_build_rewrites_source_links_for_packaged_readme():
     assert 'href="LICENSE.txt">License</a>' in text
     assert '(BimmerStein-ECU-Tool-User-Manual.pdf)' in text
     assert "'(LICENSE.txt)'" in text
-    assert "Replace('(docs/MS42_MS43.md)', '(MS42_MS43.md)')" in text
-    assert 'Copy-Item -LiteralPath "docs\\MS42_MS43.md" -Destination $appDir' in text
+    assert "Replace('(docs/MS42_MS43.md', '(MS42_MS43.md')" in text
+    assert 'Get-Content -Raw -LiteralPath "docs\\MS42_MS43.md"' in text
+    assert 'WriteAllText((Join-Path $appDir "MS42_MS43.md"), $familyGuide' in text
     assert '"User manual (web-readable Markdown)"' in text
     assert '"Build and release instructions"' in text
     assert '@("Run from source", "Verify and build", "Project layout")' in text

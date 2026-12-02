@@ -7,14 +7,14 @@
   "verification": "Focused reference-image tests cover spark and fuel interventions, release and native speed faults. Bench and on-car validation remain required.",
   "title": "Launch Control / 2-step",
   "user_description": "Launch control with independent fuel thresholds and hysteresis, or shared ignition cut. Optional fixed fuel-cut ignition angle and independent ignition-cut RPM-region timing; native protection takes priority.",
-  "description": "MS41.0 Launch Control V20 requires Ignition Cut V20. The ECU evaluates spark cutoff at charge time and releases Launch on a diagnosed vehicle-speed fault.",
+  "description": "MS41.0 Launch Control V20 uses the shared Ignition Cut engine (V21, V22 or V23). The ECU evaluates spark cutoff at charge time and releases Launch on a diagnosed vehicle-speed fault.",
   "target": "MS41.0",
   "recompute": [
     "program",
     "cal"
   ],
   "requires": [
-    "ignition_cut_v20_ms410"
+    "ignition_cut_v23_ms410"
   ],
   "conflicts": [
     "launch_control_v4_ms410",
@@ -238,5 +238,21 @@
   "validation": "Needs testing",
   "cal_defaults": {
     "LC_RETARD_RANGE": 6
+  },
+  "compatible_requires": {
+    "ignition_cut_v23_ms410": [
+      "ignition_cut_v20_ms410",
+      "ignition_cut_v21_r1_ms410",
+      "ignition_cut_v21_r2_ms410",
+      "ignition_cut_v21_r3_ms410",
+      "ignition_cut_v21_r4_ms410",
+      "ignition_cut_v21_r5_ms410",
+      "ignition_cut_v21_r6_ms410",
+      "ignition_cut_v21_r7_ms410",
+      "ignition_cut_v21_r8_ms410",
+      "ignition_cut_v21_r9_ms410",
+      "ignition_cut_v21_ms410",
+      "ignition_cut_v22_ms410"
+    ]
   }
 }

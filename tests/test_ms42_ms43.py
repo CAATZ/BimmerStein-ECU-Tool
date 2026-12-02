@@ -660,8 +660,18 @@ def test_write_chunk_bound_and_erased_word_skipping():
     assert reconstructed == data
 
 
-def test_ambiguous_write_is_not_retried_and_retains_explicit_recovery(monkeypatch):
+@pytest.mark.parametrize("reuse_config_read", [False, True])
+def test_ambiguous_write_is_not_retried_and_retains_explicit_recovery(monkeypatch, reuse_config_read):
     ecu, image, events = make_write("MS43")
+    backups = []
+    def save_before_write(data, source):
+        assert not events
+        backups.append((data, source))
+    candidate = protocol.ConfigBackupCandidate.from_read(ecu, ecu, image) if reuse_config_read else None
+    def read_full(**kw):
+        assert not reuse_config_read
+        return image
+    ecu.read_full = read_full
     original = ecu._flash
     def fail(op, address, data=b"", **kw):
         original(op, address, data, **kw)
@@ -670,7 +680,8 @@ def test_ambiguous_write_is_not_retried_and_retains_explicit_recovery(monkeypatc
     ecu._flash = fail
     journal = Journal()
     with pytest.raises(FlashInterrupted) as raised:
-        ecu.write_full(image, correct_checksum=False, journal=journal)
+        ecu.write_full(image, correct_checksum=False, journal=journal, prewrite_backup=save_before_write,
+                       config_backup=candidate)
     assert raised.value.completion_unknown
     assert sum(event[0] == 2 for event in events) == 1
     assert ecu.is_open and ecu.write_state.destructive_started
@@ -683,6 +694,50 @@ def test_ambiguous_write_is_not_retried_and_retains_explicit_recovery(monkeypatc
     ecu._flash = original
     result = ecu.retry_write(journal=Journal())
     assert result.completed and ecu._pending_image is None
+    assert backups == [(image, "diagnostic-ds2")]
+
+
+@pytest.mark.parametrize("problem", ["short", "other_ecu", "reopened", "mutated", "wrong_software", "unknown_route"])
+def test_unusable_config_capture_takes_fresh_full_backup(problem):
+    ecu, image, events = make_write("MS42")
+    original = bytearray(image)
+    original[0] ^= 1
+    if problem == "wrong_software":
+        original[ecu.profile.sw_offset:ecu.profile.sw_offset + 6] = b"0110XX"
+    if problem == "short":
+        original = original[ecu.profile.calibration_offset:][:ecu.profile.partial_size]
+    owner = make_write("MS42")[0] if problem == "other_ecu" else ecu
+    reader = object() if problem == "unknown_route" else owner
+    candidate = protocol.ConfigBackupCandidate.from_read(owner, reader, original)
+    if problem == "reopened":
+        ecu.transport._ser = SimpleNamespace(baudrate=9600)
+    elif problem == "mutated":
+        ecu.last_write = protocol.WriteState("MS42", "full")
+    reads, backups = [], []
+    def read_full(**kw):
+        reads.append("read")
+        return image
+    def save_backup(data, source):
+        assert not events
+        backups.append((data, source))
+    ecu.read_full = read_full
+    ecu.write_full(image, config_backup=candidate, prewrite_backup=save_backup,
+                   correct_checksum=False, journal=Journal())
+    assert reads == ["read"] and backups == [(image, "diagnostic-ds2")]
+
+
+def test_unarchivable_config_original_stops_before_any_programming():
+    ecu, image, events = make_write("MS43")
+    reader = SimpleNamespace(ecu=ecu, read_source="ECU RAM agent read")
+    candidate = protocol.ConfigBackupCandidate.from_read(ecu, reader, image)
+    ecu.read_full = lambda **kw: pytest.fail("Full raw backup is already available")
+    def fail_archive(data, source):
+        assert data == image and source == "raw-ram" and not events
+        raise OSError("catalogue is full")
+    with pytest.raises(FlashInterrupted, match="catalogue is full"):
+        ecu.write_full(image, config_backup=candidate, prewrite_backup=fail_archive,
+                       correct_checksum=False, journal=Journal())
+    assert not events and not ecu.write_state.destructive_started and not ecu.can_retry_write
 
 
 def test_recovery_does_not_reuse_a_reopened_transport():
@@ -912,7 +967,7 @@ def test_adaptation_masks_and_empty_selection(family, group, mask):
     assert link.calls == [(0x12, 0x43, bytes((mask, 4)))]
 
 
-def test_ews_sync_prepares_only_after_a2_and_reset_conditional_second_step():
+def test_ews_alignment_prepares_only_after_a2_and_reset_conditional_second_step():
     responses = iter((reply(status=0xA2), reply(b"\x00")))
     ecu = MS42MS43ECU(Link(lambda *_: next(responses)), "MS43")
     assert ecu.sync_ews()["code"] == 0

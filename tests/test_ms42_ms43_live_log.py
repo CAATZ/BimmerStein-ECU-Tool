@@ -103,3 +103,45 @@ def test_family_viewer_hint_keeps_other_ecu_csv_units_and_metadata(family):
     assert parsed["display_specs"][name] == display_specs([(name, unit)])[name]
     assert parsed["series"][1]["unit"] == "V"
     assert parsed["display_specs"]["Battery Voltage"]["maximum"] == 20
+
+
+def test_desktop_saved_log_uses_active_xml_for_matching_channels(qapp, tmp_path, monkeypatch):
+    import logger_definition_registry as registry
+    from live_data_view import LiveDataView, show_log
+    from tests.test_ms42_ms43_live import imported_definition
+
+    path = imported_definition(tmp_path)
+    path.write_text(path.read_text().replace('format="0"', 'format="0" gauge_min="-10" gauge_max="10" gauge_step="2"'))
+    selection = registry.LoggerDefinitionRegistry(directory=tmp_path / "selection")
+    selection.import_file(path)
+    monkeypatch.setattr(registry, "LoggerDefinitionRegistry", lambda: selection)
+    recording = tmp_path / "limiter.csv"
+    recording.write_bytes(b"Time,Test [u],Ignition Supply Voltage,Electric Fan Request\n0,-1,12.5,128\n")
+    dialog = show_log(None, recording)
+    try:
+        view = dialog.findChild(LiveDataView)
+        assert view.specs["Test"] == {"kind": "dial", "minimum": -10, "maximum": 10, "step": 2}
+        assert view.series["Test"]["values"] == [-1] and view.series["Test"]["unit"] == "u"
+        assert view.specs["Ignition Supply Voltage"]["kind"] == "dial"
+        assert "Electric Fan Request" not in view.specs
+    finally:
+        dialog.close()
+
+
+def test_replay_keeps_the_recorded_unit_and_can_open_logs_with_an_unreadable_definition(tmp_path, monkeypatch):
+    import logger_definition_registry as registry
+    from live_log import selected_log_definition
+    from tests.test_ms42_ms43_live import imported_definition
+
+    path = imported_definition(tmp_path)
+    path.write_text(path.read_text().replace('name="Test"', 'name="Engine RPM"'))
+    selection = registry.LoggerDefinitionRegistry(directory=tmp_path / "selection")
+    selection.import_file(path)
+    monkeypatch.setattr(registry, "LoggerDefinitionRegistry", lambda: selection)
+    payload = b"Time,Engine RPM\n0,800\n"
+    parsed = parse_log(payload, selected_log_definition())
+    assert parsed["series"][0]["unit"] == "RPM"
+    assert parsed["display_specs"]["Engine RPM"] == parse_log(payload)["display_specs"]["Engine RPM"]
+    selection.active_path().write_text("<broken")
+    assert selected_log_definition() is None
+    assert parse_log(payload, selected_log_definition())["series"][0]["values"] == [800]

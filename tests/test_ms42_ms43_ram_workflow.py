@@ -486,7 +486,7 @@ def test_authorization_timeout_preserves_only_unchanged_challenge_phase(workflow
     ("startup_late", 2, 1), ("startup_silent", 3, 0),
     ("startup_partial", 1, 0), ("postbaud_silent", 1, 1),
 ])
-def test_only_empty_initial_identity_reply_can_retry_without_replaying_entry(
+def test_startup_no_reply_budget_does_not_replay_entry(
         workflow, fault, initial_probes, baud_commands):
     ecu, peer = workflow
     peer.fault = fault

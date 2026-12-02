@@ -138,6 +138,47 @@ class WriteState:
     target_sha256: str | None = None
 
 
+@dataclass(frozen=True, eq=False)
+class ConfigBackupCandidate:
+    """Original bytes read for one live configuration review."""
+    ecu: object
+    serial: object
+    previous_write: object
+    data: bytes
+    source: str
+
+    @classmethod
+    def from_read(cls, ecu, reader, data):
+        source = ""
+        if reader is ecu:
+            source = "diagnostic-ds2"
+        elif (getattr(reader, "ecu", None) is ecu and getattr(reader, "read_source", None)
+              in ("ECU RAM loader read", "ECU RAM agent read")):
+            source = "raw-ram"
+        return cls.bind_to_session(ecu, data, source)
+
+    @classmethod
+    def bind_to_session(cls, ecu, data, source):
+        """Bind verified original bytes and their recorded provenance to the current writer."""
+        serial = getattr(getattr(ecu, "transport", None), "_ser", None)
+        return cls(ecu, serial, getattr(ecu, "last_write", None), bytes(data), source)
+
+    def is_current(self, ecu):
+        return (self.ecu is ecu and getattr(ecu, "is_open", True)
+                and self.serial is getattr(getattr(ecu, "transport", None), "_ser", None)
+                and self.previous_write is getattr(ecu, "last_write", None))
+
+    def matches_full_backup(self, ecu, live):
+        if (self.source not in ("raw-ram", "diagnostic-ds2") or self.serial is None
+                or len(self.data) != ecu.FULL_SIZE or not self.is_current(ecu)):
+            return False
+        try:
+            identity = image_identity(self.data, ecu.family)
+        except ValueError:
+            return False
+        return all(identity[key] == live[key] for key in ("family", "hardware_id", "software_id"))
+
+
 class FlashInterrupted(DS2Error):
     def __init__(self, error, state):
         self.state = state
@@ -318,10 +359,17 @@ class MS42MS43ECU:
             raise DS2Error("Invalid hardware/software identity characters")
         return {"family": self.family, "hardware_id": hardware, "software_id": software}
 
-    def identify(self):
+    def identify(self, *, require_history=True):
         info = self._identity_fields()
         info["raw_ident"] = self.raw_ident
-        pointer, raw = read_aif(self)
+        try:
+            pointer, raw = read_aif(self)
+        except (DS2Error, OSError, ValueError) as error:
+            if require_history:
+                raise
+            self._check_operation()
+            info.update(vin=None, vin_error=f"Programming history unavailable: {error}")
+            return info
         info.update(aif_address=pointer, aif_raw=raw)
         try:
             history = decode_aif(raw)
@@ -582,7 +630,8 @@ class MS42MS43ECU:
 
     def _write(self, data, *, full, progress_cb, log_fn, verify, checksum_context,
                correct_checksum, journal, recovering=False, use_ram=False,
-               use_agent=False, write_boot=False, preserve_identity=True, boot_backup=None):
+               use_agent=False, write_boot=False, preserve_identity=True, boot_backup=None,
+               prewrite_backup=None, config_backup=None):
         if type(preserve_identity) is not bool:
             raise ValueError("preserve_identity must be True or False")
         if self._pending_storage is not None:
@@ -593,6 +642,8 @@ class MS42MS43ECU:
             raise ValueError("Boot updates require a full image and the custom RAM agent")
         if boot_backup is not None and not write_boot:
             raise ValueError("A raw boot backup requires a boot write")
+        if boot_backup is not None and prewrite_backup is not None:
+            raise ValueError("Choose one pre-write backup destination")
         if self._pending_image is not None and not recovering:
             raise DS2Error("An incomplete write is retained; explicitly retry the same image")
         image = bytes(data)
@@ -652,8 +703,6 @@ class MS42MS43ECU:
             validate_boot_image(image, self.family)
             writer.write_boot = True
             writer.preserve_identity = preserve_identity
-            if not recovering:
-                writer.boot_backup = boot_backup
         target_hash = sha256(image).hexdigest()
         if journal is None:
             from app_paths import mutable_path
@@ -671,6 +720,9 @@ class MS42MS43ECU:
                            journal_path=str(journal.path) if hasattr(journal, "path") else None,
                            target_sha256=target_hash)
         state.destructive_started = recovering
+        if (config_backup is not None and (prewrite_backup is None
+                                           or not config_backup.matches_full_backup(self, live))):
+            config_backup = None
         self.last_write = state
         self._pending_image = image
         self._pending_live = dict(live)
@@ -681,7 +733,26 @@ class MS42MS43ECU:
         self._pending_preserve_identity = preserve_identity
         self._pending_writer = writer
         total = sum(region[2] for region in regions)
+        def save_backup(data, source, *, reused=False):
+            if len(data) != self.FULL_SIZE:
+                raise ValueError("The pre-write backup must contain the complete 512 KiB image")
+            if prewrite_backup is not None:
+                prewrite_backup(data, source)
+            else:
+                boot_backup(data)
+            journal.append("prewrite_backup_saved", source=source, size=len(data), sha256=sha256(data).hexdigest(),
+                           reused_config_read=reused)
+            if reused and log_fn:
+                send_to_sink(log_fn, "Pre-write backup saved from the full image read for ECU Config.")
+
+        backup_requested = prewrite_backup is not None or boot_backup is not None
         try:
+            if config_backup is not None and config_backup.source == "raw-ram":
+                state.phase = "archive original full read"
+                save_backup(config_backup.data, config_backup.source, reused=True)
+                backup_requested = False
+            if writer is not None and backup_requested:
+                writer.prewrite_backup = save_backup
             stock_fallback = False
             if writer is not None:
                 state.phase = "RAM handoff"
@@ -709,6 +780,11 @@ class MS42MS43ECU:
                             raise
                         journal.append("baud_fallback", baud=writer.profile["baud"], error=str(error))
             if writer is None:
+                if backup_requested:
+                    state.phase = "diagnostic full backup"
+                    original = (config_backup.data if config_backup is not None
+                                else self.read_full(progress_cb=progress_cb, log_fn=log_fn))
+                    save_backup(original, "diagnostic-ds2", reused=config_backup is not None)
                 state.phase = "unlock"
                 journal.append("unlock_requested")
                 if stock_fallback:
@@ -802,18 +878,21 @@ class MS42MS43ECU:
 
     def write_full(self, data, progress_cb=None, log_fn=None, *, verify=False,
                    checksum_context=None, correct_checksum=True, journal=None, use_ram=False,
-                   use_agent=False, write_boot=False, preserve_identity=True, boot_backup=None):
+                   use_agent=False, write_boot=False, preserve_identity=True, boot_backup=None,
+                   prewrite_backup=None, config_backup=None):
         return self._write(data, full=True, progress_cb=progress_cb, log_fn=log_fn, verify=verify,
                            checksum_context=checksum_context, correct_checksum=correct_checksum,
                            journal=journal, use_ram=use_ram, use_agent=use_agent, write_boot=write_boot,
-                           preserve_identity=preserve_identity, boot_backup=boot_backup)
+                           preserve_identity=preserve_identity, boot_backup=boot_backup,
+                           prewrite_backup=prewrite_backup, config_backup=config_backup)
 
     def write_tune(self, data, progress_cb=None, log_fn=None, *, verify=False,
                    checksum_context=None, correct_checksum=True, journal=None, use_ram=False,
-                   use_agent=False):
+                   use_agent=False, prewrite_backup=None, config_backup=None):
         return self._write(data, full=False, progress_cb=progress_cb, log_fn=log_fn, verify=verify,
                            checksum_context=checksum_context, correct_checksum=correct_checksum,
-                           journal=journal, use_ram=use_ram, use_agent=use_agent)
+                           journal=journal, use_ram=use_ram, use_agent=use_agent,
+                           prewrite_backup=prewrite_backup, config_backup=config_backup)
 
     write_partial = write_tune
 

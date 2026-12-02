@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 from xml.etree import ElementTree as ET
 
 import pytest
@@ -8,6 +9,30 @@ from external_patch_library import ExternalPatchLibrary
 from ms42_ms43_image import correct_checksums
 from tests.test_ms42_ms43_image import synthetic_image
 from tests.test_ms42_ms43_xdf_patches import fixture
+
+
+@pytest.mark.parametrize("failures", [1, 4])
+def test_xdf_import_retries_short_windows_rename_locks(tmp_path, monkeypatch, failures):
+    xdf = fixture(tmp_path, [("Cluster", [(0x48110, b"\xff", b"\x01")])])
+    library = ExternalPatchLibrary(tmp_path / "library")
+    rename = Path.rename
+    calls = []
+    def locked(path, destination):
+        calls.append(path)
+        if len(calls) <= failures:
+            error = PermissionError("catalog still open")
+            error.winerror = 5
+            raise error
+        return rename(path, destination)
+    monkeypatch.setattr(Path, "rename", locked)
+    monkeypatch.setattr("external_patch_library.time.sleep", lambda _delay: None)
+    if failures == 4:
+        with pytest.raises(PermissionError):
+            library.import_file(xdf)
+        assert not list((library.directory / "catalogs").iterdir())
+    else:
+        digest = library.import_file(xdf)
+        assert library.catalog(digest).digest == digest and len(calls) == 2
 
 
 def test_equivalent_edits_from_two_views_share_the_recorded_undo(tmp_path):

@@ -102,6 +102,7 @@ def _layout(node, base, size, rows, columns):
                 row_step=row_step, col_step=col_step, endian="little" if flags & 2 else "big",
                 signed=bool(flags & 1), mask=0, slope=slope, intercept=intercept,
                 units=node.findtext("units", ""), decimals=max(0, min(12, _number(node.findtext("decimalpl"), 2))),
+                declared_decimals=node.find("decimalpl") is not None,
                 minimum=minimum, maximum=maximum)
 
 
@@ -294,12 +295,15 @@ def read_field(field, image):
             labels = [_value(layout, image, r, c) for r in range(layout["rows"]) for c in range(layout["columns"])]
         axes[name] = dict(title=axis["title"], units=axis["units"], read_only=field["read_only"] or axis["read_only"],
                           values=labels)
+        if "data" in axis and axis["data"].get("declared_decimals", True):
+            axes[name]["decimals"] = axis["data"]["decimals"]
     summary = field_summary(field)
     reason = _can_image_reason(field, image)
     if reason:
         summary.update(read_only=True, reason=reason)
     return dict(**summary, values=values, axes=axes, minimum=data["minimum"],
-                maximum=data["maximum"], decimals=data["decimals"])
+                maximum=data["maximum"], decimals=data["decimals"],
+                display_decimals=data["decimals"] if data.get("declared_decimals", True) or field.get("can_view") == "arbid" else None)
 
 
 def write_field(field, image, value, *, row=0, column=0, axis="z"):

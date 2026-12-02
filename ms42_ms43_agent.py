@@ -254,7 +254,6 @@ class AgentReader(ResidentReader):
 class AgentWriter(AgentReader, ResidentWriter):
     operation = "write"
     chunk_size = BLOCK_SIZE
-    boot_backup = None
 
     def run(self, image, regions, **kwargs):
         from ms42_ms43_image import image_identity
@@ -265,16 +264,6 @@ class AgentWriter(AgentReader, ResidentWriter):
         return super().run(image, regions, **kwargs)
 
     def _prepare_image(self, image, regions, journal, state, log_fn, progress_cb):
-        if self.boot_backup is not None:
-            state.phase = "raw boot backup"
-            original_flash = self._read(0x80000, FLASH_SIZE, progress_cb)
-            try:
-                self.boot_backup(original_flash)
-            except Exception:
-                self.active = False
-                self.finish(log_fn)
-                raise
-            self.boot_backup = None
         if self.write_boot and getattr(self, "preserve_identity", False):
             from ms42_ms43_identity import IDENTITY_OFFSET, IDENTITY_SIZE, PAIRING_POINTERS, graft_identity
 

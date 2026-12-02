@@ -27,8 +27,7 @@ def corrected(image):
 
 
 def current_ids(suffix):
-    revision = "v20"
-    return ["ignition_cut_" + revision + suffix, "launch_control_" + revision + suffix]
+    return ["ignition_cut_v23" + suffix, "launch_control_v20" + suffix]
 
 
 @pytest.mark.parametrize("family,suffix,old_ig,old_lc", VARIANTS)
@@ -115,8 +114,11 @@ def test_v14_partial_predecessor_launch_fails_closed(family, suffix, old_ig, old
     damaged = bytearray(image)
     timing = patches[old_lc]["cave"]["retard_entries"]["timing"]
     damaged[timing] ^= 1
-    with pytest.raises(patch_ms41.PatchError, match="PARTIAL predecessor dependency"):
-        patch_ms41.build(corrected(damaged), [current_ids(suffix)[0]])
+    damaged = bytearray(corrected(damaged))
+    before = bytes(damaged)
+    with pytest.raises(patch_ms41.PatchError, match="Ignition Cut V23 needs program space already in use"):
+        patch_ms41.build(damaged, [current_ids(suffix)[0]])
+    assert damaged == before
 
 
 @pytest.mark.parametrize("with_launch", [False, True])
@@ -124,7 +126,7 @@ def test_v14_partial_predecessor_launch_fails_closed(family, suffix, old_ig, old
 def test_ms410_v14_to_v15_preserves_configuration_and_removal(with_launch, transitional_fix, monkeypatch):
     patches = patch_ms41.load_patches()
     ignition, launch = "ignition_cut_v15_ms410", "launch_control_v15_ms410"
-    # Retain this exact historical transition while V20 is the active catalog.
+    # Exercise this historical V14-to-V15 transition after V15 was retired.
     for patch_id in (ignition, launch):
         patches[patch_id] = dict(patches[patch_id], deprecated=False)
     monkeypatch.setattr(patch_ms41, "load_patches", lambda: patches)

@@ -65,7 +65,8 @@ def test_checksum_correction_default_preserves_source_and_directory(
         QFileDialog, "getOpenFileName", lambda *args: (str(source), ""))
 
     def save_dialog(_parent, _title, suggested, _filter):
-        assert suggested == str(directory / "rom_cksum.bin")
+        assert os.path.dirname(suggested) == str(directory)
+        assert os.path.basename(suggested).startswith("rom_cksum_") and suggested.endswith(".bin")
         return suggested, ""
 
     monkeypatch.setattr(QFileDialog, "getSaveFileName", save_dialog)
@@ -73,7 +74,8 @@ def test_checksum_correction_default_preserves_source_and_directory(
     gui.MS41FlashGUI._on_fix_file(window)
 
     assert source.read_bytes() == original
-    assert (directory / "rom_cksum.bin").read_bytes() == corrected
+    output, = directory.glob("rom_cksum_*.bin")
+    assert output.read_bytes() == corrected
 
 
 def test_release_build_info_uses_packaged_metadata(tmp_path, monkeypatch):
@@ -180,6 +182,46 @@ def test_support_bundle_session_log_requires_explicit_opt_in(
             assert "native-fast-journal.jsonl" in archive.namelist()
         with zipfile.ZipFile(tmp_path / "with.zip") as archive:
             assert "session-log.txt" in archive.namelist()
+    finally:
+        window.close()
+
+
+def test_support_bundle_keeps_family_journals_including_earlier_failures(tmp_path, monkeypatch):
+    from ds2_fast_safety import OperationJournal
+
+    monkeypatch.setenv("BIMMERSTEIN_DATA_DIR", str(tmp_path))
+    backups = tmp_path / "backups"
+    journals = backups / "ms42_ms43" / "journals"
+    with OperationJournal(journals / "PRIVATE-old.jsonl", operation="ms43_tune_write",
+                          metadata={"family": "MS43", "route": "resident", "port": "PRIVATE"}) as journal:
+        journal.finish("aborted", phase="RAM handoff", error_type="ResidentRejected",
+                       command=2, status=0xB4, error="PRIVATE")
+    with OperationJournal(journals / "PRIVATE-new.jsonl", operation="ms42_full_write") as journal:
+        journal.finish("success", verified=True, bytes_written=0x80000)
+    with OperationJournal(backups / "bsl" / "bsl_MS42_PRIVATE.jsonl", operation="hardware_bsl",
+                          metadata={"family": "MS42", "backup": "PRIVATE"}) as journal:
+        journal.finish("success")
+    (backups / "bsl" / "bsl_MS42_PRIVATE.bin").write_bytes(b"PRIVATE")
+    (backups / "bsl" / "unrelated.jsonl").write_text("PRIVATE")
+
+    app, window = _gui()
+    try:
+        destination = tmp_path / "support.zip"
+        monkeypatch.setattr(gui.QFileDialog, "getSaveFileName", lambda *_: (str(destination), ""))
+        monkeypatch.setattr(gui.QMessageBox, "warning", lambda *_: gui.QMessageBox.No)
+        monkeypatch.setattr(gui.QMessageBox, "information", lambda *_: None)
+        window._on_export_support_bundle()
+        with zipfile.ZipFile(destination) as archive:
+            names = [n for n in archive.namelist() if n.startswith("ms42-ms43-journal")]
+            assert len(names) == 3
+            assert set(names) <= set(json.loads(archive.read("manifest.json"))["contents"])
+            records = [json.loads(line) for n in names for line in archive.read(n).splitlines()]
+            assert {r["operation"] for r in records} == {"ms43_tune_write", "ms42_full_write", "hardware_bsl"}
+            failed = [r["fields"] for r in records if r["operation"] == "ms43_tune_write"]
+            assert failed == [{"metadata": {"family": "MS43", "route": "resident"}},
+                              {"outcome": "aborted", "phase": "RAM handoff", "error_type": "ResidentRejected",
+                               "command": 2, "status": 0xB4}]
+            assert all("PRIVATE" not in n and b"PRIVATE" not in archive.read(n) for n in archive.namelist())
     finally:
         window.close()
 
@@ -490,7 +532,7 @@ def test_default_width_keeps_tabs_and_long_config_identity_readable(qapp, tmp_pa
     filename = window.lbl_config_file
     assert path.name in filename.text()
     assert filename.toolTip() == filename.text()
-    assert 0 < filename.width() < filename.fontMetrics().horizontalAdvance(filename.text())
+    assert filename.width() >= filename.fontMetrics().horizontalAdvance(filename.text())
     assert window._config_scroll.horizontalScrollBar().maximum() == 0
     for group in window._config_section_groups.values():
         for label in group.findChildren(gui.QLabel):
@@ -1493,6 +1535,10 @@ def test_agent_read_archives_to_bins_before_optional_copy(monkeypatch, tmp_path)
 
 
 def test_bins_and_open_file_load_the_same_shared_eeprom_target(monkeypatch, tmp_path):
+    import backup_manager
+    backups = tmp_path / "backups"
+    monkeypatch.setattr(backup_manager, "BACKUP_DIR", str(backups))
+    monkeypatch.setattr(backup_manager, "INDEX_FILE", str(backups / "index.json"))
     app, w = _gui()
     try:
         image = bytearray(gui.eeprom_ram.EEPROM_SIZE)
@@ -1500,12 +1546,7 @@ def test_bins_and_open_file_load_the_same_shared_eeprom_target(monkeypatch, tmp_
         image[-1] = 0xA5
         path = tmp_path / "bins-eeprom.bin"
         path.write_bytes(image)
-        entry = type("Entry", (), {
-            "filename": path.name,
-            "file_type": "EEPROM",
-            "variant": "MS41.0",
-            "path": str(path),
-        })()
+        entry = w._backup_mgr.add_data(image, path.name, variant="MS41.0")
         monkeypatch.setattr(w, "_selected_backup", lambda: entry)
 
         w._on_backup_open_eeprom()
@@ -1899,7 +1940,7 @@ def test_ch341a_read_does_not_clear_uncertain_state_if_bins_save_fails(
             lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("disk full")),
         )
         monkeypatch.setattr(
-            QMessageBox, "warning", staticmethod(lambda *_a, **_k: None))
+            QMessageBox, "warning", staticmethod(lambda *_a, **_k: QMessageBox.Discard))
 
         def run_now(task_fn, on_success=None, on_failure=None):
             del on_failure
@@ -1993,24 +2034,34 @@ def test_backup_filename_excludes_invalid_live_identity_characters(monkeypatch):
         w.close()
 
 
-@pytest.mark.parametrize(("mode", "size", "save_copy"), [
-    ("full", MS41ECU.FULL_ROM_SIZE, False),
-    ("tune", MS41ECU.TUNE_SIZE, True),
+@pytest.mark.parametrize(("mode", "route", "entry_mode", "save_copy", "expected_source"), [
+    ("full", "legacy_ds2", "auto", False, "ECU read (stock DS2)"),
+    ("full", "native_ds2", "auto", False, "ECU read (stock DS2)"),
+    ("full", "softbsl", "auto", False, "ECU read (raw Soft-BSL RAM)"),
+    ("full", "softbsl", "retained", False, "ECU read (raw Soft-BSL RAM)"),
+    ("tune", "legacy_ds2", "auto", True, "ECU read"),
 ])
 def test_flash_read_saves_to_bins_before_optional_copy(
-        mode, size, save_copy, tmp_path, monkeypatch):
+        mode, route, entry_mode, save_copy, expected_source, tmp_path, monkeypatch):
     app, w = _gui()
     try:
-        data = bytes([0x5A]) * size
+        data = bytes([0x5A]) * (MS41ECU.FULL_ROM_SIZE if mode == "full" else MS41ECU.TUNE_SIZE)
         copy_path = tmp_path / f"{mode}-operator-copy.bin"
         w._ds2 = object()
         w._connection_port = "COM_TEST"
         events = []
-        monkeypatch.setattr(w, "_auto_transfer_route", lambda: "legacy_ds2")
-        monkeypatch.setattr(
-            w, "_ds2_read",
-            lambda which, progress_fn, log_fn:
-                (events.append(("read", which)), data)[1])
+        def read(which, *args, **kwargs):
+            events.append(("read", which))
+            return data
+        monkeypatch.setattr(w, "_auto_transfer_route", lambda: route)
+        monkeypatch.setattr(w, "_softbsl_entry_mode", lambda: entry_mode)
+        monkeypatch.setattr(w, "_fast_chip_family", lambda: "amd")
+        monkeypatch.setattr(w, "_confirm_ram_read", lambda: True)
+        monkeypatch.setattr(w, "_ds2_read", read)
+        monkeypatch.setattr(w, "_native_fast_read_with_fallback", read)
+        monkeypatch.setattr(w, "_run_via_softbsl", lambda op, log, progress: op("port", progress, log))
+        monkeypatch.setattr(gui.softbsl_service, "read_image", lambda port, which, *a, **kw: read(which))
+        monkeypatch.setattr(gui.softbsl_service, "read_boot_recovery", lambda session, which, *a: read(which))
 
         entry = type("Entry", (), {
             "filename": f"catalogued-{mode}.bin",
@@ -2066,7 +2117,7 @@ def test_flash_read_saves_to_bins_before_optional_copy(
         assert events == [("read", mode), ("archive", mode), ("prompt", mode)]
         assert archived["data"] == data
         assert archived["mode"] == mode
-        assert archived["source"] == "ECU read"
+        assert archived["source"] == expected_source
         assert w._session_backup_read is True
         if mode == "full":
             assert w._last_full_read == data
@@ -2086,6 +2137,29 @@ def test_flash_read_saves_to_bins_before_optional_copy(
         w._ds2 = None
         w._connection_port = None
         w.close()
+
+
+@pytest.mark.parametrize("entry,accepted", [("auto", False), ("auto", True), ("retained", False)])
+def test_ms41_ram_read_confirms_new_entry_before_starting(monkeypatch, entry, accepted):
+    app, window = _gui()
+    try:
+        window._ds2 = object()
+        monkeypatch.setattr(window, "_auto_transfer_route", lambda: "softbsl")
+        monkeypatch.setattr(window, "_softbsl_entry_mode", lambda: entry)
+        monkeypatch.setattr(window, "_fast_chip_family", lambda: "amd")
+        workers, prompts = [], []
+        monkeypatch.setattr(window, "_run_task", lambda worker, **kwargs: workers.append(worker))
+        def confirm(parent, title, message, choices, default):
+            prompts.append(message)
+            assert "engine STOPPED" in message and "restarts the ECU" in message
+            return QMessageBox.Yes if accepted else QMessageBox.No
+        monkeypatch.setattr(QMessageBox, "question", confirm)
+        window._on_read("tune")
+        assert bool(prompts) == (entry != "retained")
+        assert bool(workers) == (entry == "retained" or accepted)
+    finally:
+        window._ds2 = None
+        window.close()
 
 
 def test_flash_read_wrong_size_is_not_saved_or_offered_for_copy(monkeypatch):
@@ -3231,6 +3305,108 @@ def test_tune_guard_uses_program_compatibility_not_live_cal_id(monkeypatch):
         w.close()
 
 
+@pytest.mark.parametrize("route,entry_mode,backup", [
+    ("legacy_ds2", "normal", "off"),
+    ("native_ds2", "normal", "full"),
+    ("legacy_ds2", "normal", "short"),
+    ("softbsl", "retained", "full"),
+    ("softbsl", "retained", "disk_error"),
+    ("softbsl", "retained", "cleanup_error"),
+])
+def test_ms41_tune_prewrite_backup_archives_live_full_before_writing(
+        monkeypatch, tmp_path, route, entry_mode, backup):
+    if backup == "cleanup_error":
+        import backup_manager
+        directory = tmp_path / "bins"
+        monkeypatch.setattr(backup_manager, "BACKUP_DIR", str(directory))
+        monkeypatch.setattr(backup_manager, "INDEX_FILE", str(directory / "index.json"))
+    app, w = _gui()
+    try:
+        tune = bytearray(b"\xFF" * MS41ECU.TUNE_SIZE)
+        tune[0x0C:0x16] = b"0641011110"
+        tune = MS41ECU.graft_coding_family(tune, b"606")
+        if backup == "off":
+            tune[0x800:0x1800] = bytes(range(256)) * 16
+        original = bytes(range(256)) * (MS41ECU.FULL_ROM_SIZE // 256)
+        w.chk_correct_cksum.setChecked(False)
+        w.chk_backup_before_write.setChecked(backup != "off")
+        w._ecu_variant = w._ecu_program_variant = "MS41.0"
+        w._ecu_program_compatibility_id = "0641"
+        monkeypatch.setattr(w, "_live_coding_family", lambda: b"606")
+        monkeypatch.setattr(w, "_refresh_retained_program_evidence", lambda: None)
+        monkeypatch.setattr(w, "_softbsl_entry_mode", lambda: entry_mode)
+        monkeypatch.setattr(w, "_auto_transfer_route", lambda: route)
+        monkeypatch.setattr(gui, "verify_checksum", lambda data: (True, []))
+
+        def confirm(parent, title, message, *_):
+            label = "disabled" if backup == "off" else "full 256 KiB ECU image"
+            assert f"Pre-write backup: {label}" in message
+            return QMessageBox.Yes
+
+        events = []
+        cleanup_error = gui.softbsl_service.SoftBSLRecoveryStateError(
+            "read cleanup unconfirmed", read_data=original)
+
+        def read(which, log, progress):
+            events.append(("read", which))
+            if backup == "cleanup_error":
+                raise cleanup_error
+            return tune if backup == "short" else original
+
+        def archive(data, kind, *, source):
+            assert data == original and kind == "full" and source == "ECU read (pre-write)"
+            events.append(("archive", kind))
+            if backup == "disk_error":
+                raise OSError("disk full")
+            return SimpleNamespace(filename="original.bin")
+
+        def write(data, log, progress, **options):
+            assert data == tune
+            assert options["route"] == route and options["entry_mode"] == entry_mode
+            events.append(("write", "tune"))
+
+        monkeypatch.setattr(QMessageBox, "question", staticmethod(confirm))
+        monkeypatch.setattr(w, "_read_image_auto", read)
+        monkeypatch.setattr(w, "_backup_save_bytes", archive)
+        monkeypatch.setattr(w, "_write_tune_auto", write)
+        if backup != "cleanup_error":
+            monkeypatch.setattr(w, "_run_state_changing_task",
+                                lambda task, **_: task(lambda *_: None, lambda *_: None))
+        if backup in ("short", "disk_error"):
+            with pytest.raises(gui.MS41WriteNotStarted, match="full ECU backup"):
+                w._ds2_write_tune(tune, "tune.bin")
+        elif backup == "cleanup_error":
+            warnings = []
+            monkeypatch.setattr(QMessageBox, "warning",
+                                staticmethod(lambda _, title, msg: warnings.append((title, msg))))
+            monkeypatch.setattr(w, "_offer_active_flash_recovery",
+                                lambda *args: pytest.fail("write recovery offered before erase"))
+            w._ds2_write_tune(tune, "tune.bin")
+            assert w._worker.wait(5000)
+            app.processEvents()
+            assert warnings == [("Calibration Write Not Started", str(cleanup_error))]
+            assert "10 seconds" in str(cleanup_error) and not w._session_backup_read
+            saved, = w._backup_mgr.entries
+            assert "recovery unconfirmed" in saved.source
+            assert w._backup_mgr.read_data(saved.filename, saved.sha256) == original
+        elif backup == "off":
+            full_path = tmp_path / "full-source.bin"
+            full_path.write_bytes(MS41ECU.tune_into_full(original, tune))
+            monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args: (str(full_path), ""))
+            monkeypatch.setattr(w, "_calguard_boot_session_active", lambda: True)
+            w._on_write("tune")
+        else:
+            w._ds2_write_tune(tune, "tune.bin")
+        expected = [] if backup == "off" else [("read", "full")]
+        if backup in ("full", "disk_error"):
+            expected.append(("archive", "full"))
+        if backup in ("full", "off"):
+            expected.append(("write", "tune"))
+        assert events == expected
+    finally:
+        w.close()
+
+
 def test_low_or_unavailable_voltage_does_not_block_confirmed_tune_write(monkeypatch):
     app, w = _gui()
     try:
@@ -3350,9 +3526,9 @@ def test_patches_tab_lists_the_ms41_3_patches():
         assert len(w._patch_checkboxes) == 7   # 7 user-facing MS41.3 patches
         pending_badges = {
             label.text()
-            for label in w._patch_rows["ignition_cut_v20"].findChildren(gui.QLabel)
+            for label in w._patch_rows["ignition_cut_v23"].findChildren(gui.QLabel)
         }
-        assert "V20" in pending_badges
+        assert "V23" in pending_badges
         assert "Needs testing" in pending_badges
         assert "HIGHLY EXPERIMENTAL" in pending_badges
         calguard_badges = {
@@ -3370,9 +3546,9 @@ def test_patches_tab_lists_the_ms41_3_patches():
         assert not w._patch_checkboxes["softbsl_loader"].isChecked()
         w._patch_checkboxes["cal_guard"].setChecked(True)
         assert w._patch_checkboxes["softbsl_loader"].isChecked()
-        assert "0x3992A" not in w._patch_checkboxes["ignition_cut_v20"].toolTip()
+        assert "0x3992A" not in w._patch_checkboxes["ignition_cut_v23"].toolTip()
         assert "Independent ignition-cut limiter" in (
-            w._patch_checkboxes["ignition_cut_v20"].toolTip())
+            w._patch_checkboxes["ignition_cut_v23"].toolTip())
     finally:
         w.close()
 
@@ -3406,7 +3582,7 @@ def test_patches_tab_warns_for_every_explicitly_untested_patch(monkeypatch):
     app, w = _gui()
     try:
         w._set_patch_base(ref("MS41.3"), "test")
-        w._patch_checkboxes["ignition_cut_v20"].setChecked(True)
+        w._patch_checkboxes["ignition_cut_v23"].setChecked(True)
         shown = {}
 
         def warning(_parent, title, message, *_args):
@@ -3434,7 +3610,7 @@ def test_patch_dependency_is_labeled_and_selected_automatically():
     try:
         w._set_patch_base(ref("MS41.3"), "test")
         launch = w._patch_checkboxes["launch_control_v20"]
-        ignition = w._patch_checkboxes["ignition_cut_v20"]
+        ignition = w._patch_checkboxes["ignition_cut_v23"]
 
         labels = {
             label.text()
@@ -3442,8 +3618,8 @@ def test_patch_dependency_is_labeled_and_selected_automatically():
         }
         assert "V20" in labels
         assert "Needs testing" in labels
-        assert "Requires: Ignition Cut V20" in labels
-        assert "Required patch: Ignition Cut V20" in launch.toolTip()
+        assert "Requires: Ignition Cut V23" in labels
+        assert "Required patch: Ignition Cut V23" in launch.toolTip()
 
         launch.setChecked(True)
         assert launch.isChecked()
@@ -3452,6 +3628,18 @@ def test_patch_dependency_is_labeled_and_selected_automatically():
 
         ignition.setChecked(False)
         assert ignition.isChecked()  # an active dependency cannot be silently dropped
+
+        launch.setChecked(False)
+        ignition.setChecked(False)
+        assert "ignition_cut_v21" not in w._patch_checkboxes
+        assert "ignition_cut_v22" not in w._patch_checkboxes
+        installed, _ = gui.patch_service.patch_ms41.build(
+            ref("MS41.3"), ["ignition_cut_v22"], allow_deprecated=True)
+        w._set_patch_base(installed, "installed-v22")
+        assert not w._patch_checkboxes["ignition_cut_v22"].isEnabled()
+        w._patch_checkboxes["launch_control_v20"].setChecked(True)
+        assert w._patch_checkboxes["ignition_cut_v23"].isChecked()
+        assert w.btn_patches_build.isEnabled()
     finally:
         w.close()
 
@@ -3463,7 +3651,7 @@ def test_patch_dependency_never_removes_a_conflicting_selection(monkeypatch):
         monkeypatch.setattr(
             gui.patch_service,
             "collisions",
-            lambda selected: {"ignition_cut_v20"}
+            lambda selected: {"ignition_cut_v23"}
             if "launch_control_v20" in selected else set(),
         )
 
@@ -3471,7 +3659,7 @@ def test_patch_dependency_never_removes_a_conflicting_selection(monkeypatch):
         launch.setChecked(True)
 
         assert launch.isChecked()
-        assert not w._patch_checkboxes["ignition_cut_v20"].isChecked()
+        assert not w._patch_checkboxes["ignition_cut_v23"].isChecked()
         assert not w.btn_patches_build.isEnabled()
         assert "Required patch unavailable" in w.btn_patches_build.toolTip()
     finally:
@@ -3484,22 +3672,22 @@ def test_installed_dependency_remove_button_is_blocked_by_launch_control():
     app, w = _gui()
     try:
         combined, _ = patch_service.build_image(
-            ref("MS41.3"), ["ignition_cut_v20", "launch_control_v20"]
+            ref("MS41.3"), ["ignition_cut_v23", "launch_control_v20"]
         )
         w._set_patch_base(combined, "dependency-removal-test")
 
-        buttons = w._patch_rows["ignition_cut_v20"].findChildren(QPushButton)
+        buttons = w._patch_rows["ignition_cut_v23"].findChildren(QPushButton)
         remove = next(button for button in buttons if button.text() == "✕ Remove")
         labels = {
             label.text()
-            for label in w._patch_rows["ignition_cut_v20"].findChildren(gui.QLabel)
+            for label in w._patch_rows["ignition_cut_v23"].findChildren(gui.QLabel)
         }
         assert remove.isEnabled() is False
         assert "Launch Control V20" in remove.toolTip()
         assert "Used by: Launch Control V20" in labels
         used_by = next(
             label
-            for label in w._patch_rows["ignition_cut_v20"].findChildren(gui.QLabel)
+            for label in w._patch_rows["ignition_cut_v23"].findChildren(gui.QLabel)
             if label.text() == "Used by: Launch Control V20"
         )
         assert "Launch Control V20" in used_by.toolTip()
@@ -3540,7 +3728,7 @@ def test_patches_tab_removes_field_failed_v6_and_enables_current_ignition_cut(mo
 
         assert w._patch_checkboxes["ignition_cut_v6"].isChecked()
         assert not w._patch_checkboxes["ignition_cut_v6"].isEnabled()
-        assert not w._patch_checkboxes["ignition_cut_v20"].isEnabled()
+        assert not w._patch_checkboxes["ignition_cut_v23"].isEnabled()
         badges = {
             label.text()
             for label in w._patch_rows["ignition_cut_v6"].findChildren(gui.QLabel)
@@ -3557,7 +3745,7 @@ def test_patches_tab_removes_field_failed_v6_and_enables_current_ignition_cut(mo
         w._on_patch_remove("ignition_cut_v6")
 
         assert "ignition_cut_v6" not in w._patch_checkboxes
-        assert w._patch_checkboxes["ignition_cut_v20"].isEnabled()
+        assert w._patch_checkboxes["ignition_cut_v23"].isEnabled()
         assert w.btn_patches_build.isEnabled()
         assert "Removed ignition_cut_v6" in w.patches_log.toPlainText()
     finally:
@@ -5521,16 +5709,14 @@ def test_bins_toolbar_labels_and_compare_selection_gate():
 
 def test_bins_patches_button_loads_selected_full_rom_offline(
         tmp_path, monkeypatch):
+    import backup_manager
+    backups = tmp_path / "backups"
+    monkeypatch.setattr(backup_manager, "BACKUP_DIR", str(backups))
+    monkeypatch.setattr(backup_manager, "INDEX_FILE", str(backups / "index.json"))
     app, w = _gui()
     try:
         data = bytes(ref("MS41.3"))
-        path = tmp_path / "catalogued-full.bin"
-        path.write_bytes(data)
-        entry = type(
-            "Entry", (), {
-                "path": str(path), "filename": path.name,
-                "file_type": "Full ROM",
-            })()
+        entry = w._backup_mgr.add_data(data, "catalogued-full.bin")
         monkeypatch.setattr(w, "_selected_backup", lambda: entry)
 
         row = w.backup_table.rowCount()
@@ -5545,18 +5731,12 @@ def test_bins_patches_button_loads_selected_full_rom_offline(
         w.act_backup_patches.trigger()
 
         assert w._patch_base == data
-        assert w._patch_base_source == str(path)
-        assert path.name in w.lbl_patch_base.text()
-        assert str(path) in w.lbl_patch_base.toolTip()
+        assert w._patch_base_source == entry.path
+        assert entry.filename in w.lbl_patch_base.text()
+        assert entry.path in w.lbl_patch_base.toolTip()
         assert w.tabs.currentIndex() == w._patch_tab_index
 
-        tune_path = tmp_path / "catalogued-tune.bin"
-        tune_path.write_bytes(b"\x5A" * gui.MS41ECU.TUNE_SIZE)
-        tune_entry = type(
-            "Entry", (), {
-                "path": str(tune_path), "filename": tune_path.name,
-                "file_type": "Tune",
-            })()
+        tune_entry = w._backup_mgr.add_data(b"\x5A" * gui.MS41ECU.TUNE_SIZE, "catalogued-tune.bin")
         monkeypatch.setattr(w, "_selected_backup", lambda: tune_entry)
         warnings = []
         monkeypatch.setattr(
@@ -5567,7 +5747,7 @@ def test_bins_patches_button_loads_selected_full_rom_offline(
         w.act_backup_patches.trigger()
 
         assert w._patch_base == data
-        assert w._patch_base_source == str(path)
+        assert w._patch_base_source == entry.path
         assert w.tabs.currentIndex() == 0
         assert warnings and warnings[0][0] == "Not a Full ROM"
     finally:
@@ -8379,10 +8559,11 @@ def test_fault_refresh_clears_stale_results_before_starting(monkeypatch):
 
 def test_dtc100_detail_and_export_include_raw_record_and_reason(
         tmp_path, monkeypatch):
+    from dtc import parse_ds2_dtc_response
     app, w = _gui()
     try:
         raw_text = "64 61 11 22 33 44 40 24 A5 5A"
-        dtc100 = gui.parse_ds2_dtc_response(
+        dtc100 = parse_ds2_dtc_response(
             b"\x01" + bytes.fromhex(raw_text))[0]
         w._dtcs = [dtc100]
         w._populate_dtc_table(w._dtcs)
@@ -8767,7 +8948,8 @@ def test_live_control_bit_profile_uses_exact_cal_id_not_broad_variant():
         w.close()
 
 
-def test_config_write_snapshots_verify_option_before_worker_task(monkeypatch):
+@pytest.mark.parametrize("backup", [False, True])
+def test_config_write_snapshots_verify_option_before_worker_task(monkeypatch, backup):
     app, w = _gui()
     original_verify_widget = w.chk_verify
     try:
@@ -8781,8 +8963,10 @@ def test_config_write_snapshots_verify_option_before_worker_task(monkeypatch):
         monkeypatch.setattr(w, "_config_diff", lambda old, new, **kwargs: [
             ("Test flag", 4, 0xFF, 0xFE, "old", "new")])
         monkeypatch.setattr(gui, "correct_checksums", lambda data, **kwargs: (data, []))
-        monkeypatch.setattr(
-            QMessageBox, "question", staticmethod(lambda *a, **k: QMessageBox.No))
+        def choose_backup(parent, title, message, *_):
+            assert title == "Back Up First?" and "full 256 KiB" in message
+            return QMessageBox.Yes if backup else QMessageBox.No
+        monkeypatch.setattr(QMessageBox, "question", staticmethod(choose_backup))
         def confirm(title, text, image, filename, *, warning):
             assert title == "Confirm Config Write" and "Test flag" in text and warning
             assert image == patched and filename == "live_ECU_config_tune.bin"
@@ -8798,11 +8982,25 @@ def test_config_write_snapshots_verify_option_before_worker_task(monkeypatch):
         snapshot_check = SnapshotCheck()
         w.chk_verify = snapshot_check
         captured = {}
+        original = bytes((0x55,)) * MS41ECU.FULL_ROM_SIZE
+
+        def read(which, log, progress):
+            assert backup and which == "full"
+            return original
+
+        def archive(data, kind, *, source):
+            assert data == original and kind == "full" and source == "ECU read (pre-config-write)"
+            captured["archived"] = True
+            return SimpleNamespace(filename="original.bin")
+
+        def write(image, log, progress, *, verify_write):
+            assert image == patched and bool(captured.get("archived")) == backup
+            captured["verify_write"] = verify_write
+
+        monkeypatch.setattr(w, "_read_image_auto", read)
+        monkeypatch.setattr(w, "_backup_save_bytes", archive)
         monkeypatch.setattr(w, "_run_task", lambda task, **kwargs: captured.update(task=task))
-        monkeypatch.setattr(
-            w, "_write_tune_auto",
-            lambda image, log, progress, *, verify_write:
-                captured.update(verify_write=verify_write))
+        monkeypatch.setattr(w, "_write_tune_auto", write)
 
         w._config_write_apply(partial)
         assert snapshot_check.calls == 1
@@ -8938,11 +9136,20 @@ def test_config_live_read_reuses_matching_full_cache_for_program_values():
         w.close()
 
 
-def test_config_live_program_edit_reuses_cached_full_without_another_read(monkeypatch):
+@pytest.mark.parametrize("archive", ["absent", "intact", "modified"])
+def test_config_live_program_edit_reuses_cached_full_without_another_read(monkeypatch, tmp_path, archive):
+    import backup_manager
+    directory = tmp_path / "bins"
+    monkeypatch.setattr(backup_manager, "BACKUP_DIR", str(directory))
+    monkeypatch.setattr(backup_manager, "INDEX_FILE", str(directory / "index.json"))
     app, w = _gui()
     try:
         image = _synthetic_id12_full()
         _prepare_live_id12_config(w, image, cache=True)
+        if archive != "absent":
+            entry = w._backup_mgr.add_data(image, "previous.bin", source="ECU read")
+            if archive == "modified":
+                (directory / entry.filename).write_bytes(bytes(len(image)))
         w._config_combos[
             "O2 Feedback Program Gate (Experimental)"].setCurrentText(
                 "Feedback Disabled")
@@ -8958,6 +9165,10 @@ def test_config_live_program_edit_reuses_cached_full_without_another_read(monkey
         w._on_config_write_ecu()
 
         assert captured["image"] == image
+        assert len(w._backup_mgr.entries) == (2 if archive == "modified" else 1)
+        source = "ECU read" if archive == "intact" else "ECU read (pre-config-full-write)"
+        saved, = [entry for entry in w._backup_mgr.entries if entry.source == source]
+        assert w._backup_mgr.read_data(saved.filename, saved.sha256) == image
         assert (captured["requested"][
             "O2 Feedback Program Gate (Experimental)"]
                 == "Feedback Disabled")
@@ -9181,6 +9392,7 @@ def test_patches_temporary_boot_edit_keeps_draft_and_uses_guarded_writer(monkeyp
 
 
 def test_patches_builds_and_flashes_boot_patch_removal_only(monkeypatch):
+    from datetime import datetime
     app, w = _gui()
     try:
         import patch_service
@@ -9227,7 +9439,8 @@ def test_patches_builds_and_flashes_boot_patch_removal_only(monkeypatch):
         w._on_patches_build()
 
         assert archived["data"] == removed_image
-        assert archived["name"] == "MS41 Rollback.bin"
+        rollback_stamp = datetime.strptime(archived["name"], "MS41 Rollback_%Y-%m-%d_%H-%M-%S-%f.bin")
+        assert rollback_stamp.microsecond % 1000 == 0
         assert archived["kwargs"]["source"] == "patched: removed cal_guard"
         assert not flashed
         w._patch_saved_actions.review.click()
@@ -9753,6 +9966,24 @@ def test_slow_write_failure_retains_shared_owner_and_resumes_with_verify(monkeyp
     finally:
         w._native_write_recovery = None
         w.close()
+
+
+def test_slow_full_verify_includes_erased_tune_tail_and_excludes_preserved_regions():
+    target = bytearray(b"\xff" * 0x40000)
+    target[0x1FFFF ^ 0x4000] = 0x31
+    actual = target.copy()
+    for address in (0, 0x1FFF, 0x8000, 0xC000):
+        actual[address ^ 0x4000] = 0
+    window = SimpleNamespace(_ds2=SimpleNamespace(read_full=lambda **_: actual))
+
+    def verify():
+        gui.MS41FlashGUI._ds2_verify_after_write(window, "full", target, lambda *_: None, None)
+
+    verify()
+    actual[0x16000 ^ 0x4000] = 0  # A stale byte where the sector should be erased.
+    actual[0x1FFFF ^ 0x4000] = 0xFF  # An omitted programmed byte at the upper boundary.
+    with pytest.raises(gui.DS2Error, match=r"2 byte\(s\).*first at DS2 0x016000"):
+        verify()
 
 
 def test_slow_verify_failure_retains_completed_owner_without_erase_retry(monkeypatch):

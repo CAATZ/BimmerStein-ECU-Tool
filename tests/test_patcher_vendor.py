@@ -42,6 +42,9 @@ EXPECTED_IDS = {
     "ignition_cut_v15_ms410", "launch_control_v15_ms410",
     *(f"{feature}_v{revision}{suffix}" for feature in ("ignition_cut", "launch_control")
       for revision in (16, 17, 18, 19, 20) for suffix in ("", "_ms410", "_ms411", "_ms412")),
+    *(f"ignition_cut_{revision}{suffix}" for revision in ("v21", "v21_r1", "v21_r2", "v21_r3", "v21_r4", "v21_r5", "v21_r6", "v21_r7", "v21_r8", "v21_r9")
+      for suffix in ("", "_ms410", "_ms411", "_ms412")),
+    *(f"ignition_cut_v{revision}{suffix}" for revision in (22, 23) for suffix in ("", "_ms410", "_ms411", "_ms412")),
     "softbsl_loader", "softbsl_loader_legacy", "softbsl_loader_relocated_v1",
     "softbsl_loader_v2", "softbsl_loader_v3_bench_failed", "softbsl_loader_v9",
     "softbsl_loader_v10", "cal_guard_v3_compatibility", "cal_guard_v4_bench_failed",
@@ -171,6 +174,62 @@ def test_vendored_module_loads_all_patches():
     assert set(patches) == EXPECTED_IDS
     assert patch_ms41.FULL == 262144
 
+
+@pytest.mark.parametrize("family,suffix", [
+    ("MS41.0", "_ms410"), ("MS41.1", "_ms411"), ("MS41.2", "_ms412"), ("MS41.3", ""),
+])
+def test_v22_migration_preserves_launch_and_exact_release_identity(family, suffix):
+    patches = patch_ms41.load_patches()
+    stock = ref(family)
+    archived, previous, candidate = ("ignition_cut_" + rev + suffix for rev in ("v21_r3", "v21", "v22"))
+    launch = "launch_control_v20" + suffix
+    # Reconstruct the release when V22 was offered so its engine-only upgrade
+    # still exercises automatic retention of an installed Launch V20.
+    assert patches[candidate]["deprecated"]
+    patches = {**patches, candidate: {**patches[candidate], "deprecated": False}}
+    expected, _ = patch_ms41.build(stock, [candidate, launch], patches)
+    for predecessor in (archived, previous):
+        installed, _ = patch_ms41.build(stock, [predecessor, launch], patches, allow_deprecated=True)
+        updated, _ = patch_ms41.build(installed, [candidate], patches)
+        assert updated == expected
+        assert patch_ms41.is_applied(updated, patches[candidate])
+        assert not patch_ms41.is_applied(updated, patches[predecessor])
+    # One byte from either half of the release instruction does not make a known build.
+    edits = zip(patches[archived]["edits"], patches[candidate]["edits"])
+    differences = [new["off"] + i for old, new in edits
+                   for i, (a, b) in enumerate(zip(bytes.fromhex(old["data"]), bytes.fromhex(new["data"])))
+                   if a != b]
+    assert len(differences) == 2 and differences[1] == differences[0] + 1
+    partial = bytearray(expected)
+    partial[differences[0]] = 0x1E
+    assert not any(patch_ms41.is_applied(partial, patches[pid]) for pid in (archived, candidate))
+    with pytest.raises(patch_ms41.PatchError, match="Partial or unknown"):
+        patch_ms41.build(partial, [candidate], patches)
+
+
+
+@pytest.mark.parametrize("family,suffix", [
+    ("MS41.0", "_ms410"), ("MS41.1", "_ms411"), ("MS41.2", "_ms412"), ("MS41.3", ""),
+])
+def test_v23_requires_both_adc_recovery_edits_for_its_own_identity(family, suffix):
+    patches = patch_ms41.load_patches()
+    previous, current = (patches["ignition_cut_" + version + suffix] for version in ("v22", "v23"))
+    original, _ = patch_ms41.build(ref(family), [previous["id"]], patches, allow_deprecated=True)
+    upgraded, _ = patch_ms41.build(original, [current["id"]], patches)
+    assert patch_ms41.is_applied(original, previous) and not patch_ms41.is_applied(original, current)
+    assert patch_ms41.is_applied(upgraded, current) and not patch_ms41.is_applied(upgraded, previous)
+    with pytest.raises(patch_ms41.PatchError, match="not currently applied"):
+        patch_ms41.revert(upgraded, previous)
+
+    previous_sites = {e["off"] for e in previous["edits"]}
+    recovery_edits = [e for e in current["edits"] if e["off"] not in previous_sites]
+    assert len(recovery_edits) == 2
+    for edit in recovery_edits:
+        partial = bytearray(upgraded)
+        address = edit["off"]
+        native = bytes.fromhex(edit["expect"])
+        partial[address:address + len(native)] = native
+        assert not any(patch_ms41.is_applied(partial, p) for p in (previous, current))
 
 
 @pytest.mark.parametrize("version", ["MS41.0", "MS41.1", "MS41.2", "MS41.3"])
@@ -431,7 +490,7 @@ def test_alphan_v4_registers_and_upgrades_exact_predecessors():
     assert patch_ms41.validate_splices(predecessors[0])
     assert patch_ms41.validate_splices(predecessors[1]) == []
 
-    control, _ = patch_ms41.build(ref("MS41.3"), ["ignition_cut_v20", "launch_control_v20"])
+    control, _ = patch_ms41.build(ref("MS41.3"), ["ignition_cut_v23", "launch_control_v20"])
     direct, _ = patch_ms41.build(control, [current["id"]])
     for predecessor in predecessors:
         legacy, _ = patch_ms41.build(control, [predecessor["id"]], allow_deprecated=True)
@@ -831,9 +890,9 @@ def test_ignition_cut_guards_leave_o2_heater_diagnostics_untouched(
 def test_latest_switch_caves_follow_the_stock_sir_selector_order():
     patches = patch_ms41.load_patches()
     active_caves = {
-        "ignition_cut_v20": bytes.fromhex(next(
+        "ignition_cut_v23": bytes.fromhex(next(
             edit["data"]
-            for edit in patches["ignition_cut_v20"]["edits"]
+            for edit in patches["ignition_cut_v23"]["edits"]
             if edit["off"] == 0x3A600
         )),
         "launch_control_v20": bytes.fromhex(next(
@@ -860,7 +919,7 @@ def test_latest_switch_caves_follow_the_stock_sir_selector_order():
                 bytes.fromhex("f3fa61fd69a1"),
                 bytes.fromhex("f3fa60fd67fa8000"),
             )
-            if patch_id == "ignition_cut_v20"
+            if patch_id == "ignition_cut_v23"
             else launch_reads
         )
         offsets = [cave.find(read) for read in sir_reads]
@@ -997,7 +1056,7 @@ def test_ignition_v7_is_anchored_only_at_the_six_channel_p1l_final_stage():
 
 def test_latest_ms412_program_patches_recompute_enabled_program_checksum():
     out, _log = patch_ms41.build(
-        ref("MS41.2"), ["ignition_cut_v20_ms412", "launch_control_v20_ms412"])
+        ref("MS41.2"), ["ignition_cut_v23_ms412", "launch_control_v20_ms412"])
     status = checksum.checksum_status(out)
     assert status == {
         "boot": True, "program": True, "cal": True,
@@ -1012,7 +1071,7 @@ def test_latest_ms412_program_patches_recompute_enabled_program_checksum():
 def test_latest_ms413_program_patches_recompute_all_checksums():
     out, _log = patch_ms41.build(
         ref("MS41.3clean"),
-        ["alphan_failsafe", "ignition_cut_v20", "launch_control_v20"],
+        ["alphan_failsafe", "ignition_cut_v23", "launch_control_v20"],
     )
     status = checksum.checksum_status(out)
     assert status["boot"] and status["program"] and status["cal"]
@@ -1025,7 +1084,7 @@ def test_latest_ms413_program_patches_recompute_all_checksums():
         (
             "MS41.0",
             [
-                "ignition_cut_v20_ms410",
+                "ignition_cut_v23_ms410",
                 "launch_control_v20_ms410",
                 "vanos_minrpm_v3_ms410",
             ],
@@ -1033,7 +1092,7 @@ def test_latest_ms413_program_patches_recompute_all_checksums():
         (
             "MS41.1",
             [
-                "ignition_cut_v20_ms411",
+                "ignition_cut_v23_ms411",
                 "launch_control_v20_ms411",
                 "vanos_minrpm_v2_ms411",
             ],
@@ -1057,22 +1116,22 @@ def test_latest_older_firmware_feature_ports_compose_and_recompute_program(
         (
             "MS41.0",
             ["ignition_cut_v8_ms410", "launch_control_v6_ms410"],
-            ["ignition_cut_v20_ms410", "launch_control_v20_ms410"],
+            ["ignition_cut_v23_ms410", "launch_control_v20_ms410"],
         ),
         (
             "MS41.1",
             ["ignition_cut_v8_ms411", "launch_control_v6_ms411"],
-            ["ignition_cut_v20_ms411", "launch_control_v20_ms411"],
+            ["ignition_cut_v23_ms411", "launch_control_v20_ms411"],
         ),
         (
             "MS41.2",
             ["ignition_cut_v8_ms412", "launch_control_v6_ms412"],
-            ["ignition_cut_v20_ms412", "launch_control_v20_ms412"],
+            ["ignition_cut_v23_ms412", "launch_control_v20_ms412"],
         ),
         (
             "MS41.3",
             ["ignition_cut_v8", "launch_control_v6"],
-            ["ignition_cut_v20", "launch_control_v20"],
+            ["ignition_cut_v23", "launch_control_v20"],
         ),
     ],
 )

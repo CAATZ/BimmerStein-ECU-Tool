@@ -82,6 +82,7 @@ class ReadOnlyStockSerial:
         token=b"6577205163",
         post_cleanup_busy=0,
         corrupt_selector=None,
+        refuse_selector=None,
         bad_echo_command=None,
         drop_high_token_response=False,
         change_identity_after_cleanup=False,
@@ -93,6 +94,7 @@ class ReadOnlyStockSerial:
         self.post_cleanup_busy = int(post_cleanup_busy)
         self.cleanup_busy_remaining = 0
         self.corrupt_selector = corrupt_selector
+        self.refuse_selector = refuse_selector
         self.corrupt_selector_used = False
         self.bad_echo_command = bad_echo_command
         self.bad_echo_used = False
@@ -236,6 +238,9 @@ class ReadOnlyStockSerial:
                 and args[1:] == self.token
             ):
                 selector = args[0]
+                if self.refuse_selector is not None:
+                    self._response(*self.refuse_selector)
+                    return len(raw)
                 corrupt = (
                     selector == self.corrupt_selector
                     and not self.corrupt_selector_used
@@ -464,6 +469,38 @@ def test_eeprom_record_read_identity_mismatch_stops_before_selector():
         command == SELECTOR_COMMAND and len(args) == TOKEN_LENGTH + 1
         for _baud, command, args in serial.requests
     )
+
+
+@pytest.mark.parametrize("status", [ResponseStatus.CONTEXT_A1, ResponseStatus.READINESS_A2])
+def test_eeprom_record_refusal_stops_at_the_original_rate_and_allows_retry(status):
+    serial = ReadOnlyStockSerial(refuse_selector=(status, b""))
+    with pytest.raises(FastReadError, match=f"refused.*0x{status:02X}"):
+        read_eeprom_record_d2xx(
+            "COM1", "MS41.3", expected_identity=serial.identity,
+            serial_factory=lambda **kwargs: serial,
+        )
+    assert [baud for baud, _, _ in serial.requests] == [9600] * 4
+    assert [command for _, command, _ in serial.requests] == [0x00, 0x06, 0x06, SELECTOR_COMMAND]
+    assert not native_reentry.reentry_required("COM1")
+
+    retry = ReadOnlyStockSerial(reentry_states=[{"e658": 0, "e659": 0, "e74b": 0, "e72e": 0}])
+    expected = bytes.fromhex("AD A5 53 01")
+    retry.eeprom[0x1CA:0x1CE] = expected
+    result = read_eeprom_record_d2xx(
+        "COM1", "MS41.3", expected_identity=serial.identity,
+        serial_factory=lambda **kwargs: retry,
+    )
+    assert result.record == expected
+    assert not retry.read_hits[NATIVE_FAST_REENTRY_LATCH_ADDRESS]
+    assert native_reentry.reentry_required("COM1")
+
+
+def test_eeprom_unexpected_selector_payload_preserves_uncertain_rate_recovery():
+    serial = ReadOnlyStockSerial(refuse_selector=(ResponseStatus.CONTEXT_A1, b"X"))
+    session = _session(serial)
+    with pytest.raises(ContractViolation):
+        session.read_eeprom_record("MS41.3", 0x1CA)
+    assert session.recovery_used
 
 
 def test_eeprom_record_read_service_passes_injected_serial_factory():

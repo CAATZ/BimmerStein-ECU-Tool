@@ -16,6 +16,7 @@ Add a patch = drop a new <id>.json into patchlib/patches/. A descriptor may use
 ``recompute_by_target`` for checksum gates that differ between those versions.
 """
 import argparse
+from bisect import bisect_left
 import glob
 import json
 import os
@@ -94,7 +95,50 @@ def load_patches():
                 guards.append({"off": offset, "expect": original_hex, "data": expected.hex()})
         if guards:
             p["match_anchors"] = guards
+    _add_v21_hook_anchors(out)
     return out
+
+
+def _unowned_native_bytes(native, patch):
+    """Keep native code bytes outside this revision's edit ranges."""
+    addresses = sorted(native)
+    remaining = native.copy()
+    for lo, hi in _ranges(patch):
+        for address in addresses[bisect_left(addresses, lo):bisect_left(addresses, hi)]:
+            remaining.pop(address, None)
+    return remaining
+
+
+def _add_v21_hook_anchors(patches):
+    for target in FINGERPRINTS:
+        cuts = [p for pid, p in patches.items()
+                if pid.startswith("ignition_cut") and p["target"] == target]
+        # Incorporate every archived V21 as well as today's build. Unowned
+        # native hooks must still be stock even if an older cave matches.
+        native = {}
+        for patch in cuts:
+            if patch["version"] not in ("V21", "V22", "V23"):
+                continue
+            for edit in patch["edits"]:
+                original = bytes.fromhex(edit["expect"])
+                if edit["data"] != edit["expect"] and original.strip(b"\xff"):
+                    native.update(enumerate(original, edit["off"]))
+        companions = [p for pid, p in patches.items()
+                      if pid.startswith("launch_control") and p["target"] == target]
+        for patch in cuts:
+            remaining = _unowned_native_bytes(native, patch)
+            # Historical Launch V12/V13 owned native timing hooks later moved
+            # into Ignition Cut. A clean installation can have either feature set.
+            for launch in companions:
+                if patch["id"] in launch.get("requires", ()):
+                    remaining = _unowned_native_bytes(remaining, launch)
+            for start in sorted(a for a in remaining if a - 1 not in remaining):
+                end = start + 1
+                while end in remaining:
+                    end += 1
+                value = bytes(remaining[a] for a in range(start, end)).hex()
+                patch.setdefault("match_anchors", []).append(
+                    {"off": start, "expect": value, "data": value})
 
 
 def _ranges(patch):
@@ -315,7 +359,14 @@ def direct_upgrade_error(image, current, patches):
     for old_id in current["supersedes"]:
         old = patches[old_id]
         if is_applied(image, old):
-            if is_absent(_restore_edit_bytes(image, old), current):
+            restored = _restore_edit_bytes(image, old)
+            # Earlier Launch versions owned timing hooks now used by Ignition.
+            # The composer also restores these exact dependents on upgrade.
+            if not is_absent(restored, current):
+                for dependent in patches.values():
+                    if old_id in dependent.get("requires", ()) and is_applied(image, dependent):
+                        restored = _restore_edit_bytes(restored, dependent)
+            if is_absent(restored, current):
                 return None
             return f"{current['title']} {current['version']} needs program space already in use."
     return f"Partial or unknown {current['title']} installation. Restore a known-good BIN."
@@ -562,6 +613,17 @@ def initialize_calibration_defaults(data, patch, source, patches):
     return changed
 
 
+def compatible_requirements(patch, required_id):
+    """Exact alternative IDs explicitly verified for this dependency."""
+    return patch.get("compatible_requires", {}).get(required_id, ())
+
+
+def installable_requirements(patch, required_id, patches):
+    """Return the default dependency and any currently installable alternatives."""
+    return (required_id, *(pid for pid in compatible_requirements(patch, required_id)
+                           if pid in patches and not patches[pid].get("deprecated")))
+
+
 def build(base_data, patch_ids, patches=None, marker=None, *, allow_deprecated=False):
     """Compose the selected patches onto base_data (bytes); return (out_bytes, log_lines).
 
@@ -605,7 +667,11 @@ def build(base_data, patch_ids, patches=None, marker=None, *, allow_deprecated=F
         if (successor.get("family_id") not in ("launch_control_v12", "launch_control_v14", "launch_control_v15", "launch_control_v16", "launch_control_v17", "launch_control_v18", "launch_control_v19", "launch_control_v20")
                 or successor["id"] in resolved
                 or not supports_target(successor, target)
-                or not any(required in resolved for required in successor.get("requires", []))):
+                or not any(pid in resolved for req in successor.get("requires", ())
+                           for pid in installable_requirements(successor, req, patches))):
+            continue
+        if is_applied(data, successor):
+            resolved.append(successor["id"])
             continue
         for old_id in successor.get("supersedes", []):
             old = patches[old_id]
@@ -686,7 +752,8 @@ def build(base_data, patch_ids, patches=None, marker=None, *, allow_deprecated=F
                 dependents = [dependent for dependent in _all.values()
                               if dependent["id"] not in patch_ids
                               and supports_target(dependent, target)
-                              and old_id in dependent.get("requires", [])]
+                              and any(req == old_id or old_id in compatible_requirements(dependent, req)
+                                      for req in dependent.get("requires", []))]
                 # Restore exact installed dependents before checking historical
                 # revisions which share their hooks. Otherwise a valid successor
                 # looks like a partial older dependency during an engine upgrade.
@@ -708,6 +775,11 @@ def build(base_data, patch_ids, patches=None, marker=None, *, allow_deprecated=F
             # satisfied if the dependency is in this selection OR already applied on the base
             reqp = _all.get(req)
             installed = reqp and is_applied(data, reqp)
+            if not installed:
+                alternatives = (compatible_requirements(p, req) if allow_deprecated or is_applied(data, p)
+                                else installable_requirements(p, req, _all)[1:])
+                installed = any(old_id in patch_ids or is_applied(data, _all[old_id])
+                                for old_id in alternatives if old_id in _all)
             if req == "amd_flash" and reqp and not installed:
                 # TOP protection also belongs to an exact prior AMD driver;
                 # startup settling is not a requirement of the TOP policy.

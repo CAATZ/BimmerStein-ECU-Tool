@@ -133,10 +133,11 @@ class BackupEntry:
     program_variant: str = ""    # program-side variant (Full ROM only; "" for a tune/unknown)
     cal_variant:     str = ""    # cal-side variant (same detector as `variant`, kept separately
                                   # so a hybrid ROM's two sides are both on record)
-    hybrid:          str = ""    # human-readable program/cal mismatch description, or ""
+    hybrid:          str = ""    # program/cal mismatch description, or ""
     sha256:          str = ""    # immutable catalogue identity; migrated on load for legacy entries
     folder:          str = ""    # relative parent directory; empty means backups/ itself
     checksum_context: str = ""   # MS43 monitor bytes, bound to this entry's immutable SHA-256
+    read_checksum_summary: str = ""  # Calibration checks observed for this MS43 capture.
 
     @property
     def checksum_label(self) -> str:
@@ -160,7 +161,12 @@ class BackupEntry:
     @property
     def display_date(self) -> str:
         try:
-            return datetime.datetime.fromisoformat(self.date).strftime("%Y-%m-%d  %H:%M")
+            saved = datetime.datetime.fromisoformat(self.date.replace("Z", "+00:00"))
+            if len(self.date) == 10:
+                return saved.date().isoformat()
+            if saved.tzinfo is not None:
+                saved = saved.astimezone()
+            return saved.strftime("%Y-%m-%d  %H:%M")
         except Exception:
             return self.date
 
@@ -243,7 +249,7 @@ class BackupManager:
     def _describe(self, data, filename: str, notes: str = "",
                   source: str = "imported", ecu_id: str = "",
                   vin: str = "", variant: str = "", folder: str = "", *,
-                  checksum_context=None) -> BackupEntry:
+                  checksum_context=None, storage_software="") -> BackupEntry:
         """Derive image metadata without copying or registering the file."""
         from ms41 import MS41ECU
         from checksum import verify_checksum
@@ -255,7 +261,7 @@ class BackupManager:
         if size == 0x4000 and variant in ("MS42", "MS43"):
             file_type = "Retained Data"
         variant = variant or detected_variant
-        cal_id = ""
+        cal_id = storage_software if size in (2048, 16384) and variant in ("MS42", "MS43") else ""
         saved_context = ""
         profile = images.image_profile(data)
         if profile:
@@ -318,14 +324,15 @@ class BackupManager:
     def add_data(self, data, filename: str, notes: str = "",
                  source: str = "imported", ecu_id: str = "",
                  vin: str = "", variant: str = "", folder: str = "", *,
-                 checksum_context=None) -> BackupEntry:
+                 checksum_context=None, storage_software="", read_checksum_summary="") -> BackupEntry:
         """Archive bytes under a unique name in a real catalogue folder."""
         folder = folder if folder in self._folders else self.normalize_folder(folder)
         os.makedirs(self.folder_path(folder), exist_ok=True)
         base = self._unique_name(filename, folder)
         destination = self._entry_path(base)
         entry = self._describe(data, base, notes, source, ecu_id, vin, variant, folder,
-                               checksum_context=checksum_context)
+                               checksum_context=checksum_context, storage_software=storage_software)
+        entry.read_checksum_summary = read_checksum_summary
         # Persist provenance before publishing an image that may outlive its index save.
         pending_dir = os.path.join(BACKUP_DIR, ".pending")
         os.makedirs(pending_dir, exist_ok=True)
@@ -439,6 +446,30 @@ class BackupManager:
         entry.notes = str(notes)
         self._save()
         return entry
+
+    @_catalog_update
+    def attach_ms43_read_context(self, filename: str, sha256: str, context: bytes):
+        """Complete the checksum metadata after the captured tune is durable."""
+        import ms42_ms43_image as images
+
+        entry = self.exact_entry(filename, sha256)
+        data = self.read_data(filename, sha256)
+        if entry.variant != "MS43" or len(data) != images.PROFILES["MS43"].partial_size:
+            raise ValueError("Checksum reference requires a saved MS43 calibration.")
+        if len(context) != images.MS43_MONITOR_CONTEXT_SIZE:
+            raise ValueError("The MS43 monitor reference must contain 40 bytes.")
+        status = images.checksum_status(data, "MS43", context)
+        summary = images.calibration_read_summary(status)
+        updated = replace(entry, checksum_context=context.hex(), cs_ok=status["cal"],
+                          read_checksum_summary=summary)
+        index = self._entries.index(entry)
+        self._entries[index] = updated
+        try:
+            self._save()
+        except Exception:
+            self._entries[index] = entry
+            raise
+        return updated
 
     @_catalog_update
     def rename_exact(self, filename: str, sha256: str, replacement: str):
@@ -638,7 +669,8 @@ class BackupManager:
         # Older MS43 reads lost their context. An identical calibration inside a
         # checksum-valid full image supplies that context without ECU communication.
         unknown_partials = [entry for entry in entries if entry.variant == "MS43"
-                            and entry.size == 0x10000 and entry.cs_ok is None]
+                            and entry.size == 0x10000 and entry.cs_ok is None
+                            and not entry.read_checksum_summary]
         if unknown_partials:
             verified_calibrations = {
                 files[entry.filename][3]

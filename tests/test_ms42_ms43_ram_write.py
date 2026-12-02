@@ -677,8 +677,9 @@ def test_desktop_file_write_runs_complete_real_worker_and_backend(
     assert any("RAM write validated" in message for message, _level in worker_runner.logs)
     assert any(label == f"{ecu.family} RAM write" for _done, _total, label in worker_runner.progress)
     window._set_all_buttons_enabled(True)
-    assert window.btn_read_full.isEnabled() and window.btn_write_full.isEnabled()
-    assert not window.btn_native_recovery.isEnabled()
+    assert window.btn_read_full.isEnabled()
+    assert window.btn_write_full.isEnabled() and window.btn_write_tune.isEnabled()
+    assert window.btn_native_recovery.isHidden() and not window.btn_native_recovery.isEnabled()
 
 
 @pytest.mark.parametrize("fault", ("reset_ack", "reset_execute", "reconnect"))

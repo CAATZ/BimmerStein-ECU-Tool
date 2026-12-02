@@ -224,10 +224,10 @@ def clear_fault_memory(ecu):
     ecu.clear_dtcs()
 
 
-def format_fault_detail(record):
-    text = format_dtc_table([record])
+def format_fault_detail(record, translate=str):
+    text = format_dtc_table([record], translate)
     if record.debounce_counter is not None:
-        text += f"\nDebounce counter: {record.debounce_counter}"
+        text += f"\n{translate('Debounce counter')}: {record.debounce_counter}"
     return text
 
 

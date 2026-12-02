@@ -9,7 +9,7 @@ from ms42_ms43_diagnostics import (_MS42_STORAGE_RECORDS, _MS43_EEPROM_RECORDS,
                                   _STORAGE_BINDINGS, inspect_storage_records,
                                   select_ms42_slot, storage_operating_counter,
                                   storage_record_definitions)
-from ms42_ms43_storage import _validated, make_snapshot
+from ms42_ms43_storage import SIZES, _validated, make_snapshot
 from ms42_ms43_image import FULL_SIZE, extract_calibration, image_identity
 from ms42_ms43_storage_units import storage_field_presentation, MS43_STORAGE_RECORD_MAPS
 
@@ -275,6 +275,52 @@ def repair_storage_checks(snapshot, record_offsets):
                          software_id=snapshot["software_id"], hardware_id=snapshot["hardware_id"])
 
 
+def _raw_storage_changes(before, after):
+    return [dict(group="Raw byte", label=f"Byte 0x{offset:04X}", before=f"{old:02X}", after=f"{new:02X}",
+                 offset=offset, before_offset=offset, length=1)
+            for offset, (old, new) in enumerate(zip(before, after)) if old != new]
+
+
+def _library_storage_snapshot(data, recorded_family, recorded_software):
+    kind = "eeprom" if len(data) == SIZES["eeprom"] else "retained"
+    # The MS43 retained flash has no verified field layout. Only an MS42 journal
+    # with an admitted slot or an MS43 EEPROM with a valid binding can match.
+    family = "MS43" if kind == "eeprom" else "MS42"
+    if recorded_family and recorded_family.startswith("MS4") and recorded_family != family:
+        return None
+    matches = []
+    for owner, revision in _STORAGE_BINDINGS:
+        if owner != family or (recorded_software and recorded_software != revision):
+            continue
+        snapshot = make_snapshot(family, kind, data, software_id=revision)
+        try:
+            _storage_layout(snapshot)
+        except ValueError:
+            continue
+        matches.append(snapshot)
+    return matches[0] if len(matches) == 1 else None
+
+
+def compare_library_storage(before, after, first_family="", second_family="", first_software="", second_software=""):
+    """Decode only revisions evidenced separately by each file and its archive metadata."""
+    if len(before) != len(after) or len(before) not in SIZES.values():
+        raise ValueError("Storage comparison requires two complete images of the same size.")
+    first = _library_storage_snapshot(before, first_family, first_software)
+    second = _library_storage_snapshot(after, second_family, second_software)
+    if first and second and first["family"] == second["family"] and first["software_id"] == second["software_id"]:
+        layout = f"{first['family']} {first['software_id']} {first['kind']}"
+        changes = compare_storage_fields(first, second)
+        for change in changes:
+            if change["group"] != "Raw byte":
+                for side, image, offset in (("before", before, change["before_offset"]),
+                                            ("after", after, change["offset"])):
+                    change[side + "_raw"] = image[offset:offset + change["length"]].hex(" ").upper()
+    else:
+        layout = None
+        changes = _raw_storage_changes(before, after)
+    return {"layout": layout, "changes": changes}
+
+
 def compare_storage_fields(before, after):
     """Compare admitted decoded fields/checks, retaining every raw byte difference."""
     before, after = _validated(before), _validated(after)
@@ -310,6 +356,7 @@ def compare_storage_fields(before, after):
                 def display(record):
                     return f"{record['stored_check']:04X} ({'OK' if record['crc_valid'] else 'mismatch'})"
                 rows.append(dict(group="Record check", label=new["name"], before=display(old), after=display(new),
+                                 before_valid=old["crc_valid"], after_valid=new["crc_valid"],
                                  offset=new["check_offset"], before_offset=old["check_offset"], length=2))
         old_fields = {field["offset"] - left_base: field for field in editable_fields(before)
                       if field.get("encoding") == "incremented_words"}
@@ -319,10 +366,7 @@ def compare_storage_fields(before, after):
                 rows.append(dict(group=field["group"], label=field["label"], before=str(old["value"]),
                                  after=str(field["value"]), offset=field["offset"],
                                  before_offset=old["offset"], length=6))
-    for offset, (old, new) in enumerate(zip(before["data"], after["data"])):
-        if old != new:
-            rows.append(dict(group="Raw byte", label=f"Byte 0x{offset:04X}", before=f"{old:02X}", after=f"{new:02X}",
-                             offset=offset, before_offset=offset, length=1))
+    rows.extend(_raw_storage_changes(before["data"], after["data"]))
     return rows
 
 

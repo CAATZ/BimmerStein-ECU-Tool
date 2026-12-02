@@ -1,5 +1,7 @@
 """MS42/MS43 stock configuration in the existing file/ECU editor."""
 
+from operator_text import OperatorText
+import gui_language as ui_language
 from pathlib import Path
 
 from PyQt5.QtWidgets import (
@@ -8,7 +10,7 @@ from PyQt5.QtWidgets import (
 )
 
 import ms42_ms43_image as images
-from gui_controls import ConfigComboBox
+from gui_controls import ConfigValueCombo
 
 
 class MS42MS43ConfigDesktop:
@@ -19,18 +21,18 @@ class MS42MS43ConfigDesktop:
         self._ms42_ms43_config_notes = (introduction, footnote)
         self._ms41_config_tooltips = {button: button.toolTip() for button in (
             self.btn_config_read_ecu, self.btn_config_copy_ecu, self.btn_config_write_ecu)}
-        self._ms42_ms43_config_group = QGroupBox("ECU settings")
+        self._ms42_ms43_config_group = ui_language.caption(QGroupBox("ECU settings"), "title")
         body = QVBoxLayout(self._ms42_ms43_config_group)
         self._ms42_ms43_config_table = QTableWidget(0, 2)
         table = self._ms42_ms43_config_table
-        table.setHorizontalHeaderLabels(["Setting", "Value"])
+        ui_language.headers(table, ["Setting", "Value"])
         table.verticalHeader().hide()
         table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         table.setAlternatingRowColors(True)
         body.addWidget(table)
-        self._ms42_ms43_config_detected = QLabel("Read from ECU to show reported configuration.")
+        self._ms42_ms43_config_detected = ui_language.caption(QLabel("Read from ECU to show reported configuration."))
         self._ms42_ms43_config_detected.setWordWrap(True)
         body.addWidget(self._ms42_ms43_config_detected)
         layout.addWidget(self._ms42_ms43_config_group)
@@ -51,6 +53,9 @@ class MS42MS43ConfigDesktop:
 
         context = self._ms42_ms43_config_context()
         active = context is not None
+        live_layout = self._config_live_actions.layout()
+        live_layout.setDirection(live_layout.TopToBottom if active else live_layout.LeftToRight)
+        self.chk_config_backup.setVisible(active and self._config_data is None)
         self._ms42_ms43_config_group.setVisible(active)
         layout = self._ms42_ms43_config_group.parentWidget().layout()
         layout.setStretch(layout.indexOf(self._ms42_ms43_config_group), int(active))
@@ -73,10 +78,10 @@ class MS42MS43ConfigDesktop:
             table = self._ms42_ms43_config_table
             table.setRowCount(len(features))
             for row, feature in enumerate(features):
-                item = QTableWidgetItem(feature.name)
-                item.setToolTip(feature.note)
+                item = QTableWidgetItem(ui_language.tr(feature.name))
+                item.setToolTip(ui_language.tr(feature.note))
                 table.setItem(row, 0, item)
-                combo = ConfigComboBox()
+                combo = ConfigValueCombo()
                 if feature.full_file_only and (
                         (self._config_data is None and not isinstance(feature, PatchSetting)) or
                         (self._config_data is not None and len(self._config_data) != images.FULL_SIZE)):
@@ -84,7 +89,7 @@ class MS42MS43ConfigDesktop:
                 else:
                     combo.addItem("Read current value…")
                     combo.addItems([label for label, _value in feature.options])
-                combo.setToolTip(feature.note)
+                ui_language.bind(combo, "toolTip", feature.note)
                 combo.setEnabled(False)
                 table.setCellWidget(row, 1, combo)
                 self._ms42_ms43_config_combos[feature.name] = combo
@@ -113,13 +118,13 @@ class MS42MS43ConfigDesktop:
         self.btn_config_write_ecu.setEnabled(
             idle and not loaded and connected and bool(self._ms42_ms43_config_changes()))
         self.chk_config_keep.setEnabled(self.btn_config_write_ecu.isEnabled())
+        self.chk_config_backup.setEnabled(idle)
         for button in (self.btn_config_read_ecu, self.btn_config_copy_ecu):
-            button.setToolTip("Read calibration settings, supported program options and ECU-reported configuration.")
+            ui_language.bind(button, "toolTip", "Read calibration settings, supported program options and ECU-reported configuration.")
         if loaded:
-            self.btn_config_read_ecu.setToolTip(
-                "Close the loaded file to read directly from the ECU. "
+            ui_language.bind(self.btn_config_read_ecu, "toolTip", "Close the loaded file to read directly from the ECU. "
                 "To copy ECU settings into this file, use Copy flags from ECU.")
-        self.btn_config_write_ecu.setToolTip(
+        ui_language.bind(self.btn_config_write_ecu, "toolTip",
             "Apply settings with the Flash tab's checksum and verification options. "
             "Program options require program and calibration writing.")
         return True
@@ -132,27 +137,40 @@ class MS42MS43ConfigDesktop:
         if context is None:
             return
         features = {feature.name: feature for feature in features_for(context["family"], context["software_id"])}
+        skipped = []
         for name, value in values.items():
             combo = self._ms42_ms43_config_combos.get(name)
             if combo is None:
+                if not remember:
+                    skipped.append(f"{name}: unavailable on {context['software_id']}")
                 continue
             feature = features[name]
             if value == FULL_IMAGE_REQUIRED or (feature.full_file_only and (
                     (self._config_data is None and not isinstance(feature, PatchSetting)) or
                     (self._config_data is not None and len(self._config_data) != images.FULL_SIZE))):
+                if not remember:
+                    skipped.append(f"{name}: full ROM required")
                 continue
-            if combo.findText(value) < 0:
+            if not remember and (value not in dict(feature.options) or
+                    self._ms42_ms43_config_original_values.get(name) == "Custom / unsupported bytes"):
+                skipped.append(f"{name}: {value} cannot be applied to the target")
+                continue
+            if combo.findData(value) < 0:
                 combo.addItem(value)
-            combo.setCurrentText(value)
+            combo.select_source(value)
             combo.setEnabled(not (isinstance(feature, PatchSetting) and value == "Custom / unsupported bytes"))
             if remember:
                 self._ms42_ms43_config_original_values[name] = value
         self._update_config_buttons()
+        if skipped:
+            for line in skipped:
+                self._log(OperatorText('  Not copied: {0}', line), "warn")
+            QMessageBox.warning(self, ui_language.tr("Configuration Copy"), ui_language.tr(self._config_transfer_details(skipped).strip()))
 
     def _ms42_ms43_config_changes(self):
-        return {name: combo.currentText() for name, combo in self._ms42_ms43_config_combos.items()
-                if combo.isEnabled() and combo.currentText() != "Read current value…"
-                and combo.currentText() != self._ms42_ms43_config_original_values.get(name)}
+        return {name: combo.currentData() for name, combo in self._ms42_ms43_config_combos.items()
+                if combo.isEnabled() and combo.currentData() != "Read current value…"
+                and combo.currentData() != self._ms42_ms43_config_original_values.get(name)}
 
     def _ms42_ms43_config_load(self, path, data):
         from ms42_ms43_config_patches import read_config
@@ -167,7 +185,7 @@ class MS42MS43ConfigDesktop:
         self._update_config_buttons()
         self._ms42_ms43_config_values(values)
         self.lbl_config_file.setText(f"{Path(path).name} ({identity['family']} {identity['software_id']})")
-        self._log(f"Configuration loaded: {Path(path).name}", "ok")
+        self._log(OperatorText('Configuration loaded: {0}', Path(path).name), "ok")
 
     def _ms42_ms43_config_read(self, copy=False):
         from ms42_ms43_config_patches import read_live_config
@@ -178,7 +196,7 @@ class MS42MS43ConfigDesktop:
             try:
                 learned = read_learned_config(self._ds2)
             except Exception as error:
-                log_fn(f"Reported configuration unavailable: {error}", "warn")
+                log_fn(OperatorText('Reported configuration unavailable: {0}', error), "warn")
                 learned = {}
             return values, learned
 
@@ -198,7 +216,7 @@ class MS42MS43ConfigDesktop:
     def _ms42_ms43_config_get_file(self):
         from ms42_ms43_config_patches import read_config
 
-        path, _ = QFileDialog.getOpenFileName(self, "Get settings from image", "", "Binary Files (*.bin)")
+        path, _ = QFileDialog.getOpenFileName(self, ui_language.tr("Get settings from image"), "", ui_language.file_filters("Binary Files (*.bin)"))
         if not path:
             return
         try:
@@ -209,7 +227,7 @@ class MS42MS43ConfigDesktop:
             self._ms42_ms43_config_values(
                 read_config(data, identity["family"], identity["software_id"]), remember=False)
         except (OSError, ValueError) as error:
-            QMessageBox.warning(self, "Configuration Unavailable", str(error))
+            QMessageBox.warning(self, ui_language.tr("Configuration Unavailable"), ui_language.operator_message(error))
 
     def _ms42_ms43_config_file_image(self):
         from ms42_ms43_config_patches import apply_config
@@ -223,7 +241,7 @@ class MS42MS43ConfigDesktop:
             context = self._backup_mgr.checksum_context(self._config_data)
             if fix and context is None:
                 full_path, _ = QFileDialog.getOpenFileName(
-                    self, "Matching MS43 full image for checksum context", "", "Binary Files (*.bin)")
+                    self, ui_language.tr("Matching MS43 full image for checksum context"), "", ui_language.file_filters("Binary Files (*.bin)"))
                 if not full_path:
                     return None, None
                 context = Path(full_path).read_bytes()
@@ -235,33 +253,47 @@ class MS42MS43ConfigDesktop:
         return bytes(data), context
 
     def _ms42_ms43_config_write(self):
-        from ms42_ms43_config_patches import apply_config, requires_full_write
+        from ms42_ms43 import ConfigBackupCandidate
+        from ms42_ms43_config_patches import apply_config, features_for, read_config, requires_full_write
 
         changes = self._ms42_ms43_config_changes()
         if not changes:
             return
         ecu, software = self._ds2, self._ecu_cal_id
         family = ecu.family
-        original = self._ms42_ms43_config_original_values
-        mode = "full" if requires_full_write(changes, original, family, software) else "tune"
+        read_full = requires_full_write(changes, self._ms42_ms43_config_original_values, family, software)
         force_slow = self.chk_force_slow_ds2.isChecked()
         keep_copy = self.chk_config_keep.isChecked()
         correct_checksum = self.chk_correct_cksum.isChecked()
 
         def task(log_fn, progress_fn):
             with ecu.read_transfer(force_slow=force_slow, log_fn=log_fn, use_agent=True) as reader:
-                read = reader.read_full if mode == "full" else reader.read_tune
-                current = read(progress_cb=progress_fn, log_fn=log_fn)
+                read = reader.read_full if read_full else reader.read_tune
+                current = bytes(read(progress_cb=progress_fn, log_fn=log_fn))
+                expected_size = images.FULL_SIZE if read_full else images.PROFILES[family].partial_size
+                if len(current) != expected_size:
+                    raise ValueError(f"Configuration read returned {len(current):,} bytes, expected {expected_size:,}")
+                capture = ConfigBackupCandidate.from_read(ecu, reader, current)
             target = apply_config(current, changes, family, software)
             if target == current:
                 return None
+            before = read_config(current, family, software)
+            after = read_config(target, family, software)
+            review = [(feature.name, before[feature.name], after[feature.name], feature.full_file_only)
+                      for feature in features_for(family, software)
+                      if before[feature.name] != after[feature.name]]
+            original = current
+            # A requested program option may already match the freshly read ECU.
+            if read_full and not requires_full_write(changes, before, family, software):
+                original = images.extract_calibration(current)
+                target = images.extract_calibration(target)
             context = None
             if correct_checksum:
-                if mode == "tune" and family == "MS43":
-                    context = ecu.read_memory(
-                        images.MS43_MONITOR_CONTEXT_ADDRESS, images.MS43_MONITOR_CONTEXT_SIZE)
+                if len(target) != images.FULL_SIZE and family == "MS43":
+                    context = (bytes(images._monitor_context(original, current)) if read_full else
+                               images.ms43_tune_read_context(original, software, ecu.read_memory))
                 target, _ = images.correct_checksums(target, family, context=context)
-            return target, context, bytes(current) if keep_copy else None
+            return target, original, context, review, capture
 
         def done(result):
             if self._ds2 is not ecu or self._ecu_cal_id != software:
@@ -271,11 +303,15 @@ class MS42MS43ConfigDesktop:
                 self._ms42_ms43_config_values(changes)
                 self._log("Selected settings already match the ECU.")
                 return
-            target, context, original = result
+            target, original, context, review, capture = result
+            if not capture.is_current(ecu):
+                self._log("Configuration write cancelled because the ECU session changed. Read the settings again.", "warn")
+                return
             if keep_copy and not self._keep_config_image(target, family, original, checksum_context=context):
                 return
-            options = {"checksum_context": context} if context is not None else {}
+            mode = "full" if len(target) == images.FULL_SIZE else "tune"
             self._ms42_ms43_write(target, "ECU configuration", mode,
-                                  live_config_checksum=correct_checksum, **options)
+                                  live_config_checksum=correct_checksum, checksum_context=context,
+                                  config_changes=review, config_keep_copy=keep_copy, config_backup=capture)
 
         self._run_task(task, on_success=done)

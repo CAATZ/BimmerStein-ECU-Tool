@@ -142,15 +142,24 @@ def compare_entries(first, second, *, context_provider=None) -> str:
 
     first_context = context_provider(first_data) if context_provider else _entry_context(first, first_data)
     second_context = context_provider(second_data) if context_provider else _entry_context(second, second_data)
+    return compare_images(first_data, second_data,
+                          getattr(first, "filename", "First Bin"), getattr(second, "filename", "Second Bin"),
+                          getattr(first, "sha256", ""), getattr(second, "sha256", ""),
+                          first_context=first_context, second_context=second_context)
+
+
+def compare_images(first_data, second_data, first_name, second_name, first_sha="", second_sha="",
+                   *, first_context=None, second_context=None) -> str:
+    """Compare the original images, restricting byte differences to their shared scope."""
     if first_data == second_data and first_context is not None and second_context is not None and first_context != second_context:
         first_context = second_context = None
-    first_info = analyze_image(first_data, getattr(first, "sha256", ""), checksum_context=first_context)
-    second_info = analyze_image(second_data, getattr(second, "sha256", ""), checksum_context=second_context)
+    first_info = analyze_image(first_data, first_sha, checksum_context=first_context)
+    second_info = analyze_image(second_data, second_sha, checksum_context=second_context)
     lines = [
         "BIN COMPARISON (READ-ONLY)",
         "",
-        f"A: {getattr(first, 'filename', 'First Bin')}",
-        f"B: {getattr(second, 'filename', 'Second Bin')}",
+        f"A: {first_name}",
+        f"B: {second_name}",
         "",
         "IDENTITY",
     ]
@@ -170,6 +179,8 @@ def compare_entries(first, second, *, context_provider=None) -> str:
         return "\n".join(lines)
 
     left, right, base, scope = _comparison_bytes(first_data, second_data)
+    if len(first_data) != len(second_data):
+        lines.insert(1, "Calibration-only comparison. Boot and program regions are excluded.")
     changed, range_count, ranges = _changed_ranges(left, right, base)
     lines.extend([
         f"Scope: {scope}",
@@ -207,6 +218,8 @@ def _comparison_bytes(first: bytes, second: bytes):
         raise ValueError("both Bins must be recognized 24 KB tunes or 256 KB full ROMs")
     if sizes == {full}:
         return first, second, 0, "Full-ROM file offsets"
+    if sizes == {full, tune} and not all(MS41ECU.detect_variant(data) for data in (first, second)):
+        raise ValueError("Both images must identify as MS41 for a calibration-only comparison")
     left = MS41ECU.tune_from_full(first) if len(first) == full else first
     right = MS41ECU.tune_from_full(second) if len(second) == full else second
     note = (

@@ -1,5 +1,6 @@
 """Native Qt instrument cards; the owning view supplies cached sample statistics."""
 
+import gui_language as ui_language
 import math
 
 from PyQt5.QtCore import QPointF, QRectF, Qt, pyqtSignal
@@ -29,7 +30,7 @@ class LiveInstruments(QWidget):
         self.size_level = 0
         self.presentation_controls = {}
         self.card_rects = {}
-        self.setAccessibleName("Live Data instruments")
+        ui_language.bind(self, "accessibleName", "Live Data instruments")
         self.update_geometry()
 
     def _dimensions(self, level=None):
@@ -73,13 +74,8 @@ class LiveInstruments(QWidget):
             control = self.presentation_controls.get(name)
             if control is None:
                 control = QComboBox(self)
-                control.setAccessibleName(f"{name}: Display as")
-                control.setToolTip(
-                    f"{name}\n\nChoose this channel's display. Min/max cover capture or reset at the latest sample;\n"
-                    "in history they cover retained samples through the cursor, after the last reset.\n"
-                    "Box plot: valid samples from the last 30 seconds through the cursor. "
-                    "Box = Q1–Q3; line = median; whiskers = samples within 1.5×IQR; "
-                    "dots = outliers; white diamond = current value.")
+                ui_language.bind(control, "accessibleName", '{0}: Display as', name)
+                ui_language.bind(control, "toolTip", "{0}\n\nChoose this channel's display. Min/max cover capture or reset at the latest sample;\nin history they cover retained samples through the cursor, after the last reset.\nBox plot: valid samples from the last 30 seconds through the cursor. Box = Q1–Q3; line = median; whiskers = samples within 1.5×IQR; dots = outliers; white diamond = current value.", name)
                 control.currentIndexChanged.connect(
                     lambda _index, channel=name: self._presentation_changed(channel))
                 self.presentation_controls[name] = control
@@ -288,7 +284,4 @@ class LiveInstruments(QWidget):
                 painter.drawText(cell, Qt.AlignCenter | Qt.TextSingleLine,
                                  self.fontMetrics().elidedText(
                                      f"{label} {_number(snapshot[key])}", Qt.ElideRight, int(cell.width())))
-            control.setAccessibleDescription(
-                f"Current {snapshot['text']} {snapshot['unit']}; "
-                f"minimum {_number(snapshot['min'])}, maximum {_number(snapshot['max'])} "
-                "since capture/reset at latest, or retained history through the cursor after reset.")
+            ui_language.bind(control, "accessibleDescription", 'Current {0} {1}; minimum {2}, maximum {3} since capture/reset at latest, or retained history through the cursor after reset.', snapshot['text'], snapshot['unit'], _number(snapshot['min']), _number(snapshot['max']))

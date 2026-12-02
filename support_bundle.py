@@ -22,7 +22,14 @@ def latest_file(directory, patterns):
         return ""
 
 
-def _write_redacted_operation_journal(archive, source, member, *, diagnostic=False):
+def ms42_ms43_journals(backups):
+    backups = Path(backups)
+    paths = list((backups / "ms42_ms43" / "journals").glob("*.jsonl"))
+    paths.extend((backups / "bsl").glob("bsl_MS4[23]_*.jsonl"))
+    return sorted(paths)
+
+
+def _write_redacted_operation_journal(archive, source, member, *, diagnostic=False, family=False):
     with open(source, "r", encoding="utf-8", errors="replace") as stream:
         with archive.open(member, "w") as target:
             for line in stream:
@@ -66,6 +73,21 @@ def _write_redacted_operation_journal(archive, source, member, *, diagnostic=Fal
                                 "usb_break_packets", "usb_read_gap_max_us",
                             ) if key in fields
                         }
+                        if family:
+                            record["fields"].update({
+                                key: fields[key] for key in (
+                                    "route", "bytes_written", "verified", "programming_completed",
+                                    "ignition_cycle_required", "attempt",
+                                ) if key in fields
+                            })
+                            metadata = fields.get("metadata")
+                            if record.get("event") == "journal_started" and isinstance(metadata, dict):
+                                record["fields"]["metadata"] = {
+                                    key: metadata[key] for key in (
+                                        "family", "route", "verify", "write_boot", "preserve_identity",
+                                        "image_length", "baud",
+                                    ) if key in metadata
+                                }
                     target.write(
                         (json.dumps(record, sort_keys=True) + "\n").encode("utf-8")
                     )
@@ -74,7 +96,8 @@ def _write_redacted_operation_journal(archive, source, member, *, diagnostic=Fal
 def create_support_bundle(
         destination, build_info, *, bin_metadata=None, live_csv="",
         native_journal="", operation_journal="", session_log="",
-        native_journals=(), operation_journals=(), diagnostic_journals=()):
+        native_journals=(), operation_journals=(), diagnostic_journals=(),
+        family_journals=()):
     """Write a privacy-scoped support ZIP atomically and return its member names."""
     destination = os.path.abspath(destination)
     os.makedirs(os.path.dirname(destination), exist_ok=True)
@@ -99,7 +122,8 @@ def create_support_bundle(
             for prefix, sources in (
                     ("native-fast-journal", (native_journal, *native_journals)),
                     ("operation-journal", (operation_journal, *operation_journals)),
-                    ("diagnostic-journal", diagnostic_journals)):
+                    ("diagnostic-journal", diagnostic_journals),
+                    ("ms42-ms43-journal", family_journals)):
                 paths = dict.fromkeys(str(path) for path in sources if path)
                 for index, source in enumerate(path for path in paths if os.path.isfile(path)):
                     member = (f"{prefix}.jsonl" if index == 0
@@ -107,6 +131,7 @@ def create_support_bundle(
                     _write_redacted_operation_journal(
                         archive, source, member,
                         diagnostic=prefix != "operation-journal",
+                        family=prefix == "ms42-ms43-journal",
                     )
                     members.append(member)
             if session_log and os.path.isfile(session_log):

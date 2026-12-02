@@ -1,4 +1,5 @@
 import os, sys
+import struct
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import pytest
@@ -63,14 +64,17 @@ def test_merge_normalizes_coding_family_but_rejects_invalid_partial(
     app, w = _gui()
     try:
         donor = bytearray(b"\xFF" * gui.MS41ECU.FULL_ROM_SIZE)
+        struct.pack_into("<III", donor, 0x634E, 0x4000, 0x8000, 0x40000)
         for address in FIRMWARE_COMPAT_PROGRAM_ADDRS:
             donor[address:address + 4] = b"0941"
         donor[0x1400C:0x14016] = b"0941011110"
         start = CODING_FAMILY_FILE_ADDR
         donor[start:start + 3] = b"909"
         partial = bytearray(b"\xFF" * gui.MS41ECU.TUNE_SIZE)
+        partial[:4] = bytes.fromhex("4e00ffff")
         partial[0x0C:0x16] = b"0641011110"
-        w.chk_merge_fix.setChecked(False)
+        assert w.chk_merge_fix.isChecked()
+        w.chk_correct_cksum.setChecked(False)
 
         full_path = tmp_path / "donor-0941.bin"
         part_path = tmp_path / "partial-0641.bin"
@@ -93,9 +97,17 @@ def test_merge_normalizes_coding_family_but_rejects_invalid_partial(
 
         merged = out_path.read_bytes()
         assert not blocked
+        assert gui.verify_checksum(merged)[0]
         assert gui.MS41ECU.read_program_compatibility_id(merged) == "0941"
         assert gui.MS41ECU.read_calibration_compatibility_id(merged) == "0941"
         assert gui.MS41ECU.check_hybrid(merged) is None
+
+        w.chk_merge_fix.setChecked(False)
+        w.chk_correct_cksum.setChecked(True)
+        selections = iter(((str(full_path), ""), (str(part_path), "")))
+        w._on_merge_partial()
+        assert not gui.verify_checksum(out_path.read_bytes())[0]
+        w.chk_merge_fix.setChecked(True)
 
         for compatibility_id, expected in ((b"0X41", "missing or invalid"),
                                             (b"0659", "ID59")):
@@ -113,6 +125,14 @@ def test_merge_normalizes_coding_family_but_rejects_invalid_partial(
             w._on_merge_partial()
 
             assert blocked and expected in blocked[0][1]
+
+        part_path.write_bytes(partial)
+        donor[0x634E:0x6352] = bytes(4)
+        full_path.write_bytes(donor)
+        selections = iter(((str(full_path), ""), (str(part_path), "")))
+        blocked.clear()
+        w._on_merge_partial()
+        assert blocked and "checksum bounds" in blocked[0][1]
     finally:
         w.close()
 
@@ -918,7 +938,7 @@ def test_full_read_caches_identity_source_and_auto_archives(tmp_path, monkeypatc
 
         assert w._last_full_read == source
         assert len(w._backup_mgr.entries) == 1
-        assert w._backup_mgr.entries[0].source == "ECU read"
+        assert w._backup_mgr.entries[0].source == "ECU read (stock DS2)"
         assert w._backup_mgr.entries[0].program_variant == "MS41.1"
     finally:
         w.close()
@@ -1017,3 +1037,31 @@ def test_live_identity_source_reads_complete_provenance_ranges():
             identity.AIF_END - identity.AIF_OFF,
         ),
     ]
+
+
+def test_extract_short_write_preserves_existing_destination(tmp_path, monkeypatch):
+    from PyQt5.QtCore import QSaveFile
+    import gui_image_output
+
+    class ShortWrite(QSaveFile):
+        def write(self, image):
+            return super().write(image[:8])
+
+        def errorString(self):
+            return "Disk full"
+
+    app, window = _gui()
+    try:
+        source, previous = tmp_path / "full.bin", tmp_path / "partial.bin"
+        source.write_bytes(ref("MS41.1"))
+        previous.write_bytes(b"previous complete BIN")
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: (str(source), ""))
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_: (str(previous), ""))
+        monkeypatch.setattr(gui_image_output, "QSaveFile", ShortWrite)
+        warnings = []
+        monkeypatch.setattr(QMessageBox, "warning", lambda _p, title, msg: warnings.append((title, msg)))
+        window._on_extract_partial()
+        assert warnings == [("File Not Saved", "Disk full")]
+        assert previous.read_bytes() == b"previous complete BIN"
+    finally:
+        window.close()

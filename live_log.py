@@ -6,6 +6,7 @@ import math
 from functools import lru_cache
 
 from live_data import display_rows, live_display_spec
+from logger_definition import bundled_logger_definition_path, load_logger_definition
 
 
 _PAGE_VALUES = 64_000
@@ -31,8 +32,9 @@ def sample_value(raw):
     return None, raw or None
 
 
-def display_specs(channels, definition_path=None, family=None):
+def display_specs(channels, definition_path=None, family=None, *, channel_ids=None):
     result = {}
+    definition = None
     ms41_names = {name for name, _unit in display_rows()} if definition_path is None and family is None else set()
     family_names = set()
     if family in {"MS42", "MS43"} and definition_path is None:
@@ -43,7 +45,9 @@ def display_specs(channels, definition_path=None, family=None):
             from ms42_ms43_live import display_spec
             spec = display_spec(name, unit)
         else:
-            spec = live_display_spec(name, unit, definition_path)
+            if definition is None:
+                definition = load_logger_definition(definition_path or bundled_logger_definition_path())
+            spec = live_display_spec(name, unit, definition=definition, channel_id=(channel_ids or {}).get(name))
             if definition_path is None and family is None and name not in ms41_names:
                 from ms42_ms43_live import display_spec, display_rows as family_rows
                 if any((name, unit) in family_rows(variant) for variant in ("MS42", "MS43")):
@@ -73,6 +77,19 @@ def csv_channel_header(name, unit):
     return f"{name} [{unit}]"
 
 
+def selected_log_definition():
+    """Use the imported definition for replay when it is available."""
+    from logger_definition_registry import LoggerDefinitionRegistry, LoggerDefinitionRegistryError
+    try:
+        status = LoggerDefinitionRegistry().status()
+        if not status.bundled:
+            load_logger_definition(status.path)
+            return status.path
+    except (OSError, ValueError, LoggerDefinitionRegistryError):
+        pass
+    return None
+
+
 def parse_log(payload, definition_path=None, family=None, *, page=0):
     with io.TextIOWrapper(io.BytesIO(bytes(payload)), encoding="utf-8-sig", newline="") as stream:
         return parse_log_stream(stream, definition_path, family, page=page)
@@ -97,17 +114,25 @@ def parse_log_stream(stream, definition_path=None, family=None, *, page=0):
     channels = []
     units = {}
     ambiguous = set()
-    declared = dict(display_rows(definition_path)) if definition_path is not None else {}
+    imported = {}
+    if definition_path is not None:
+        for param in load_logger_definition(definition_path).parameters:
+            for label in (param.name, f"{param.name} ({param.id})"):
+                imported.setdefault(label, {}).setdefault(param.unit, []).append(param.id)
+    channel_ids = {}
     for column in header[channel_start:]:
         name, separator, suffix = column.rpartition(" [")
         if separator and suffix.endswith("]"):
             unit = suffix[:-1]
         else:
             name = column
-            candidates = _bundled_units().get(name, set())
-            unit = declared.get(name, next(iter(candidates)) if len(candidates) == 1 else "")
-            if len(candidates) > 1 and name not in declared:
+            candidates = _bundled_units().get(name) or set(imported.get(name, ()))
+            unit = next(iter(candidates)) if len(candidates) == 1 else ""
+            if len(candidates) > 1:
                 ambiguous.add(name)
+        matches = imported.get(name, {}).get(unit, ())
+        if len(matches) == 1 and name not in ambiguous:
+            channel_ids[name] = matches[0]
         channels.append(name)
         units[name] = unit
     if not channels:
@@ -156,10 +181,14 @@ def parse_log_stream(stream, definition_path=None, family=None, *, page=0):
         raise ValueError("Live Data log contains no samples")
     for item in series:
         item["unit"] = units.get(item["name"], "")
+    specs = display_specs(((name, units[name]) for name in channels
+                           if name not in ambiguous and name not in channel_ids), family=family)
+    if channel_ids:
+        specs.update(display_specs(((name, units[name]) for name in channel_ids),
+                                   definition_path, family, channel_ids=channel_ids))
     return {
         "times": times,
         "series": series,
         "page": page, "first_sample": start + 1, "has_next": has_next,
-        "display_specs": display_specs(
-            ((name, units[name]) for name in channels if name not in ambiguous), definition_path, family),
+        "display_specs": specs,
     }

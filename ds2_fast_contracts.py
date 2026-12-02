@@ -33,11 +33,13 @@ class ContractViolation(FastDS2Error):
     """A valid DS2 frame violates the response contract for this transition."""
 
     def __init__(self, message: str, *, response_status: Optional[int] = None,
-                 flash_status: Optional[int] = None):
+                 flash_status: Optional[int] = None,
+                 response_payload_length: Optional[int] = None):
         self.response_status = (
             None if response_status is None else int(response_status)
         )
         self.flash_status = flash_status
+        self.response_payload_length = response_payload_length
         super().__init__(message)
 
 
@@ -252,6 +254,7 @@ class StatusResponseContract:
             raise ContractViolation(
                 f"{self.name}: status 0x{response.status:02X}, expected {expected}",
                 response_status=response.status,
+                response_payload_length=len(response.payload),
             )
         if (
             self.exact_payload_length is not None

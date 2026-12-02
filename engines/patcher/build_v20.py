@@ -23,6 +23,7 @@ REFERENCES = {
 
 def successor(previous):
     result = deepcopy(previous)
+    result.pop("match_anchors", None)  # Derived from the loaded revision catalog.
     result.pop("deprecated", None)
     result.pop("superseded_by", None)
     result["version"] = "V20"
@@ -45,7 +46,7 @@ def descriptors(family, stock):
                    for name in ("ignition_cut", "launch_control"))
     cut["description"] = (f"{family} Ignition Cut V20 retains the native crank-capture instructions, "
                           "preserves unread knock replies and tracks recovery from actual combustion changes.")
-    launch["description"] = (f"{family} Launch Control V20 requires Ignition Cut V20. "
+    launch["description"] = (f"{family} Launch Control V20 uses the shared Ignition Cut engine (V21, V22 or V23). "
                              "The ECU evaluates spark cutoff at charge time and releases "
                              "Launch on a diagnosed vehicle-speed fault.")
     cut["verification"] = ("Focused reference-image tests cover coprocessor replies, capture timing, "
@@ -55,8 +56,21 @@ def descriptors(family, stock):
                               "release and native speed faults. Bench and on-car validation remain required.")
     for module in (v20_knock, v20_recovery, v20_launch):
         module.apply(cut, launch, family, stock)
+    cut["deprecated"] = True
+    cut["superseded_by"] = cut["id"].replace("_v20", "_v21")
+    current_cut = "ignition_cut_v23" + suffix
+    launch["requires"] = [current_cut]
+    launch["compatible_requires"] = {current_cut: [
+        cut["id"], *("ignition_cut_v21_r" + str(n) + suffix for n in range(1, 10)),
+        "ignition_cut_v21" + suffix, "ignition_cut_v22" + suffix]}
+    validate(family, stock, (cut, launch), library)
+    return cut, launch
+
+
+def validate(family, stock, descriptors, library):
+    owners = {desc["id"] for desc in descriptors}
     used = []
-    for desc in (cut, launch):
+    for desc in descriptors:
         errors = patch_ms41.validate_splices(desc)
         if errors:
             raise ValueError(errors)
@@ -72,24 +86,24 @@ def descriptors(family, stock):
         if patch_ms41._overlap(a, b):
             raise ValueError(f"{family} overlapping edits or settings at {a} and {b}")
     for other in library.values():
-        if (other.get("deprecated") or other["id"] in (cut["id"], launch["id"])
+        if (other.get("deprecated") or other["id"] in owners
+                or owners.intersection(other.get("supersedes", []))
                 or not patch_ms41.supports_target(other, family)):
             continue
         for a in used:
             for b in patch_ms41._ranges(other):
                 if patch_ms41._overlap(a, b):
                     raise ValueError(f"{family} overlaps {other['id']} at {max(a[0], b[0]):#07x}")
-    return cut, launch
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def generate(build_descriptors, description):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("images", type=Path, nargs=4)
     parser.add_argument("--check", action="store_true", help="compare with the checked-in descriptors")
     args = parser.parse_args()
     outputs = {}
     for family, path in zip(REFERENCES, args.images):
-        for desc in descriptors(family, path.read_bytes()):
+        for desc in build_descriptors(family, path.read_bytes()):
             dest = Path(patch_ms41.PATCH_DIR) / (desc["id"] + ".json")
             outputs[dest] = json.dumps(desc, indent=2) + "\n"
     for dest, content in outputs.items():
@@ -101,4 +115,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    generate(descriptors, __doc__)

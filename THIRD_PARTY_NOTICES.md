@@ -122,10 +122,13 @@ installed Nuitka 4.1.3 distribution. The application remains distributed under
 - Frozen files: `VCRUNTIME140.dll`, `VCRUNTIME140_1.dll`, `MSVCP140.dll`, and
   `MSVCP140_1.dll` in the application-local runtime directory.
   `VCRUNTIME140_1.dll` is required only for x64.
-- Origin: copied unchanged by the compiler from
+- Origin: copied unchanged during packaging from
   the installed CPython 3.14.6 runtime and matching MSVC redistributables
 - Deployment: application-local in the Windows x64 and x86 portable package; users do
   not need to install a separate Visual C++ runtime
+
+The release metadata also lists companion libraries such as `CONCRT140.dll`
+when the dependency scan includes them.
 
 The tracked CPython license includes its "Additional Conditions for this Windows
 binary build" section. It identifies the Microsoft Distributable Code, permits
@@ -135,7 +138,7 @@ and is shipped unchanged in
 does not alter Microsoft notices, does not claim Microsoft endorsement, and
 records the exact SHA-256 of every application-local VC++ runtime file in
 `RELEASE-METADATA.json`. The package verifier rejects any runtime file that is
-missing or differs from the corresponding CPython or PyQt5-Qt5 build dependency.
+missing or differs from the corresponding original build dependency.
 
 ## Installer notices
 

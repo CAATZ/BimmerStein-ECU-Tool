@@ -2,9 +2,9 @@
 
 **BMW MS41, MS42 and MS43 programming and diagnostics**
 
-Version 0.1.0b20 - Windows x64/x86 and Windows 7 x64/x86
+Version 0.1.0b21 - Windows x64/x86 and Windows 7 x64/x86
 
-Documentation updated 1 November 2026.
+Documentation updated 2 December 2026.
 
 BimmerStein ECU Tool combines flashing, diagnostics, live data, ECU configuration
 and offline files in one desktop application. MS42/MS43 use temporary RAM agents
@@ -55,9 +55,14 @@ Every successful Flash-tab write ends with the same operator instruction:
 2. Wait at least 10 seconds.
 3. Turn ignition ON.
 
-The ignition cycle is an operational handoff, not a substitute for flash finalization or optional
-read-back verification. After a full-ROM write, reconnect so the application detects the
-new program identity and available transfer routes.
+Flash finalization and any selected read-back verification finish before this step.
+After a full-ROM write, reconnect so the app detects the new program and its available transfer routes.
+
+After a successful MS42/MS43 write, you can disconnect and connect to the same ECU
+or a different one. The app identifies the connected ECU and shows its available operations.
+
+If a write was interrupted and the app offers a retry, keep ignition ON and leave the
+adapter connected. Complete the retained write before following the successful-flash instructions.
 
 <!-- pagebreak -->
 
@@ -93,6 +98,9 @@ available. Revision support does not establish physical testing of every ECU.
 <!-- pagebreak -->
 
 ## Install and start
+
+In Settings, open Language and select English, Spanish, or French.
+During an operation or recovery session, the change takes effect when the session finishes.
 
 ### Windows installer
 
@@ -187,19 +195,37 @@ The Flash tab is the normal starting point for ECU reads and writes.
 - **Read Full** saves 256 KiB for MS41 or 512 KiB for MS42/MS43.
 - **Read Tune** saves 24 KiB for MS41, 32 KiB for MS42 or 64 KiB for MS43.
 - **Write Full** programs the supported full-image regions while respecting boot-write controls.
-- **Write Tune** programs the calibration region.
+- **Write Tune** accepts a tune or a matching full ROM. The app programs only the calibration region.
+
+**Read Tune** saves the calibration bytes exactly as read. MS41 and MS42 can verify
+and correct their calibration checksums from the tune alone. On MS43, the 64 KiB
+tune contains everything needed to verify its CRC16. The separate monitor checksum
+uses a 40-byte reference from the matching program. The app tries to save that
+reference in the app for later offline edits. An exported BIN contains only the
+original calibration bytes. If the ECU cannot supply the reference, the
+read still succeeds and the result shows the CRC16 verdict and an unverified monitor
+checksum. An MS43 **Read Full** uses the reference already present in the captured image.
+
+The offline tune merge tool has its own **Correct checksums when merging** switch.
+It defaults to on for MS41, MS42 and MS43. Turning it off preserves the merged image's supplied
+checksum fields. The Flash tab's correction setting applies to ECU writes.
 
 On MS42/MS43, a stock DS2 full read is a diagnostic image: protected or reserved
 regions can contain FF bytes rather than the physical flash contents. Its
 512 KiB file size does not make it a complete boot/identity backup. Use the RAM
 agent for a complete flash capture when available, and check the read source
-recorded in Bins. Separate EEPROM storage requires its own backup operation.
+recorded with the saved image in Bins. MS41 full reads also
+identify whether the bytes came from Soft-BSL RAM or stock DS2. Separate EEPROM
+storage requires its own backup operation.
 
 ### Automatic transfer selection
 
 On MS42/MS43, Automatic mode selects the temporary RAM agent when compatible.
 Entry does not require a separate boot-mode read of each ECU. The agent suspends
 normal ECU operation and restarts it on completion, so keep the engine stopped.
+The app asks before starting a normal flash read that may enter the RAM agent.
+The same prompt applies when starting a new MS41 Soft-BSL read. A read through
+an already retained MS41 recovery session keeps using that session.
 If entry fails, fallback to stock DS2 is possible only after a safe diagnostic
 state is confirmed. Force DS2 selects the stock route.
 
@@ -223,11 +249,24 @@ writes. **Preserve ECU identity during boot writes** copies live VIN/AIF,
 ISN/pairing and ECU identifiers into the prepared image. Separate EEPROM and
 retained flash storage are preserved. Boot sectors receive required readback.
 
+On MS42/MS43, **Back up before write** saves a full 512 KiB file before a
+tune write, a full write or a full write with boot included. The RAM agent
+reads the raw flash bytes. If you force DS2 or the operation safely falls back
+to DS2, the backup is a diagnostic full image. It can contain `FF` where the
+ECU did not supply bytes. Both files have the same size. Boot writes require
+the RAM agent. With **Correct checksums** off, the tune-write review warns
+you and keeps the checksum bytes from your selected file. For a full write with
+correction off, the review identifies checksum mismatches or unchecked regions
+and lets you cancel or continue. An explicit boot replacement still has to pass
+the boot-image checks. Read-back verification has its own switch.
+
 The TOP/BOTTOM bank options below apply only to MS41.
 
 - **Correct checksums** is enabled by default and corrects the final prepared image, including
   its boot, program, and calibration checksum fields.
-- **Back up before write** is optional and follows the operator's selection.
+- **Back up before write** saves the connected MS41's full 256 KiB image in Bins before a tune or
+  full write. Clearing it skips this optional read. For a live full-ROM configuration edit, the
+  writer reuses the unmodified source already saved in Bins.
 - **Verify after write** controls host-side byte-for-byte read-back verification, with one
   cumulative progress indicator across the selected regions.
 - ECU-side flash finalization is independent of the optional host Verify checkbox.
@@ -316,6 +355,9 @@ If MS41.2 and MS41.3 identification is ambiguous, use a full image or the strong
 calibration markers rather than relying only on the shared ECU ID.
 
 MS42/MS43 also shows ECU number, ISN and AIF programming history where available.
+If programming history is unavailable, ordinary connection and fault reading can
+continue from the identified hardware and software. Operations that depend on
+the live identity records still require those records.
 Post-relay supply voltage and ignition supply (KL15) are distinct measurements.
 Bench wiring may not energize both paths; compare the appropriate circuit with
 your measured supply rather than treating the fields as interchangeable.
@@ -341,9 +383,11 @@ the actuator target. Both views retain the application's normal font and display
    shadow memory also includes faults before they meet the ECU's logging threshold.
    Supported records include frequency, conditions and decoded freeze-frame values.
 5. Select **Export to Text** when a service record is required.
-6. Save the fault report and correct the cause before **Clear Faults**. DME clearing
-   automatically re-reads stored memory, distinguishing remaining faults from a failed
-   confirmation read. For other modules, read faults again to confirm clearing.
+6. Save the fault report and correct the cause before **Clear Faults**. On MS42/MS43,
+   clearing engine faults reads back both stored and shadow memory and reports how
+   many faults remain in each. On MS41, the confirmation read checks stored memory.
+   An unsuccessful confirmation read leaves the result unverified. For other modules,
+   read faults again to confirm clearing.
 
 **Copy ECU Info** and **Export ECU Info…** in the ECU Info tab export the displayed identity
 fields and raw identification response with a UTC report timestamp.
@@ -593,6 +637,9 @@ guided recovery; no success or rollback is assumed.
 For MS42/MS43, the initial **Not read** view is empty until a successful read.
 Only mapped learned values and supported reset groups are offered. Unknown or
 unavailable values are not replaced with zeros.
+After the ECU accepts a reset, the app reads the measurements again. If the read
+fails, it clears the old values and reports that the reset was accepted and the
+new values are unavailable.
 
 For MS41, **Read Adaptations** reads stored fuel, throttle, and six 16-by-4 knock-adaptation tables from the
 connected Engine ECU. The exact ECU ID must have packaged address and axis mappings; the operation
@@ -779,13 +826,17 @@ unchanged. Import the result after saving in Tuning Suite.
 
 Select exactly two entries and choose **Compare** for a read-only report of their SHA-256 identity,
 program/calibration variants, checksum state, installed patches, changed-byte count, and changed
-address ranges. Matching full and calibration files compare their calibration
-regions using the correct family layout. Compare does not change either file.
+address ranges. When you compare a full ROM with a tune, the report marks the comparison as
+calibration-only. The byte counts and address ranges cover the calibration in the family’s
+layout. Boot and program regions are excluded.
 Older entries receive a baseline hash when first loaded after their stored size
 is checked; that baseline cannot prove the file's earlier history.
 
 For two EEPROM entries, Compare shows decoded field and raw-byte differences when their known
 layouts match. Unknown or differing layouts are compared as raw bytes only.
+MS42 16 KiB retained storage and MS43 2 KiB EEPROM also support named-field
+comparison when both files identify the same supported layout. For MS43 16 KiB
+retained flash or an ambiguous layout, the report shows raw byte changes.
 
 Select a compatible full-ROM entry and choose **Patches** to load it into the Patches tab.
 You can save the edited image to Bins or review it for flashing straight from memory.
@@ -851,15 +902,55 @@ and **Details** stay in the same position in every row; unavailable actions are 
   Emulator or bench results do not imply vehicle validation; **Details** retains the full proof notes.
 - Boot-region patches require a transfer path that can actually deliver their bytes.
 
-Ignition Cut V20 and Launch Control V20 are current for MS41.0, MS41.1,
-MS41.2 and MS41.3. Launch Control requires the matching ignition-cut revision,
-but the standalone Ignition Cut switch may remain Off.
-Upgrading retains compatible limiter settings. These revisions are **HIGHLY
-EXPERIMENTAL**. In emulator tests the coil interrupt delayed the start of coil
-charge on permitted sparks. When it interrupted crank capture, V20 could miss a
-closely spaced second input edge that stock accepted. Regular tooth spacing
-through 8,160 RPM passed the tested schedules. Bench timing and on-car behavior
-remain unverified.
+Ignition Cut V23 is the only version offered for new installations on MS41.0,
+MS41.1, MS41.2 and MS41.3. Earlier versions are recognized on existing images
+for removal or upgrade. An installed Launch Control V20 can be retained during
+an eligible ignition upgrade. To remove the ignition engine, remove its
+dependent Launch Control first. On a clean image, selecting Launch Control V20
+also selects Ignition Cut V23, even if the standalone Ignition Cut switch is Off.
+
+V23 preserves the battery-voltage sample count when the ADC scan restarts.
+It retains V22's injector behavior during spark cut and the V21 crank-register
+fix. After release, a pulse already open finishes on its scheduled deadline.
+A new primary injection uses its ordinary cylinder width.
+
+**Earlier revision behavior and test history**
+
+V21 gives both final-angle calculations their own register bank so a crank
+interrupt can update the tooth count while the ECU calculates ignition timing.
+The revised V21 checks fixed injector pulse width against the time between
+starts on the same injector. In steady sequential operation that interval is
+two crankshaft revolutions. Different injectors can be open at the same time.
+If an early repeat reaches an injector during its fixed pulse, V21 skips that
+repeat and closes the injector at the original time.
+After spark cut releases, the next injector start uses its ECU-calculated width,
+even if the next fuel calculation is still pending. If that corrected duration
+is zero, V21 skips the start and lets any pulse already in progress finish.
+On the normal crank path V21 saves the tooth timestamp at interrupt entry.
+A second tooth can then remain pending while the ECU schedules fuel and
+ignition for the first.
+A supplemental pulse keeps its native crank-tooth shutoff.
+The coil diagnostic also tracks which cylinder's
+burn-time sample came from an omitted spark, so other cylinders can still report faults.
+The original V21 limited a pulse to the time between adjacent cylinders.
+Both patches are **HIGHLY EXPERIMENTAL**. The V20 coil-charge interrupt could
+delay crank capture at closely spaced edges. V21 still evaluates cut in that interrupt.
+In the emulator tests, V21 matched the stock knock-window pin on isolated
+opening and closing teeth. When several interrupts coincided with fuel publication,
+the window opened later than stock. Timing under load remains an open issue.
+During acquisition, the cam and crank interrupts can request a group of three
+injectors. V21 skips a zero-duration group request and closes a newly started
+injector if its deadline has already passed. A second ordinary request extends
+the pulse at the stock timer phase. This held across all 64 tested offsets on
+MS41.0, MS41.1, MS41.2 and SS1v2. When a valid group pulse is still
+running, a coincident fixed primary lets it finish at its original deadline.
+The separate T6 fallback can still overwrite an active injector deadline or
+use the previous fixed width after release in a forced timing test.
+In the 4,000 RPM emulator replay, removing and restoring crank teeth
+exposed a V21 crank-phase error. The corrected V21 preserves the recovered
+tooth number and resumes ignition and injection. With longer crank loss and
+cam still present, all 21 fallback injector pulses used ordinary widths.
+Physical timing and on-car behavior remain unverified.
 
 AlphaN MAF-failsafe V4 is available for MS41.3. During a confirmed MAF fault,
 the engine uses modeled load while the diagnostic continues to evaluate the
@@ -870,7 +961,7 @@ to V4. The patcher rejects partial or mixed installations.
 AMD 29F Flash Driver V5, CalGuard V6,
 Soft-BSL entry V2 and loader V12 have **Tested** validation status following owner
 confirmation. This status applies to the recorded configurations; check **Details**
-for the test scope. Ignition Cut and Launch Control V20 still require testing.
+for the test scope. Ignition Cut V23 and Launch Control V20 still require vehicle validation.
 Bench results are specific to the tested ECU, flash device and bank; **Details**
 records that scope. Removing CalGuard also removes its startup wait while
 preserving Soft-BSL and the flash driver.
@@ -966,9 +1057,10 @@ and fixed injector-pulse-width settings. Fixed width applies while the respectiv
 spark-cut request is active; selecting an ignition retard range does not enable it.
 **Preserve stock injection** uses the ECU's calculated injection. A custom **0 ms**
 is a valid zero base pulse, not a guaranteed injector shutoff. Native cylinder
-and battery corrections, scheduling and fuel shutoffs still apply. If the
-corrected pulse cannot fit the validated timing interval, V20 returns to native
-fueling. Launch fuel mode ignores these ignition-only settings and uses the
+and battery corrections, scheduling and fuel shutoffs still apply. The revised
+V21 returns to the ECU-calculated width during crank reacquisition, grouped
+injection and supplemental injection, or when a corrected pulse is too long for
+its cylinder. Launch fuel mode ignores these ignition-only settings and uses the
 native staged fuel limiter.
 
 ### Optional ignition timing
@@ -992,7 +1084,7 @@ native limiter intervention ends the optional fuel-mode timing request. Arming
 alone does not change timing. Ignition-cut mode ignores this fuel-mode setting;
 normal dwell and injection remain under their existing controls.
 
-For active optional timing, V20 uses the later of the selected angle and the
+For active optional timing, V21 uses the later of the selected angle and the
 ECU's native protected timing: it does not advance timing past that protection.
 Native input and knock-sensor faults retain their veto. Learned knock
 corrections are preserved; affected learning waits through actual spark cuts or
@@ -1022,6 +1114,10 @@ MS42/MS43 offers revision-specific calibration and supported program controls.
 Read the connected ECU or open a matching file before editing. Program changes
 use the shared full-image writer; calibration-only changes use the calibration
 route. Immobilizer and checksum options appear only for supported revisions.
+When copying settings from another revision, review the skipped items. A target
+receives only choices it supports. When saving an edited MS43 calibration, the
+app uses the matching program context from the source. If it is missing, select
+a matching 512 KiB full ROM as the checksum reference.
 No global VANOS, complete knock-disable, IACV conversion or complete ASC control
 is assumed from a similarly named setting. Octane-adaptation learning does not
 disable knock detection or correction.
@@ -1031,7 +1127,20 @@ in **Configured**. For a file opened elsewhere, **Apply & Save…** lets you cho
 name and location. Both show **Flash…** and **Export BIN…** immediately after saving.
 **Flash without saving…** opens the same temporary-image review as Patches.
 For live ECU edits, **Write to ECU** offers **Export BIN…** in its write confirmation.
-Select **Keep a copy in Bins** before writing if you also want a named copy in **Configured**.
+Select **Save edited copy in Bins** if you want a named copy of the edited image in **Configured**.
+
+For a live MS42/MS43 edit on Windows, the confirmation shows each changed
+setting's value in the ECU read and the value you selected. Each setting is marked **tune write**
+or **full write** so you can see which change sets the overall scope. The app writes
+only the calibration (32 KiB on MS42, 64 KiB on MS43) or the program and
+calibration from a full 512 KiB image. Live configuration writes preserve boot.
+
+**Back up original ECU image** saves the unmodified 512 KiB image before erase.
+This is the same backup setting as on the Flash tab. It is independent of saving
+the edited copy. A full RAM read from the same unchanged ECU session can serve
+as the backup. A diagnostic full read can serve when the write uses stock DS2.
+If preparation read only the tune, or the available diagnostic read is
+insufficient for a RAM write, the app takes the required full backup.
 
 The following details describe MS41:
 
@@ -1039,6 +1148,9 @@ ECU Config exposes supported calibration configuration bits in either file mode 
 mode. Read the current values first, change only understood options, and write through the normal
 guarded path. Some options affect checksum verification or core engine features; their warnings are
 not interchangeable with the optional host read-back Verify checkbox.
+
+For a live MS41 calibration edit on Windows, choose **Yes** at **Back Up First?** to save the full
+256 KiB ECU image in Bins. The write changes only the 24 KiB tune sector.
 
 Oxygen-feedback choices are resolved from the exact CAL ID because ID41, ID42, ID59, and ID85 do
 not share one Byte 6 encoding. The ID12/ID60 O2 disable remains experimental and is available only
@@ -1263,8 +1375,10 @@ the value through an independent path before writing anything.
 
 Choose the build label at the lower-right of the main window, then **Export Support Bundle**.
 The ZIP contains build information plus, when available, privacy-scoped metadata and SHA-256 for
-the single selected Bin, the latest Live Data CSV, and the latest native-fast journal. Raw ROM
-bytes are never included.
+the single selected Bin, the latest Live Data CSV, and the latest native-fast journal.
+It also includes the available MS42/MS43 write journals for flash, storage, identity and
+hardware BSL operations. These retain diagnostic fields such as the phase, command, status
+and outcome. The exporter omits raw ROMs, storage backups and programming payloads.
 
 A session log is optional because it may contain VIN, ISN, ECU identifiers, local paths, and
 detailed errors. The application asks before including it. Bin filenames, VIN, ISN, notes, and ECU

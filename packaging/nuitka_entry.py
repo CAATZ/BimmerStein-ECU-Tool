@@ -9,19 +9,8 @@ import sys
 # Set the frozen contract before importing modules that resolve paths.
 sys.frozen = True
 
-from PyQt5.QtWidgets import QApplication  # noqa: E402
-
-from gui import MS41FlashGUI, configure_application, install_exception_handler  # noqa: E402
-
-
-def main() -> int:
-    app = QApplication(sys.argv)
-    configure_application(app)
-    install_exception_handler()
-    window = MS41FlashGUI()
-    window.show_fitted()
-    return app.exec_()
+from gui import run_gui  # noqa: E402
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run_gui())

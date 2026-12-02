@@ -1,6 +1,9 @@
 """The Windows editor result owns one immutable BIN across save, export and review."""
 
+import re
+from datetime import datetime
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from PyQt5.QtCore import Qt
@@ -40,7 +43,11 @@ def test_bins_distinguishes_long_revision_names_and_searches_the_full_name(windo
 
 
 def test_saved_result_exports_and_reveals_exact_collision_entry(window, tmp_path, monkeypatch):
-    monkeypatch.setattr(QInputDialog, "getText", lambda *a, **kw: ("Cluster LEDs", True))
+    def choose_name(*args, text):
+        assert re.fullmatch(r"LEDs_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}-\d{3}\.bin", text)
+        return "Cluster LEDs", True
+
+    monkeypatch.setattr(QInputDialog, "getText", choose_name)
     window._save_edited_bin(b"previous revision", "LEDs.bin", "Patched", source="patched")
     target = bytearray(b"configured image")
     entry = window._save_edited_bin(target, "LEDs.bin", "Patched", source="patched")
@@ -77,8 +84,18 @@ def test_temporary_review_exports_without_closing_or_archiving(window, tmp_path,
     image = bytearray(b"temporary target")
     exact = bytes(image)
     destination = tmp_path / "export.bin"
+    clock = Mock(spec=datetime)
+    clock.now.side_effect = [datetime(2026, 11, 26, 9, 30, 15, 5000),
+                             datetime(2026, 11, 26, 9, 30, 17, 6000)]
+    monkeypatch.setattr("gui_image_output.datetime", clock)
     selections = iter(["", str(destination)])
-    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: (next(selections), ""))
+    suggestions = []
+
+    def choose(parent, title, path, filters):
+        suggestions.append(Path(path).name)
+        return next(selections), ""
+
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", choose)
     receipts, writes = [], []
 
     def interact(dialog):
@@ -100,13 +117,20 @@ def test_temporary_review_exports_without_closing_or_archiving(window, tmp_path,
     window._review_edited_bin(image, "target.bin", lambda *args: writes.append(args),
                               flash_reason=lambda: None if proceed else "Connect to the ECU.",
                               before_output=lambda: receipts.append("record"))
+    assert suggestions == ["target_2026-11-26_09-30-15-005.bin", "target_2026-11-26_09-30-17-006.bin"]
     assert writes == ([(exact, "target.bin")] if proceed else [])
     assert window._backup_mgr.entries == []
 
 
 def test_live_confirmation_can_export_then_decline_write(window, tmp_path, monkeypatch):
     destination = tmp_path / "reviewed.bin"
-    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: (str(destination), ""))
+    suggestions = []
+
+    def choose(parent, title, path, filters):
+        suggestions.append(Path(path).name)
+        return str(destination), ""
+
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", choose)
 
     def export_and_decline(box):
         box.show()
@@ -121,5 +145,6 @@ def test_live_confirmation_can_export_then_decline_write(window, tmp_path, monke
     monkeypatch.setattr(QDialog, "exec_", export_and_decline)
     answer = window._confirm_edited_write("Confirm Config Write", "Apply the selected changes?",
                                           b"exact live target", "Live config.bin", warning=True)
+    assert re.fullmatch(r"Live config_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}-\d{3}\.bin", suggestions[0])
     assert answer == QMessageBox.No
     assert destination.read_bytes() == b"exact live target" and not window._backup_mgr.entries

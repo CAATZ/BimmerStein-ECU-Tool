@@ -62,7 +62,7 @@ def test_auto_preserves_telegram_when_selected_core_needs_more_read_transactions
     assert poller.acquisition_mode == "telegram"
     assert len(fake.entries) == 4 and fake.polls == 1 and not fake.reads
     assert set(row) == {"Time", "Datetime", "Engine RPM", "Throttle Position",
-                        "Battery Voltage", "Engine Load"}
+                        "Battery Voltage", "Engine Load [mg/st]"}
 
 
 @pytest.mark.parametrize("mode", ["standard", "telegram"])

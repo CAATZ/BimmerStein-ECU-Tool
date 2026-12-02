@@ -17,7 +17,7 @@ FRAGMENT = (
     / "engines"
     / "patcher"
     / "definitions"
-    / "ms412_ignition_cut_v20_launch_control_v20.xml"
+    / "ms412_ignition_cut_v23_launch_control_v20.xml"
 )
 STANDALONE = FRAGMENT.parent / "BimmerStein MS41 Patch Definitions.xml"
 
@@ -61,7 +61,7 @@ def _tables():
 
 
 def test_source_fragment_matches_ms412_patch_calibration_addresses():
-    ignition = _patch("ignition_cut_v20_ms412")["cave"]["cals"]
+    ignition = _patch("ignition_cut_v23_ms412")["cave"]["cals"]
     launch_413 = _patch("launch_control_v20")["cave"]["cals"]
     launch_412 = _patch("launch_control_v20_ms412")["cave"]["cals"]
     assert launch_412 != launch_413
@@ -210,12 +210,11 @@ def test_combined_builder_remaps_only_ms413_launch_controls():
         )
         addresses[key] = int(launch.attrib["storageaddress"], 16)
         text = ET.tostring(rom, encoding="unicode")
-        revision = "V20"
+        revision = "V23"
         assert f"Ignition Cut {revision}" in text
         assert f"shared {revision} engine" in text
-        other_revision = "V11" if revision == "V13" else "V13"
-        assert f"Ignition Cut {other_revision}" not in text
-        assert f"shared {other_revision} engine" not in text
+        assert "Ignition Cut V21" not in text and "shared V21 engine" not in text
+        assert "Ignition Cut V13" not in text and "shared V13 engine" not in text
         assert "Launch Control V20" in text
 
     assert addresses[("SS1v2", "24kb")] == 0x47E0
@@ -242,13 +241,12 @@ def test_standalone_artifact_is_reproducible_and_patch_only():
         tables = {table.attrib["name"] for table in rom.findall("table")}
         xmlid = rom.findtext("romid/xmlid")
         text = ET.tostring(rom, encoding="unicode")
-        revision = "V20"
+        revision = "V23"
         assert f"Ignition Cut {revision}" in text
         assert f"shared {revision} engine" in text
-        other_revision = "V11" if revision == "V13" else "V13"
-        assert f"Ignition Cut {other_revision}" not in text
-        assert f"shared {other_revision} engine" not in text
-        assert f"Launch Control {revision}" in text
+        assert "Ignition Cut V21" not in text and "shared V21 engine" not in text
+        assert "Ignition Cut V13" not in text and "shared V13 engine" not in text
+        assert "Launch Control V20" in text
         if "VANOSRT" in xmlid:
             assert tables == patch_tables | {
                 "VANOS Retrofit - Minimum RPM (Closed Throttle)"
@@ -265,16 +263,16 @@ def test_standalone_addresses_match_patch_descriptors_for_each_framing():
         xmlid = rid.findtext("xmlid")
         tables = {table.attrib["name"]: table for table in rom.findall("table")}
         if "MS410" in xmlid:
-            ignition_id = "ignition_cut_v20_ms410"
+            ignition_id = "ignition_cut_v23_ms410"
             launch_id = "launch_control_v20_ms410"
         elif "MS411" in xmlid:
-            ignition_id = "ignition_cut_v20_ms411"
+            ignition_id = "ignition_cut_v23_ms411"
             launch_id = "launch_control_v20_ms411"
         elif "MS412" in xmlid:
-            ignition_id = "ignition_cut_v20_ms412"
+            ignition_id = "ignition_cut_v23_ms412"
             launch_id = "launch_control_v20_ms412"
         else:
-            ignition_id = "ignition_cut_v20"
+            ignition_id = "ignition_cut_v23"
             launch_id = "launch_control_v20"
         expected_full = {
             **_patch(ignition_id)["cave"]["cals"],
@@ -370,22 +368,22 @@ def test_standalone_matches_real_images_after_each_tunable_patch_set():
     definitions = calibration_defs.load_definitions(STANDALONE)
     cases = (
         (
-            "MS41.3", ["ignition_cut_v20", "launch_control_v20"],
+            "MS41.3", ["ignition_cut_v23", "launch_control_v20"],
             "BIMMERSTEIN_MS413_SS1V2_24K", "BIMMERSTEIN_MS413_SS1V2_256K",
         ),
         (
-            "MS41.2", ["ignition_cut_v20_ms412", "launch_control_v20_ms412"],
+            "MS41.2", ["ignition_cut_v23_ms412", "launch_control_v20_ms412"],
             "BIMMERSTEIN_MS412_ID12_24K", "BIMMERSTEIN_MS412_ID12_256K",
         ),
         (
             "MS41.0",
-            ["ignition_cut_v20_ms410", "launch_control_v20_ms410"],
+            ["ignition_cut_v23_ms410", "launch_control_v20_ms410"],
             "BIMMERSTEIN_MS410_ID41_24K", "BIMMERSTEIN_MS410_ID41_256K",
         ),
         (
             "MS41.0",
             [
-                "ignition_cut_v20_ms410",
+                "ignition_cut_v23_ms410",
                 "launch_control_v20_ms410",
                 "vanos_minrpm_v2_ms410",
             ],
@@ -393,18 +391,18 @@ def test_standalone_matches_real_images_after_each_tunable_patch_set():
         ),
         (
             "MS41.0",
-            ["ignition_cut_v20_ms410", "launch_control_v20_ms410", "vanos_minrpm_v3_ms410"],
+            ["ignition_cut_v23_ms410", "launch_control_v20_ms410", "vanos_minrpm_v3_ms410"],
             "BIMMERSTEIN_MS410_VANOSRT5_24K", "BIMMERSTEIN_MS410_VANOSRT5_256K",
         ),
         (
             "MS41.1",
-            ["ignition_cut_v20_ms411", "launch_control_v20_ms411"],
+            ["ignition_cut_v23_ms411", "launch_control_v20_ms411"],
             "BIMMERSTEIN_MS411_ID60_24K", "BIMMERSTEIN_MS411_ID60_256K",
         ),
         (
             "MS41.1",
             [
-                "ignition_cut_v20_ms411",
+                "ignition_cut_v23_ms411",
                 "launch_control_v20_ms411",
                 "vanos_minrpm_ms411",
             ],
@@ -412,7 +410,7 @@ def test_standalone_matches_real_images_after_each_tunable_patch_set():
         ),
         (
             "MS41.1",
-            ["ignition_cut_v20_ms411", "launch_control_v20_ms411", "vanos_minrpm_v2_ms411"],
+            ["ignition_cut_v23_ms411", "launch_control_v20_ms411", "vanos_minrpm_v2_ms411"],
             "BIMMERSTEIN_MS411_VANOSRT4_24K", "BIMMERSTEIN_MS411_VANOSRT4_256K",
         ),
     )

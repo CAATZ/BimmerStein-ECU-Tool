@@ -22,7 +22,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 def _select_tab(window, title: str) -> None:
     for index in range(window.tabs.count()):
-        if window.tabs.tabText(index).strip() == title:
+        source = window.tabs.widget(index).property("_i18n_tab") or window.tabs.tabText(index)
+        if source.strip() == title:
             window.tabs.setCurrentIndex(index)
             return
     raise RuntimeError(f"Documentation tab not found: {title}")
@@ -90,9 +91,9 @@ def _synthetic_patch_records() -> list[dict]:
             "removable": True,
         },
         {
-            "id": "ignition_cut_v20",
+            "id": "ignition_cut_v23",
             "title": "Ignition Cut",
-            "version": "V20",
+            "version": "V23",
             "description": "Independent ignition-cut limiter with hysteresis and fixed-IPW control.",
             "user_description": "Adds an independent ignition-cut limiter.",
             "target": "MS41.3",
@@ -114,14 +115,14 @@ def _synthetic_patch_records() -> list[dict]:
             "id": "launch_control_v20",
             "title": "Launch Control / 2-step",
             "version": "V20",
-            "description": "Independent launch requester using fuel cut or the shared V20 ignition engine.",
+            "description": "Independent launch requester using fuel cut or the shared V23 ignition engine.",
             "user_description": "Adds independently armed staged launch control.",
             "target": "MS41.3",
             "status": "OFFLINE EXACT-BYTE VERIFIED - ON-CAR TEST REQUIRED",
             "tested": False,
             "maturity": "HIGHLY EXPERIMENTAL",
             "validation": "Needs testing",
-            "requires": ["ignition_cut_v20"],
+            "requires": ["ignition_cut_v23"],
             "conflicts": [],
             "ok": True,
             "badge": "",
@@ -157,6 +158,13 @@ def _synthetic_patch_records() -> list[dict]:
 
 
 def main() -> int:
+    import argparse
+    from build_user_manual import DISPLAY_VERSION
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--language", choices=("en", "es-MX", "fr-FR"), default="en")
+    language = parser.parse_args().language
+    os.environ["BIMMERSTEIN_VERSION"] = DISPLAY_VERSION
     scratch_root = ROOT / ".tmp"
     scratch_root.mkdir(parents=True, exist_ok=True)
     temporary_data = tempfile.TemporaryDirectory(
@@ -189,21 +197,25 @@ def main() -> int:
     app.setFont(font)
     gui.configure_application(app)
     window = gui.MS41FlashGUI()
+    if window._build_info_summary.split(" / ", 1)[0] != DISPLAY_VERSION:
+        raise ValueError(f"The screenshot application must match manual version {DISPLAY_VERSION}")
+    gui.ui_language.apply_language(language)
+    tr = gui.ui_language.tr
     window.resize(1600, 940)
 
     # Replace any locally enumerated hardware with an unmistakably synthetic
     # documentation entry before the first image is rendered.
     window.cb_port.clear()
-    window.cb_port.addItem("COM7 (Documentation Demo)")
+    window.cb_port.addItem(tr("COM7 (Documentation Demo)"))
     if hasattr(window, "cb_bsl_port"):
         window.cb_bsl_port.clear()
-        window.cb_bsl_port.addItem("COM8 (Documentation Demo)")
-    window.lbl_status.setText("● Connected (documentation demo)")
+        window.cb_bsl_port.addItem(tr("COM8 (Documentation Demo)"))
+    window.lbl_status.setText(tr("● Connected (documentation demo)"))
     window.lbl_status.setStyleSheet("color:#5f5; font-weight:bold;")
-    window.lbl_variant.setText("MS41.3 · synthetic data")
-    window.lbl_transfer_mode.setText(
+    window.lbl_variant.setText(tr("MS41.3 · synthetic data"))
+    window.lbl_transfer_mode.setText(tr(
         "Transfer: native-fast DS2, 187,500 baud (documentation demo)"
-    )
+    ))
     window.lbl_transfer_mode.setStyleSheet("color:#9ece6a; padding:4px;")
     for button in (
         window.btn_read_full,
@@ -214,15 +226,16 @@ def main() -> int:
         window.btn_read_adaptations,
     ):
         button.setEnabled(True)
-    window.log_view.setPlainText(
-        "Documentation mode — no serial port is open.\n"
-        "Synthetic MS41.3 example loaded for the user manual.\n"
-        "Ready."
-    )
+    window.log_view.setPlainText("\n".join(map(tr, (
+        "Documentation mode — no serial port is open.",
+        "Synthetic MS41.3 example loaded for the user manual.",
+        "Ready.",
+    ))))
     window.show()
     app.processEvents()
 
-    images = ROOT / "manual" / "images"
+    manual = ROOT / "manual"
+    images = (manual if language == "en" else manual / language) / "images"
     _select_tab(window, "Flash")
     _save_window(window, app, images / "application-overview.png")
 
@@ -247,7 +260,10 @@ def main() -> int:
         "Transmission Mode": "Manual",
     }
     for key, value in synthetic_info.items():
-        window._info_labels[key].setText(value)
+        display = tr(value)
+        if display == value:
+            display = display.replace("(synthetic)", "(" + tr("synthetic") + ")")
+        window._info_labels[key].setText(display)
     _select_tab(window, "ECU Info")
     _save_window(window, app, images / "diagnostics.png")
 
@@ -268,9 +284,9 @@ def main() -> int:
         ),
     }
     window._show_adaptations(synthetic_adaptations)
-    window.lbl_adapt_status.setText(
+    window.lbl_adapt_status.setText(tr(
         "Synthetic documentation data — no ECU read"
-    )
+    ))
     _select_tab(window, "Adaptations")
     _save_window(window, app, images / "adaptations.png")
 
@@ -303,15 +319,15 @@ def main() -> int:
         patch_service.available_patches = lambda _data: _synthetic_patch_records()
         patch_service.editable_parameters = lambda _data: [
             {"patch_id": patch_id, "editable": True, "blocked_reason": ""}
-            for patch_id in ("ignition_cut_v20", "launch_control_v20")
+            for patch_id in ("ignition_cut_v23", "launch_control_v20")
         ]
         window._patch_base = bytes(256 * 1024)
         window._patch_base_source = "Synthetic_MS41_3_Demo.bin"
-        window.lbl_patch_base.setText(
+        window.lbl_patch_base.setText(tr(
             "Base: Synthetic_MS41_3_Demo.bin · Program MS41.3 · Cal MS41.3"
-        )
+        ))
         window._refresh_patch_list()
-        window._patch_checkboxes["ignition_cut_v20"].setChecked(True)
+        window._patch_checkboxes["ignition_cut_v23"].setChecked(True)
         window._patch_checkboxes["launch_control_v20"].setChecked(True)
     finally:
         patch_service.available_patches = original_available
@@ -347,13 +363,12 @@ sizex="1" sizey="1" storagetype="uint8">
     _save_window(parameters_window, app, images / "rom-analyzer-parameters.png")
     parameters_window.close()
 
-    window._softbsl_marker_lbl.setText("B   (synthetic installed-loader example)")
-    window._softbsl_preview.setPlainText(
-        "Prepared image: synthetic MS41.3 documentation base\n"
-        "Target: inactive TOP half\n"
-        "Identity: preserve VIN / ISN\n"
-        "Status: review required before any write"
-    )
+    window._softbsl_marker_lbl.setText(tr("B   (synthetic installed-loader example)"))
+    window._softbsl_preview.setPlainText("\n".join(map(tr, (
+        "Prepared image: synthetic MS41.3 documentation base",
+        "Target: inactive TOP half", "Identity: preserve VIN / ISN",
+        "Status: review required before any write",
+    ))))
     _select_tab(window, "Soft-BSL")
     _save_window(window, app, images / "softbsl.png")
 
@@ -363,13 +378,11 @@ sizex="1" sizey="1" storagetype="uint8">
         raise RuntimeError("Intel 28F200 documentation option is unavailable")
     window.cb_bsl_chip.setCurrentIndex(chip_index)
     window._bsl_ref_lbl.setText("Synthetic_Reference.bin")
-    window._bsl_preview.setPlainText(
-        "DOCUMENTATION PREVIEW — no hardware operation\n"
-        "Chip: Intel 28F200\n"
-        "Region: tune sector\n"
-        "Reference: synthetic 256 KB image\n"
-        "Action: review erase/program ranges before confirmation"
-    )
+    window._bsl_preview.setPlainText("\n".join(map(tr, (
+        "DOCUMENTATION PREVIEW — no hardware operation", "Chip: Intel 28F200",
+        "Region: tune sector", "Reference: synthetic 256 KB image",
+        "Action: review erase/program ranges before confirmation",
+    ))))
     _select_tab(window, "BSL-Unbricker")
     _save_window(window, app, images / "bsl-unbricker.png")
 

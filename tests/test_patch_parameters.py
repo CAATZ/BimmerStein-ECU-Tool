@@ -10,25 +10,25 @@ from tests.conftest import ref
 CASES = (
     (
         "MS41.0",
-        ["ignition_cut_v20_ms410", "launch_control_v20_ms410", "vanos_minrpm_v3_ms410"],
-        {"ignition_cut_v20_ms410": 6, "launch_control_v20_ms410": 15,
+        ["ignition_cut_v23_ms410", "launch_control_v20_ms410", "vanos_minrpm_v3_ms410"],
+        {"ignition_cut_v23_ms410": 6, "launch_control_v20_ms410": 15,
          "vanos_minrpm_v3_ms410": 1},
     ),
     (
         "MS41.1",
-        ["ignition_cut_v20_ms411", "launch_control_v20_ms411", "vanos_minrpm_v2_ms411"],
-        {"ignition_cut_v20_ms411": 6, "launch_control_v20_ms411": 15,
+        ["ignition_cut_v23_ms411", "launch_control_v20_ms411", "vanos_minrpm_v2_ms411"],
+        {"ignition_cut_v23_ms411": 6, "launch_control_v20_ms411": 15,
          "vanos_minrpm_v2_ms411": 1},
     ),
     (
         "MS41.2",
-        ["ignition_cut_v20_ms412", "launch_control_v20_ms412"],
-        {"ignition_cut_v20_ms412": 6, "launch_control_v20_ms412": 15},
+        ["ignition_cut_v23_ms412", "launch_control_v20_ms412"],
+        {"ignition_cut_v23_ms412": 6, "launch_control_v20_ms412": 15},
     ),
     (
         "MS41.3",
-        ["ignition_cut_v20", "launch_control_v20"],
-        {"ignition_cut_v20": 6, "launch_control_v20": 15},
+        ["ignition_cut_v23", "launch_control_v20"],
+        {"ignition_cut_v23": 6, "launch_control_v20": 15},
     ),
 )
 
@@ -41,7 +41,7 @@ EXPECTED_PARAMETER_IDS = {
     },
     "vanos_minrpm": {"VANOSRPM"},
 }
-EXPECTED_PARAMETER_IDS["ignition_cut_v20"] = EXPECTED_PARAMETER_IDS["ignition_cut_v10"] | {
+EXPECTED_PARAMETER_IDS["ignition_cut_v23"] = EXPECTED_PARAMETER_IDS["ignition_cut_v10"] | {
     "CUT_RETARD_RANGE", "CUT_IGN_ANGLE",
 }
 EXPECTED_PARAMETER_IDS["launch_control_v20"] = EXPECTED_PARAMETER_IDS["launch_control_v12"] | {
@@ -54,7 +54,7 @@ def test_installable_patch_exposes_schema_but_cannot_be_edited_directly(monkeypa
     image = bytes(256 * 1024)
     monkeypatch.setattr(patch_service, "base_version", lambda _data: "MS41.3")
     monkeypatch.setattr(patch_service, "available_patches", lambda _data: [{
-        "id": "ignition_cut_v20", "installed": False, "deprecated": False,
+        "id": "ignition_cut_v23", "installed": False, "deprecated": False,
         "ok": True, "badge": "OK",
     }])
     monkeypatch.setattr(
@@ -67,11 +67,11 @@ def test_installable_patch_exposes_schema_but_cannot_be_edited_directly(monkeypa
 
     groups = patch_service.editable_parameters(image)
 
-    assert [group["patch_id"] for group in groups] == ["ignition_cut_v20"]
+    assert [group["patch_id"] for group in groups] == ["ignition_cut_v23"]
     assert groups[0]["editable"] is True
     with pytest.raises(patch_service.PatchError, match="not an editable current installation"):
         patch_service.apply_parameter_changes(
-            image, "ignition_cut_v20", {"CUTRPM": "4000"},
+            image, "ignition_cut_v23", {"CUTRPM": "4000"},
         )
 
 
@@ -80,14 +80,14 @@ def _built(variant, patch_ids):
 
 
 def test_installed_parameter_writes_still_require_valid_checksums():
-    source = bytearray(_built("MS41.3", ["ignition_cut_v20"]))
+    source = bytearray(_built("MS41.3", ["ignition_cut_v23"]))
     source[0x5C80] ^= 1  # Stored boot checksum, outside the patch's executable bytes.
     group = next(group for group in patch_service.editable_parameters(source)
-                 if group["patch_id"] == "ignition_cut_v20")
+                 if group["patch_id"] == "ignition_cut_v23")
     assert not group["editable"]
     assert "checksum" in group["blocked_reason"].lower()
     with pytest.raises(patch_service.PatchError, match="checksum"):
-        patch_service.apply_parameter_changes(source, "ignition_cut_v20", {"CUTRPM": "4000"})
+        patch_service.apply_parameter_changes(source, "ignition_cut_v23", {"CUTRPM": "4000"})
 
 
 @pytest.mark.parametrize("variant,patch_ids,expected", CASES)
@@ -111,10 +111,10 @@ def test_parameter_inventory_is_exact_and_address_free(variant, patch_ids, expec
 @pytest.mark.parametrize(
     "variant,patch_id",
     (
-        ("MS41.0", "ignition_cut_v20_ms410"),
-        ("MS41.1", "ignition_cut_v20_ms411"),
-        ("MS41.2", "ignition_cut_v20_ms412"),
-        ("MS41.3", "ignition_cut_v20"),
+        ("MS41.0", "ignition_cut_v23_ms410"),
+        ("MS41.1", "ignition_cut_v23_ms411"),
+        ("MS41.2", "ignition_cut_v23_ms412"),
+        ("MS41.3", "ignition_cut_v23"),
     ),
 )
 def test_ignition_parameters_round_trip_without_touching_identity(variant, patch_id):
@@ -147,7 +147,7 @@ def test_ignition_parameters_round_trip_without_touching_identity(variant, patch
 
 
 def test_launch_parameters_validate_and_keep_named_sentinels():
-    source = _built("MS41.3", ["ignition_cut_v20", "launch_control_v20"])
+    source = _built("MS41.3", ["ignition_cut_v23", "launch_control_v20"])
     groups = {group["patch_id"]: group for group in patch_service.editable_parameters(source)}
     launch = groups["launch_control_v20"]
     hard = next(parameter for parameter in launch["parameters"]
@@ -179,7 +179,7 @@ def test_launch_parameters_validate_and_keep_named_sentinels():
 
 
 def test_launch_relationships_fail_closed_when_enabled():
-    source = _built("MS41.3", ["ignition_cut_v20", "launch_control_v20"])
+    source = _built("MS41.3", ["ignition_cut_v23", "launch_control_v20"])
     with pytest.raises(patch_service.PatchError, match="LC_MAXSPEED"):
         patch_service.apply_parameter_changes(
             source,
@@ -260,7 +260,7 @@ def test_ms410_throttle_angle_schema_preserves_every_raw_value():
 @pytest.mark.parametrize("raw", (0, 1, 106, 128, 254, 255))
 def test_ms410_throttle_display_and_save_leave_unchanged_calibration_byte(raw):
     launch = "launch_control_v20_ms410"
-    source = bytearray(_built("MS41.0", ["ignition_cut_v20_ms410", launch]))
+    source = bytearray(_built("MS41.0", ["ignition_cut_v23_ms410", launch]))
     offset = patch_service.definitions()[launch]["cave"]["cals"]["LC_MINTPS"]
     source[offset] = raw
     source = bytes(checksum.correct_checksums(source, correct_program=False)[0])
@@ -400,19 +400,19 @@ def test_launch_existing_zero_arm_speed_requires_correction_or_disable(
 
 
 def test_unknown_stale_partial_and_uninstalled_requests_are_rejected():
-    source = _built("MS41.3", ["ignition_cut_v20"])
+    source = _built("MS41.3", ["ignition_cut_v23"])
     with pytest.raises(patch_service.PatchError, match="unknown patch parameter"):
-        patch_service.apply_parameter_changes(source, "ignition_cut_v20", {"OFFSET": "1"})
+        patch_service.apply_parameter_changes(source, "ignition_cut_v23", {"OFFSET": "1"})
     with pytest.raises(patch_service.PatchError, match="string ids and values"):
-        patch_service.apply_parameter_changes(source, "ignition_cut_v20", {"CUTRPM": 4000})
+        patch_service.apply_parameter_changes(source, "ignition_cut_v23", {"CUTRPM": 4000})
     with pytest.raises(patch_service.PatchError, match="source ROM changed"):
         patch_service.apply_parameter_changes(
-            source, "ignition_cut_v20", {"CUTRPM": "4000"}, expected_sha256="0" * 64)
+            source, "ignition_cut_v23", {"CUTRPM": "4000"}, expected_sha256="0" * 64)
     with pytest.raises(patch_service.PatchError, match="256 KiB"):
         patch_service.editable_parameters(source[:0x6000])
     with pytest.raises(patch_service.PatchError, match="not an editable current installation"):
         patch_service.apply_parameter_changes(
-            ref("MS41.3"), "ignition_cut_v20", {"CUTRPM": "4000"})
+            ref("MS41.3"), "ignition_cut_v23", {"CUTRPM": "4000"})
 
 
 def test_parameter_edit_does_not_mutate_the_source_buffer():
@@ -569,7 +569,7 @@ def test_launch_fuel_needs_one_reachable_recovery_path(variant, patch_ids, _expe
 
 
 def test_fresh_patch_parameters_expose_current_numeric_values_and_named_modes():
-    source = _built("MS41.3", ["ignition_cut_v20", "launch_control_v20"])
+    source = _built("MS41.3", ["ignition_cut_v23", "launch_control_v20"])
     values = {parameter["id"]: parameter for group in patch_service.editable_parameters(source)
               for parameter in group["parameters"]}
     assert all(value["current"] and value["current_display"] for value in values.values())

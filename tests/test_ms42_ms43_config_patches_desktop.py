@@ -1,7 +1,7 @@
 """Config options use the existing full writer only when program bytes change."""
 
 import pytest
-from PyQt5.QtWidgets import QFileDialog
+from PyQt5.QtWidgets import QFileDialog, QMessageBox
 
 import ms42_ms43_config_patches as config
 from ms42_ms43_image import extract_calibration
@@ -61,6 +61,7 @@ def test_imported_patch_selection_does_not_replace_live_baseline(
     path = tmp_path / "desired.bin"
     path.write_bytes(target)
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args: (str(path), ""))
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: QMessageBox.Ok)
     window._ms42_ms43_config_get_file()
     assert window._ms42_ms43_config_original_values["Calibration checksum bypass"] == "Disabled"
     ecu.read_full = lambda **kw: source
@@ -70,6 +71,23 @@ def test_imported_patch_selection_does_not_replace_live_baseline(
     monkeypatch.setattr(window, "_ms42_ms43_write", lambda *args, **_: writes.append(args))
     window._on_config_write_ecu()
     assert writes[0][2] == "full" and writes[0][0] == target
+
+
+def test_donor_copy_skips_revision_specific_choices_without_modifying_target(window, monkeypatch):
+    connect(window, "MS43")
+    window._ecu_cal_id = "430055"
+    window._update_config_buttons()
+    name = "Automatic purge-flow diagnosis"
+    combo = window._ms42_ms43_config_combos[name]
+    original = combo.itemText(1)
+    window._ms42_ms43_config_values({name: original})
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda _, title, message: warnings.append(message))
+    window._ms42_ms43_config_values({name: "Above 85.5 °C", "Source-only setting": "Enabled",
+                                     "Electrical cooling fan": "Fitted"}, remember=False)
+    assert combo.currentText() == original and combo.findText("Above 85.5 °C") == -1
+    assert window._ms42_ms43_config_combos["Electrical cooling fan"].currentText() == "Fitted"
+    assert name in warnings[0] and "Source-only setting" in warnings[0]
 
 
 @pytest.mark.parametrize("family", ("MS42", "MS43"))

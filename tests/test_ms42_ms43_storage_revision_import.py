@@ -8,10 +8,61 @@ from tests.test_ms42_ms43_storage_edit_native import journal, slot
 from tests.test_ms42_ms43_storage_inspection import put_record
 
 
+@pytest.mark.parametrize("family", ("MS42", "MS43"))
+def test_library_compare_uses_archive_revision_and_preserves_every_raw_difference(window, monkeypatch, family):
+    from eeprom_editor import EepromComparisonDialog
+    from ms42_ms43_storage_edit import compare_library_storage, edit_storage
+    from tests.test_ms42_ms43_storage_editor_ui import storage_snapshot
+
+    before = storage_snapshot(family)
+    after = edit_storage(before, {0x114 if family == "MS42" else 0x280: 21})
+    entries = [window._ms42_ms43_catalog_storage(item, "ECU storage read") for item in (before, after)]
+    assert all(entry.cal_id == before["software_id"] for entry in entries)
+    monkeypatch.setattr(window, "_selected_backups", lambda: entries)
+    displayed = []
+
+    def inspect_dialog(dialog):
+        displayed.extend(dialog.table.item(row, 0).text() for row in range(dialog.table.rowCount()))
+        assert dialog.windowTitle() == "Storage comparison"
+
+    monkeypatch.setattr(EepromComparisonDialog, "exec_", inspect_dialog)
+    window._on_backup_compare()
+    assert "Record check" in displayed
+    count = sum(a != b for a, b in zip(before["data"], after["data"]))
+    assert displayed.count("Raw byte") == count < len(displayed)
+    if family == "MS43":
+        # Several revisions share this EEPROM binding. Size or filename is insufficient.
+        result = compare_library_storage(before["data"], after["data"])
+        assert result["layout"] is None
+        assert all(row["group"] == "Raw byte" for row in result["changes"])
+
+
 def eeprom(binding):
     data = bytearray(b"\xFF" * 2048)
     put_record(data, 0x32, binding)
     return bytes(data)
+
+
+@pytest.mark.parametrize("revision", ["430069", "43X001"])
+def test_library_compare_shared_binding_uses_recorded_revision_and_exact_raw_values(revision):
+    from ms42_ms43_storage_edit import compare_library_storage, edit_storage
+    from tests.test_ms42_ms43_storage_editor_ui import storage_snapshot
+
+    original = dict(storage_snapshot(), software_id=revision)
+    before = original["data"]
+    edited = edit_storage(original, {0x280: 21})["data"]
+    report = compare_library_storage(before, edited, "MS43", "MS43", revision, revision)
+    assert report["layout"] == f"MS43 {revision} eeprom"
+    check = next(row for row in report["changes"] if row["group"] == "Record check")
+    assert check["before_valid"] and check["after_valid"]
+    for row in report["changes"]:
+        if row["group"] != "Raw byte":
+            assert row["before_raw"] == before[row["before_offset"]:row["before_offset"] + row["length"]].hex(" ").upper()
+            assert row["after_raw"] == edited[row["offset"]:row["offset"] + row["length"]].hex(" ").upper()
+    other_revision = "430069" if revision == "43X001" else "43X001"
+    mixed = compare_library_storage(before, edited, "MS43", "MS43", revision, other_revision)
+    assert mixed["layout"] is None
+    assert all(row["group"] == "Raw byte" for row in mixed["changes"])
 
 
 @pytest.mark.parametrize("software,binding", [

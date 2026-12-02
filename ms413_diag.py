@@ -1,4 +1,4 @@
-# bimmerstein-test: {"api":1,"id":"ms413-ignition-cut","name":"MS41.3 ignition-cut recovery diagnosis","description":"MS41.3 only: V20 and legacy cut, launch inputs, effective limiter threshold, timing and recovery capture.","version":"11","mode":"read_only","ecu_ids":["SHINDE1","1406464"],"requires_ss1v2":true,"default_duration_seconds":60,"result_schema":"bimmerstein-ms413-diagnostic-v5"}
+# bimmerstein-test: {"api":1,"id":"ms413-ignition-cut","name":"MS41.3 ignition-cut recovery diagnosis","description":"Identifies MS41.3 V23, V22, V21 and earlier supported builds with or without Launch Control. Records limiter, timing and recovery data and compares coil shadow frames before and after each run.","version":"19","mode":"read_only","ecu_ids":["SHINDE1","1406464"],"requires_ss1v2":true,"default_duration_seconds":60,"result_schema":"bimmerstein-ms413-diagnostic-v5"}
 """Read-only MS41.3/SS1v2 cut, limiter, fueling, and self-test capture."""
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from pathlib import Path
 from ds2 import DS2Error, DS2Interface
 from cut_runtime import cut_program_state_probe, cut_state_address
 from ds2_fast_read import IDENTITY_LENGTH
-from dtc import parse_ds2_dtc_response
+from dtc import parse_ds2_dtc_response, parse_ds2_shadow_response
 from engines.patcher.patch_ms41 import load_patches
 from ecu_info import (
     BANK_MARKER_ADDR,
@@ -164,10 +164,14 @@ SLOW_READS = (
 )
 
 
+# These firmware revisions share the V20 recording layout. Code probes identify each one.
+_V20_LAYOUT_REVISIONS = ("V20", "V21", "V22", "V23")
+
+
 def _state_address(revision):
     address = cut_state_address(revision)
-    if revision in ("V17", "V18", "V19", "V20") and address != 0xD801:
-        raise RuntimeError("V17–V20 recording requires an updated app/core; update the application and try again")
+    if revision in ("V17", "V18", "V19", *_V20_LAYOUT_REVISIONS) and address != 0xD801:
+        raise RuntimeError("V17–V23 recording requires an updated app/core; update the application and try again")
     return address
 
 
@@ -199,7 +203,7 @@ def _batch_entries(layout):
 
 
 def _slow_reads_for_revision(revision):
-    if revision not in ("V16", "V17", "V18", "V19", "V20"):
+    if revision not in ("V16", "V17", "V18", "V19", *_V20_LAYOUT_REVISIONS):
         return SLOW_READS
     addresses = {"cut_recovery_pending": 0xD802,
                  "cut_state_and_recovery": 0xD801,
@@ -207,10 +211,10 @@ def _slow_reads_for_revision(revision):
                  "recovery_neighbors": 0xD800}
     return tuple((name, addresses.get(name, address), length)
                  for name, address, length in SLOW_READS) + (
-        (("knock_guard", 0xD805, 7),) if revision in ("V17", "V18", "V19", "V20") else ()) + (
-        (("fixed_ipw_state", 0xD80C, 1),) if revision in ("V18", "V19", "V20") else ()) + (
+        (("knock_guard", 0xD805, 7),) if revision in ("V17", "V18", "V19", *_V20_LAYOUT_REVISIONS) else ()) + (
+        (("fixed_ipw_state", 0xD80C, 1),) if revision in ("V18", "V19", *_V20_LAYOUT_REVISIONS) else ()) + (
         (("launch_fuel_stage_owner", 0xD80D, 1),
-         ("misfire_cylinder_recovery", 0xD80E, 6)) if revision == "V20" else ())
+         ("misfire_cylinder_recovery", 0xD80E, 6)) if revision in _V20_LAYOUT_REVISIONS else ())
 
 SELF_TEST_BITS = {
     0x0001: "startup RAM pattern test: FA00-FDFE",
@@ -731,17 +735,37 @@ V18_LAUNCH_PROBES = (
 )
 # END V18 PROBES
 
-def _code_probes(patch):
+def _code_probes(patch, field="data", *, anchors_only=False):
     probes = []
-    for edit in patch["edits"]:
-        data = bytes.fromhex(edit["data"])
-        for offset in range(0, len(data), 128):
-            address = (edit["off"] + offset) ^ 0x4000
-            probes.append((f"{patch['id']}_{address:05x}", address, data[offset:offset + 128]))
+    edits = () if anchors_only else patch["edits"]
+    for edit in (*edits, *patch.get("match_anchors", ())):
+        data = bytes.fromhex(edit[field])
+        offset = edit["off"]
+        while data:
+            address = offset ^ 0x4000
+            size = min(len(data), 128, 0x4000 - (offset & 0x3FFF))
+            probes.append((f"{patch['id']}_{address:05x}", address, data[:size]))
+            offset += size
+            data = data[size:]
     return tuple(probes)
 
 
+def _edits_sha256(patch):
+    """Fingerprint installed bytes independently of descriptor ID or calibration."""
+    digest = hashlib.sha256()
+    for edit in sorted(patch["edits"], key=lambda e: e["off"]):
+        data = bytes.fromhex(edit["data"])
+        digest.update(edit["off"].to_bytes(4, "big"))
+        digest.update(len(data).to_bytes(4, "big"))
+        digest.update(data)
+    return digest.hexdigest()
+
+
 _patches = load_patches()
+_LEGACY_HOOK_PROBES = tuple(
+    probe for revision in (9, 10, 11, 14, 16, 17, 18)
+    if f"ignition_cut_v{revision}" in _patches
+    for probe in _code_probes(_patches[f"ignition_cut_v{revision}"], anchors_only=True))
 if "ignition_cut_v19" in _patches and "launch_control_v19" in _patches:
     V19_PATCH_PROBES = _code_probes(_patches["ignition_cut_v19"])
     V19_LAUNCH_PROBES = _code_probes(_patches["launch_control_v19"])
@@ -750,11 +774,32 @@ else:
 if "ignition_cut_v20" in _patches and "launch_control_v20" in _patches:
     V20_PATCH_PROBES = _code_probes(_patches["ignition_cut_v20"])
     V20_LAUNCH_PROBES = _code_probes(_patches["launch_control_v20"])
+    V20_LAUNCH_STOCK = _code_probes(_patches["launch_control_v20"], "expect")
 else:
-    V20_PATCH_PROBES = V20_LAUNCH_PROBES = ()
+    V20_PATCH_PROBES = V20_LAUNCH_PROBES = V20_LAUNCH_STOCK = ()
+V22_PATCH_PROBES = _code_probes(_patches["ignition_cut_v22"]) if "ignition_cut_v22" in _patches else ()
+V23_PATCH_PROBES = _code_probes(_patches["ignition_cut_v23"]) if "ignition_cut_v23" in _patches else ()
+V21_PATCH_PROBES = _code_probes(_patches["ignition_cut_v21"]) if "ignition_cut_v21" in _patches else ()
+V21_BUILDS = {
+    patch_id: _code_probes(patch)
+    for patch_id, patch in _patches.items()
+    if patch.get("target") == "MS41.3" and patch_id.startswith("ignition_cut_v21_r")
+}
+_V21_EDITS_SHA256 = {name: _edits_sha256(_patches[name])
+                     for name in ("ignition_cut_v21", *V21_BUILDS) if name in _patches}
+_EDITS_SHA256_BY_REVISION = {
+    revision: _edits_sha256(_patches[patch_id])
+    for revision, patch_id in (("V22", "ignition_cut_v22"), ("V23", "ignition_cut_v23"))
+    if patch_id in _patches
+}
+_HAS_V21_HOOK_CHECKS = (
+    "ignition_cut_v21" in _patches and "ignition_cut_v21_r9" in V21_BUILDS
+    and bool(_patches.get("ignition_cut_v21_r6", {}).get("match_anchors"))
+    and len(set(_V21_EDITS_SHA256.values())) == len(_V21_EDITS_SHA256)
+)
 del _patches
 
-PATCH_PROBES = V20_PATCH_PROBES + V20_LAUNCH_PROBES + V19_PATCH_PROBES + V19_LAUNCH_PROBES + V18_PATCH_PROBES + V18_LAUNCH_PROBES + V17_PATCH_PROBES + V17_LAUNCH_PROBES + V16_PATCH_PROBES + V16_LAUNCH_PROBES + V14_PATCH_PROBES + V14_LAUNCH_PROBES + V11_PATCH_PROBES + V10_PATCH_PROBES + (
+PATCH_PROBES = V23_PATCH_PROBES + V22_PATCH_PROBES + V21_PATCH_PROBES + V20_PATCH_PROBES + V20_LAUNCH_PROBES + V19_PATCH_PROBES + V19_LAUNCH_PROBES + V18_PATCH_PROBES + V18_LAUNCH_PROBES + V17_PATCH_PROBES + V17_LAUNCH_PROBES + V16_PATCH_PROBES + V16_LAUNCH_PROBES + V14_PATCH_PROBES + V14_LAUNCH_PROBES + V11_PATCH_PROBES + V10_PATCH_PROBES + (
     ("ignition_cut_v9_hook", 0x3D92A, bytes.fromhex("da0370dc")),
     ("ignition_cut_v9_coil_hook", 0x3D98E, bytes.fromhex("da0370dc")),
     ("ignition_cut_v9_control_hook", 0x2755A, bytes.fromhex("da03a0de")),
@@ -773,25 +818,7 @@ PATCH_PROBES = V20_PATCH_PROBES + V20_LAUNCH_PROBES + V19_PATCH_PROBES + V19_LAU
     ("launch_control_v7_hard_hook_b", 0x2092A, bytes.fromhex("da0340e1")),
     ("calguard_v4_hook", 0x093A, bytes.fromhex("ea00101ecc00cc00")),
     ("softbsl_v10_hook", 0x15A0, bytes.fromhex("da00921d")),
-)
-REQUIRED_RUNTIME_PROBES = (
-    "ignition_cut_v9_hook",
-    "ignition_cut_v9_coil_hook",
-    "ignition_cut_v9_control_hook",
-    "ignition_cut_v9_stft_hook",
-    "ignition_cut_v9_ltft_hook",
-    "ignition_cut_v9_additive_hook",
-    "ignition_cut_v9_monitor_hook",
-    "ignition_cut_v9_front_o2_hook",
-    "ignition_cut_v9_rear_o2_hook",
-    "ignition_cut_v9_catalyst_b1_hook",
-    "ignition_cut_v9_catalyst_b2_hook",
-    "ignition_cut_v9_misfire_hook",
-    "launch_control_v7_hook",
-    "launch_control_v7_soft_hook",
-    "launch_control_v7_hard_hook_a",
-    "launch_control_v7_hard_hook_b",
-)
+) + _LEGACY_HOOK_PROBES
 
 
 def _utc_now() -> str:
@@ -846,6 +873,61 @@ def decode_dtc_payload(payload: bytes) -> list[dict]:
             item["self_test_reason"] = dtc.self_test_reason
         decoded.append(item)
     return decoded
+
+
+_COIL_CYLINDERS = {29: 1, 1: 2, 30: 3, 2: 4, 31: 5, 3: 6}
+
+
+def _coil_shadow_snapshot(ds2, phase):
+    snapshot = {"type": "coil_shadow_snapshot", "phase": phase, "captured_utc": _utc_now()}
+    read = getattr(ds2, "read_shadow_dtc", None)
+    if read is None:
+        snapshot["error"] = "The test host does not support reading shadow fault memory"
+        return snapshot
+    try:
+        payload = bytes(_retry("read shadow DTC", read))
+        snapshot["payload_raw"] = payload.hex()
+        frames = []
+        for entry in parse_ds2_shadow_response(payload, variant="MS41.3"):
+            if entry.code not in _COIL_CYLINDERS:
+                continue
+            # All six SS1v2 coil descriptors capture RPM, load and one 16-bit burn count.
+            raw = entry.raw_record
+            frames.append({
+                "code": entry.code, "cylinder": _COIL_CYLINDERS[entry.code],
+                "raw_record": raw.hex(), "status_raw": entry.status_raw,
+                "debounce": raw[2], "frequency": entry.frequency,
+                "logistics_counter": entry.logistics_counter,
+                "rpm": raw[5] * 32, "load_raw": raw[6],
+                "burn_counts": int.from_bytes(raw[7:9], "big"),
+                "ecu_timestamp_raw": raw[9:11].hex(),
+            })
+        snapshot["frames"] = frames
+    except (DS2Error, OSError, ValueError) as error:
+        snapshot["error"] = f"{type(error).__name__}: {error}"
+    return snapshot
+
+
+def _compare_coil_shadows(before, after):
+    missing = [phase for phase, snapshot in (("preflight", before), ("postflight", after))
+               if snapshot is None or "frames" not in snapshot]
+    if missing:
+        return {"available": False, "unavailable_phases": missing}
+    prior = {f["code"]: bytes.fromhex(f["raw_record"]) for f in before["frames"]}
+    latest = {f["code"]: bytes.fromhex(f["raw_record"]) for f in after["frames"]}
+    changes = {"available": True, "new": sorted(latest.keys() - prior.keys()),
+               "no_longer_reported": sorted(prior.keys() - latest.keys()),
+               "freeze_frame_changed": [], "status_or_counters_changed": [],
+               "no_observable_change": []}
+    for code in sorted(prior.keys() & latest.keys()):
+        # Bytes 5–10 hold the four frozen environment bytes and ECU timestamp.
+        if prior[code][5:] != latest[code][5:]:
+            changes["freeze_frame_changed"].append(code)
+        elif prior[code] != latest[code]:
+            changes["status_or_counters_changed"].append(code)
+        else:
+            changes["no_observable_change"].append(code)
+    return changes
 
 
 def _read_exact(ds2, address: int, length: int, evidence=None) -> bytes:
@@ -1000,7 +1082,7 @@ def _decode_ignition_cals(raw: bytes, revision=None) -> dict:
         "fixed_ipw_ms": None if ipw == 0xFFFF else round(ipw * 0.00534, 4),
         **({"retard_range_rpm": raw[5] * 32,
             "fixed_angle_raw": f"0x{raw[6]:02X}",
-            "fixed_angle_deg_btdc": _angle(raw[6])} if revision in ("V14", "V16", "V17", "V18", "V19", "V20") else {}),
+            "fixed_angle_deg_btdc": _angle(raw[6])} if revision in ("V14", "V16", "V17", "V18", "V19", *_V20_LAYOUT_REVISIONS) else {}),
     }
 
 
@@ -1020,7 +1102,7 @@ def _decode_launch_cals(raw: bytes, revision=None) -> dict:
         "hard_rpm": None if raw[7] == 0xFF else raw[7] * 32,
         "hard_rpm_mode": ("soft + 96, capped by native hard RPM" if raw[7] == 0xFF
                           else "independent, capped by native hard RPM")
-                         if revision in ("V14", "V16", "V17", "V18", "V19", "V20") else
+                         if revision in ("V14", "V16", "V17", "V18", "V19", *_V20_LAYOUT_REVISIONS) else
                          ("soft + 96" if raw[7] == 0xFF else "fixed"),
         "hysteresis_rpm": 0 if raw[8] == 0xFF else raw[8] * 32,
         "fixed_ipw_mode": "stock" if ipw == 0xFFFF else "fixed",
@@ -1033,48 +1115,101 @@ def _decode_launch_cals(raw: bytes, revision=None) -> dict:
             "retard_range_rpm": raw[14] * 32,
             "ignition_cut_angle_raw": f"0x{raw[15]:02X}",
             "ignition_cut_angle_deg_btdc": _angle(raw[15])}
-           if revision in ("V14", "V16", "V17", "V18", "V19", "V20") else {}),
+           if revision in ("V14", "V16", "V17", "V18", "V19", *_V20_LAYOUT_REVISIONS) else {}),
     }
 
 
+def _probe_read_blocks(profiles):
+    """Group immutable ROM probes by DS2 address, staying within each 16 KiB window."""
+    intervals = sorted({(address, address + len(expected))
+                        for profile in profiles for _, address, expected in profile})
+    spans = []
+    for address, end in intervals:
+        # A read request and its reply add 13 framing bytes. A shorter ROM gap
+        # costs less to read through than to start a new transaction.
+        if spans and (address <= spans[-1][1] or
+                      address <= spans[-1][1] + 13 and address >> 14 == (spans[-1][1] - 1) >> 14):
+            spans[-1][1] = max(spans[-1][1], end)
+        else:
+            spans.append([address, end])
+    blocks = []
+    for address, end in spans:
+        while address < end:
+            size = min(247, end - address, 0x4000 - address % 0x4000)
+            blocks.append((address, size))
+            address += size
+    return blocks
+
+
 def _patch_probe_snapshot(ds2) -> dict:
-    probes = {}
-    reads = {}
-    for name, address, expected in PATCH_PROBES:
-        key = address, len(expected)
-        if key not in reads:
-            reads[key] = _read_exact(ds2, *key)
-        raw = reads[key]
-        probes[name] = {
+    if not _HAS_V21_HOOK_CHECKS:
+        raise RuntimeError("Recorder requires the updated V21 patch catalog and application core.")
+    blocks = _probe_read_blocks((PATCH_PROBES, *V21_BUILDS.values()))
+    image = bytearray(blocks[-1][0] + blocks[-1][1])
+    progress = getattr(ds2, "progress", None)
+    for i, (address, length) in enumerate(blocks):
+        image[address:address + length] = _read_exact(ds2, address, length)
+        if progress and (i % 8 == 0 or i + 1 == len(blocks)):
+            progress("Verifying installed firmware", i + 1, len(blocks))
+
+    def read_probe(address, expected):
+        raw = image[address:address + len(expected)]
+        return {
             "address": f"0x{address:05X}",
             "raw": raw.hex(),
             "expected": expected.hex(),
             "matches": raw == expected,
         }
+
+    probes = {name: read_probe(address, expected) for name, address, expected in PATCH_PROBES}
+    revision = _runtime_revision(probes)
+    if revision == "V22" and not V23_PATCH_PROBES:
+        raise RuntimeError("Update the application patch catalog to distinguish V22 from V23.")
+    if revision is None:
+        # The same ROM blocks cover historical V21 builds. Retain their extra
+        # evidence only when an entire build matches.
+        for profile in V21_BUILDS.values():
+            if all(image[a:a + len(data)] == data for _, a, data in profile):
+                probes.update({name: read_probe(address, data) for name, address, data in profile})
+                break
     return probes
 
 
+def _standalone_cut(probes, revision):
+    return revision in _V20_LAYOUT_REVISIONS and bool(V20_LAUNCH_STOCK) and all(
+        probes.get(name, {}).get("raw") == stock.hex()
+        for name, _, stock in V20_LAUNCH_STOCK)
+
+
 def _required_probe_failures(probes: dict) -> list[str]:
-    profiles = tuple(
-        tuple(name for name, _address, _expected in ignition_probes)
-        + tuple(name for name in REQUIRED_RUNTIME_PROBES
-                if name.startswith("launch_control_"))
-        for ignition_probes in (V11_PATCH_PROBES, V10_PATCH_PROBES)
-    ) + (REQUIRED_RUNTIME_PROBES,
-         tuple(name for name, _address, _expected in V14_PATCH_PROBES + V14_LAUNCH_PROBES),
-         tuple(name for name, _address, _expected in V16_PATCH_PROBES + V16_LAUNCH_PROBES),
-         tuple(name for name, _address, _expected in V17_PATCH_PROBES + V17_LAUNCH_PROBES),
-         tuple(name for name, _address, _expected in V18_PATCH_PROBES + V18_LAUNCH_PROBES))
-    for ignition, launch in ((V19_PATCH_PROBES, V19_LAUNCH_PROBES), (V20_PATCH_PROBES, V20_LAUNCH_PROBES)):
-        if ignition and launch:
-            profiles += (tuple(name for name, _, _ in ignition + launch),)
-    return min(([
-        name for name in profile
-        if not probes.get(name, {}).get("matches", False)
-    ] for profile in profiles), key=len)
+    revision = _runtime_revision(probes)
+    if revision is None:
+        return ["No supported Ignition Cut revision matched the program bytes."]
+    if _standalone_cut(probes, revision):
+        return []
+    launch = {"V9": "V7", "V10": "V7", "V11": "V7", "V21": "V20", "V22": "V20", "V23": "V20"}.get(revision, revision)
+    required = [name for name, _, _ in PATCH_PROBES
+                if name.startswith(f"launch_control_{launch.lower()}_")]
+    if required and all(probes.get(name, {}).get("matches", False) for name in required):
+        return []
+    return [f"Ignition Cut {revision} detected. Launch Control {launch} program bytes "
+            + ("do not match the installed or stock layout." if revision in _V20_LAYOUT_REVISIONS
+               else "do not match the required layout.")]
+
+
+def _v21_build(probes):
+    for patch_id, profile in (("ignition_cut_v21", V21_PATCH_PROBES), *V21_BUILDS.items()):
+        if profile and all(probes.get(name, {}).get("matches") for name, _, _ in profile):
+            return patch_id
+    return None
 
 
 def _runtime_revision(probes: dict) -> str | None:
+    for revision, profile in (("V23", V23_PATCH_PROBES), ("V22", V22_PATCH_PROBES)):
+        if profile and all(probes.get(name, {}).get("matches") for name, _, _ in profile):
+            return revision
+    if _v21_build(probes):
+        return "V21"
     for label in ("V20", "V19", "V18", "V17", "V16", "V14", "V11", "V10", "V9"):
         prefix = "ignition_cut_" + label.lower() + "_"
         names = [name for name, _address, _expected in PATCH_PROBES
@@ -1084,9 +1219,9 @@ def _runtime_revision(probes: dict) -> str | None:
     return None
 
 
-def _decode_recovery(pending: int, revision) -> dict:
-    known = 0x1F if revision in ("V14", "V16", "V17", "V18", "V19", "V20") else 0x0F
-    if revision == "V20":
+def _decode_recovery(pending: int, revision, standalone=False) -> dict:
+    known = 0x1F if revision in ("V14", "V16", "V17", "V18", "V19", *_V20_LAYOUT_REVISIONS) else 0x0F
+    if revision in _V20_LAYOUT_REVISIONS:
         known |= 0xE0
     decoded = {
         "cut_recovery_pending_raw": f"0x{pending:02X}",
@@ -1096,11 +1231,11 @@ def _decode_recovery(pending: int, revision) -> dict:
             for name, mask in (("front_b1", 1), ("front_b2", 2),
                                ("rear_b1", 4), ("rear_b2", 8))},
     }
-    if revision in ("V14", "V16", "V17", "V18", "V19", "V20"):
+    if revision in ("V14", "V16", "V17", "V18", "V19", *_V20_LAYOUT_REVISIONS):
         decoded["misfire_recovery_pending"] = bool(pending & 0x10)
-    if revision == "V20":
+    if revision in _V20_LAYOUT_REVISIONS:
         decoded["last_charge_omitted"] = bool(pending & 0x20)
-        decoded["launch_spark_authorized"] = bool(pending & 0x40)
+        decoded["launch_spark_authorized"] = None if standalone else bool(pending & 0x40)
         decoded["misfire_counters_initialized"] = bool(pending & 0x80)
     return decoded
 
@@ -1109,9 +1244,9 @@ def _decode_timing(state: int, source: int, revision=None) -> dict:
     return {
         "timing_state_raw": f"0x{state:02X}",
         "timing_state": {0xC0: "inactive",
-                         0xC1: ("eligible, native fault veto" if revision in ("V17", "V18", "V19", "V20")
+                         0xC1: ("eligible, native fault veto" if revision in ("V17", "V18", "V19", *_V20_LAYOUT_REVISIONS)
                                 else "eligible, native protection veto"),
-                         0xC3: ("limiter timing constraint active" if revision in ("V17", "V18", "V19", "V20")
+                         0xC3: ("limiter timing constraint active" if revision in ("V17", "V18", "V19", *_V20_LAYOUT_REVISIONS)
                                 else "timing override published")}.get(state, "unknown/uninitialized"),
         "timing_source_raw": f"0x{source:02X}",
         "timing_source": {0: "none", 1: "fuel launch", 2: "ignition launch",
@@ -1130,15 +1265,15 @@ def _decode_knock_qualification(global_history, channel_histories, faults_a, fau
 
 
 def _decode_knock_guard(raw, revision="V17"):
-    initialized = raw[0] in ((0xA7, 0xE7) if revision in ("V18", "V19", "V20") else (0xA7,))
+    initialized = raw[0] in ((0xA7, 0xE7) if revision in ("V18", "V19", *_V20_LAYOUT_REVISIONS) else (0xA7,))
     common = {
         "knock_guard_raw": bytes(raw).hex(),
         "knock_guard_initialized": initialized,
         **({"knock_modified_timing_episode": raw[0] == 0xE7 if initialized else None}
-           if revision in ("V18", "V19", "V20") else {}),
+           if revision in ("V18", "V19", *_V20_LAYOUT_REVISIONS) else {}),
         "knock_retained_valid_mask_raw": f"0x{raw[6]:02X}",
     }
-    if revision == "V20":
+    if revision in _V20_LAYOUT_REVISIONS:
         return {
             **common, "knock_drained_channel_mask_raw": f"0x{raw[1]:02X}",
             "knock_reply_state": ({0: "unproven", 1: "awaiting completed pair", 2: "credited",
@@ -1182,6 +1317,8 @@ def _identity_snapshot(ds2) -> tuple[bytes, dict]:
 
     probes = _patch_probe_snapshot(ds2) if signature == SS1V2_PROG_SIG else {}
 
+    revision = _runtime_revision(probes)
+    build = _v21_build(probes)
     return identify, {
         "identify_length": len(identify),
         "identify_sha256": hashlib.sha256(identify).hexdigest(),
@@ -1206,7 +1343,11 @@ def _identity_snapshot(ds2) -> tuple[bytes, dict]:
             "bank": decode_bank_marker(bank_raw),
         },
         "patch_probes": probes,
-        "ignition_hook_revision": _runtime_revision(probes),
+        "ignition_hook_revision": revision,
+        "ignition_v21_build": build,
+        "ignition_v21_edits_sha256": _V21_EDITS_SHA256.get(build),
+        "ignition_edits_sha256": _EDITS_SHA256_BY_REVISION.get(revision, _V21_EDITS_SHA256.get(build)),
+        "standalone_ignition_cut": _standalone_cut(probes, revision),
     }
 
 
@@ -1294,9 +1435,11 @@ def _recovery_evidence_snapshot(ds2) -> dict:
     live = _read_exact(ds2, 0xEA0C, 2)
     probes = _patch_probe_snapshot(ds2)
     revision = _runtime_revision(probes)
+    build = _v21_build(probes)
+    standalone = _standalone_cut(probes, revision)
     cut_address = _state_address(revision)
     cut_state = _read_exact(ds2, cut_address, 1)
-    launch_latch = _read_exact(ds2, 0xFDB6, 1)
+    launch_latch = None if standalone else _read_exact(ds2, 0xFDB6, 1)
     battery = _read_exact(ds2, 0xFC9D, 1)
     boot_scratch = _read_exact(ds2, 0xE732, 2)
     record = _read_exact(ds2, 0xEC2A, 12)
@@ -1313,9 +1456,9 @@ def _recovery_evidence_snapshot(ds2) -> dict:
             "cut_state": {
                 "address": f"0x{cut_address:05X}", "length": 1,
                 "raw": cut_state.hex()},
-            "launch_latch": {
+            **({"launch_latch": {
                 "address": "0x0FDB6", "length": 1,
-                "raw": launch_latch.hex()},
+                "raw": launch_latch.hex()}} if launch_latch is not None else {}),
             "battery": {
                 "address": "0x0FC9D", "length": 1,
                 "raw": battery.hex()},
@@ -1330,9 +1473,13 @@ def _recovery_evidence_snapshot(ds2) -> dict:
         "dtcs": decode_dtc_payload(dtc_payload),
         "patch_probes": probes,
         "ignition_hook_revision": revision,
+        "ignition_v21_build": build,
+        "ignition_v21_edits_sha256": _V21_EDITS_SHA256.get(build),
+        "ignition_edits_sha256": _EDITS_SHA256_BY_REVISION.get(revision, _V21_EDITS_SHA256.get(build)),
+        "standalone_ignition_cut": standalone,
         "post_reconnect_values": {
             "cut_state_raw": f"0x{cut_state[0]:02X}",
-            "launch_latch_raw": f"0x{launch_latch[0]:02X}",
+            "launch_latch_raw": None if launch_latch is None else f"0x{launch_latch[0]:02X}",
             "battery_v": round(battery[0] * 0.10196, 3),
         },
         "dtc100": {
@@ -1349,9 +1496,10 @@ def _recovery_evidence_snapshot(ds2) -> dict:
     }
 
 
-def _slow_snapshot(ds2, phase: str, revision: str | None = None, report=None) -> dict:
+def _slow_snapshot(ds2, phase: str, revision: str | None = None, report=None, standalone=False) -> dict:
     raw, read_evidence = {}, {}
-    reads = _slow_reads_for_revision(revision)
+    reads = tuple(row for row in _slow_reads_for_revision(revision)
+                  if not standalone or row[0] not in ("launch_cals", "launch_fuel_stage_owner", "launch_armed_latch"))
     for name, address, length in reads:
         read_evidence[name] = {}
         observation = {"type": "slow_read", "snapshot_phase": phase,
@@ -1400,15 +1548,15 @@ def _slow_snapshot(ds2, phase: str, revision: str | None = None, report=None) ->
                     "early DPP/bus mapping; this is not a proven physical reset signature.",
         },
         "slow_values": {
-            **_decode_recovery(raw["cut_recovery_pending"][0], revision),
+            **_decode_recovery(raw["cut_recovery_pending"][0], revision, standalone),
             **({"launch_fuel_stage_owner_raw": raw["launch_fuel_stage_owner"][0]}
-               if revision == "V20" else {}),
+               if "launch_fuel_stage_owner" in raw else {}),
             **({"misfire_cylinder_recovery": list(raw["misfire_cylinder_recovery"])}
-               if revision == "V20" and raw["cut_recovery_pending"][0] & 0x80 else {}),
-            **({"cut_recovery_pending": None} if revision not in ("V10", "V11", "V14", "V16", "V17", "V18", "V19", "V20") else {}),
-            **(_decode_timing(raw["recovery_neighbors"][3 if revision in ("V16", "V17", "V18", "V19", "V20") else 9],
-                             raw["recovery_neighbors"][4 if revision in ("V16", "V17", "V18", "V19", "V20") else 10], revision)
-               if revision in ("V14", "V16", "V17", "V18", "V19", "V20") else {}),
+               if revision in _V20_LAYOUT_REVISIONS and raw["cut_recovery_pending"][0] & 0x80 else {}),
+            **({"cut_recovery_pending": None} if revision not in ("V10", "V11", "V14", "V16", "V17", "V18", "V19", *_V20_LAYOUT_REVISIONS) else {}),
+            **(_decode_timing(raw["recovery_neighbors"][3 if revision in ("V16", "V17", "V18", "V19", *_V20_LAYOUT_REVISIONS) else 9],
+                             raw["recovery_neighbors"][4 if revision in ("V16", "V17", "V18", "V19", *_V20_LAYOUT_REVISIONS) else 10], revision)
+               if revision in ("V14", "V16", "V17", "V18", "V19", *_V20_LAYOUT_REVISIONS) else {}),
             "front_o2_b1_v": round((_le(raw["front_o2_b1"]) & 0x03FF) * 5 / 1023, 4),
             "front_o2_b2_v": round((_le(raw["front_o2_b2"]) & 0x03FF) * 5 / 1023, 4),
             "softbsl_phase_e740": raw["softbsl_phase"][0],
@@ -1488,13 +1636,13 @@ def _slow_snapshot(ds2, phase: str, revision: str | None = None, report=None) ->
             "coil_monitor_switches_1023d": raw[
                 "coil_monitor_switches"].hex(),
         },
-        **(_decode_fixed_ipw_state(raw["fixed_ipw_state"][0]) if revision in ("V18", "V19", "V20") else {}),
+        **(_decode_fixed_ipw_state(raw["fixed_ipw_state"][0]) if revision in ("V18", "V19", *_V20_LAYOUT_REVISIONS) else {}),
         "ignition_cut_cals": _decode_ignition_cals(raw["ignition_cals"], revision),
-        "launch_control_cals": _decode_launch_cals(raw["launch_cals"], revision),
+        "launch_control_cals": None if standalone else _decode_launch_cals(raw["launch_cals"], revision),
         "limiter_context": {
             "native_fuel_limiter_active": bool(raw["native_fuel_limiter"][0] & 0x80),
             "effective_soft_threshold_rpm": raw["effective_soft_rpm"][0] * 32,
-            "launch_armed": bool(raw["launch_armed_latch"][0] & 0x40),
+            "launch_armed": None if standalone else bool(raw["launch_armed_latch"][0] & 0x40),
             "native_fuel_recovery_priority": cut_valid and bool(cut & 8),
             "runtime_valid": cut_valid,
             "note": "Sequential snapshot. Fuel-limiter active does not identify the threshold source. "
@@ -1502,7 +1650,7 @@ def _slow_snapshot(ds2, phase: str, revision: str | None = None, report=None) ->
                     "Compare the effective threshold with the configured ignition and launch targets.",
         },
         "knock_learning": {
-            **(_decode_knock_guard(raw["knock_guard"], revision) if revision in ("V17", "V18", "V19", "V20") else {}),
+            **(_decode_knock_guard(raw["knock_guard"], revision) if revision in ("V17", "V18", "V19", *_V20_LAYOUT_REVISIONS) else {}),
             **_decode_knock_qualification(
                 raw["knock_global_history"][0], raw["knock_channel_histories"],
                 _le(raw["knock_fault_flags"][:2]), _le(raw["knock_fault_flags"][2:])),
@@ -1518,7 +1666,7 @@ def _slow_snapshot(ds2, phase: str, revision: str | None = None, report=None) ->
     }
 
 
-def decode_batch_payload(raw: bytes, layout=BATCH_LAYOUT, revision=None) -> dict:
+def decode_batch_payload(raw: bytes, layout=BATCH_LAYOUT, revision=None, standalone=False) -> dict:
     expected_length = sum(length for _name, _address, length in layout)
     if len(raw) != expected_length:
         raise DS2Error(f"telegram payload length: {len(raw)}/{expected_length} bytes")
@@ -1583,7 +1731,7 @@ def decode_batch_payload(raw: bytes, layout=BATCH_LAYOUT, revision=None) -> dict
         decoded["wbo_afr"] = round(
             values["wbo_telemetry"] * 0.05 + 8.25, 2)
     if "cut_recovery_pending" in values:
-        decoded.update(_decode_recovery(values["cut_recovery_pending"], revision))
+        decoded.update(_decode_recovery(values["cut_recovery_pending"], revision, standalone))
     if "timing_state_source" in values:
         state = values["timing_state_source"]
         decoded.update(_decode_timing(state & 0xFF, state >> 8, revision))
@@ -1593,11 +1741,16 @@ def decode_batch_payload(raw: bytes, layout=BATCH_LAYOUT, revision=None) -> dict
             [values[f"knock_history_channel_{index + 1}"] for index in range(6)],
             values["knock_fault_flags_a"], values["knock_fault_flags_b"]))
     if "knock_guard_marker" in values:
-        guard_layout = V20_KNOCK_GUARD_LAYOUT if revision == "V20" else V17_KNOCK_GUARD_LAYOUT
+        guard_layout = V20_KNOCK_GUARD_LAYOUT if revision in _V20_LAYOUT_REVISIONS else V17_KNOCK_GUARD_LAYOUT
         decoded.update(_decode_knock_guard(
             [values[name] for name, _address, _length in guard_layout], revision))
     if "fixed_ipw_state" in values:
         decoded.update(_decode_fixed_ipw_state(values["fixed_ipw_state"]))
+    if standalone:
+        for key in ("launch_armed", "launch_ignition_cut", "launch_fuel_cut",
+                    "launch_tps_threshold_pct"):
+            if key in decoded:
+                decoded[key] = None
     return {"raw_by_address": raw_by_address, "values": decoded}
 
 
@@ -1614,7 +1767,7 @@ def _status_line(sample: dict) -> str:
         f"{sample['elapsed_s']:6.2f}s  rpm={value['rpm']:4d}  "
         f"cut={value['cut_state_raw']}  fuel limiter={int(value['native_limiter_active'])}  "
         f"effective soft={value['effective_soft_threshold_rpm']}rpm  "
-        f"armed={int(value['launch_armed'])}  "
+        f"armed={int(value['launch_armed']) if value['launch_armed'] is not None else 'n/a'}  "
         f"native recovery={int(value['native_fuel_recovery_priority'])}  "
         f"stage={value['fuel_cut_stage']}  "
         f"bank base IPW={value['final_ipw_b1_ms']:.2f}/{value['final_ipw_b2_ms']:.2f}ms  "
@@ -1659,6 +1812,7 @@ def run_capture(args) -> int:
     transport_gaps = 0
     exit_code = 0
     ready = False
+    coil_before = coil_after = None
     error_text = None
 
     report_owner = (
@@ -1669,12 +1823,12 @@ def run_capture(args) -> int:
         _write_record(report, {
             "type": "start",
             "schema": "bimmerstein-ms413-diagnostic-v5",
-            "recorder_version": "11",
+            "recorder_version": "19",
             "supported_family": "MS41.3 / exact SS1v2 program signature",
             "measurement_notes": {
                 "native_fuel_limiter": "Native fuel-limiter episode, including fuel-mode launch. "
                                        "The active flag alone does not identify its threshold source.",
-                "timing_state": "V17–V20 C3 means the limiter timing constraint is active. "
+                "timing_state": "V17–V23 C3 means the limiter timing constraint is active. "
                                 "The native protected angle may win or tie; no physical spark timing is measured.",
                 "launch_latch": "Throttle below minimum or speed at/above maximum releases launch. "
                                 "Arming requires speed below arm speed; switch release alone retains the latch.",
@@ -1699,8 +1853,9 @@ def run_capture(args) -> int:
                 raise RuntimeError("This recorder requires the DS2 raw-reply capture interface")
             if managed_ds2:
                 ds2.open()
+            progress("Verifying ECU and installed firmware", 0, 0)
             original_identity, identity = _identity_snapshot(ds2)
-            _write_record(report, {"type": "identity", **identity})
+            _write_record(report, {"type": "identity", "captured_utc": _utc_now(), **identity})
             if not quiet:
                 print(
                     f"Connected: {identity['ecu_id']} / "
@@ -1713,16 +1868,15 @@ def run_capture(args) -> int:
             required_probe_failures = _required_probe_failures(
                 identity["patch_probes"])
             if required_probe_failures:
-                raise RuntimeError(
-                    "required ignition/launch hooks do not match: "
-                    + ", ".join(required_probe_failures))
+                raise RuntimeError(" ".join(required_probe_failures))
 
             revision = identity["ignition_hook_revision"]
-            if recovery_tracking and revision not in ("V10", "V11", "V14", "V16", "V17", "V18", "V19", "V20"):
-                raise RuntimeError("Recovery tracking requires a supported V10/V11/V14/V16/V17/V18/V19/V20 layout")
-            if recovery_tracking and revision in ("V14", "V16", "V17", "V18", "V19", "V20"):
+            standalone = identity.get("standalone_ignition_cut", False)
+            if recovery_tracking and revision not in ("V10", "V11", "V14", "V16", "V17", "V18", "V19", *_V20_LAYOUT_REVISIONS):
+                raise RuntimeError("Recovery tracking requires a supported V10/V11/V14/V16/V17/V18/V19/V20/V21/V22/V23 layout")
+            if recovery_tracking and revision in ("V14", "V16", "V17", "V18", "V19", *_V20_LAYOUT_REVISIONS):
                 batch_layout = _batch_layout_for_revision(
-                    V20_RECOVERY_BATCH_LAYOUT if revision == "V20" else
+                    V20_RECOVERY_BATCH_LAYOUT if revision in _V20_LAYOUT_REVISIONS else
                     V18_RECOVERY_BATCH_LAYOUT if revision in ("V18", "V19") else
                     V17_RECOVERY_BATCH_LAYOUT if revision == "V17" else V14_RECOVERY_BATCH_LAYOUT,
                     revision)
@@ -1735,13 +1889,16 @@ def run_capture(args) -> int:
                                      for name, address, length in batch_layout],
                 })
             batch_layout = _batch_layout_for_revision(batch_layout, revision)
-            if revision in ("V16", "V17", "V18", "V19", "V20") and not recovery_tracking:
+            if revision in ("V16", "V17", "V18", "V19", *_V20_LAYOUT_REVISIONS) and not recovery_tracking:
                 _write_record(report, {
                     "type": "batch_layout", "ignition_hook_revision": revision,
                     "batch_layout": [{"name": name, "address": f"0x{address:04X}", "length": length}
                                      for name, address, length in batch_layout],
                 })
-            _write_record(report, _slow_snapshot(ds2, "preflight", revision, report))
+            progress("Reading baseline measurements and faults", 0, 0)
+            _write_record(report, _slow_snapshot(ds2, "preflight", revision, report, standalone))
+            coil_before = _coil_shadow_snapshot(ds2, "preflight")
+            _write_record(report, coil_before)
             ready = True
             ds2.setup_telegram_batch(entries=_batch_entries(batch_layout))
             started = time.monotonic()
@@ -1760,7 +1917,7 @@ def run_capture(args) -> int:
                     raw = bytes(_retry(
                         "telegram poll", ds2.poll_telegram_batch,
                         poll_evidence))
-                    sample = decode_batch_payload(raw, batch_layout, revision)
+                    sample = decode_batch_payload(raw, batch_layout, revision, standalone)
                 except (DS2Error, OSError) as gap_error:
                     gap_started = time.monotonic()
                     if gap_missing_since is None:
@@ -1833,6 +1990,8 @@ def run_capture(args) -> int:
                     prior_revision = revision
                     revision = recovery["ignition_hook_revision"]
                     if (revision != prior_revision
+                            or recovery.get("ignition_v21_build") != identity.get("ignition_v21_build")
+                            or recovery.get("standalone_ignition_cut", False) != standalone
                             or _required_probe_failures(recovery["patch_probes"])):
                         raise RuntimeError(
                             "ignition/launch hook profile changed after reconnect; "
@@ -1840,7 +1999,7 @@ def run_capture(args) -> int:
                     ready = True
                     _write_record(
                         report,
-                        _slow_snapshot(ds2, "transport_recovery", revision, report),
+                        _slow_snapshot(ds2, "transport_recovery", revision, report, standalone),
                     )
                     if args.seconds > 0 and time.monotonic() >= deadline:
                         break
@@ -1911,7 +2070,9 @@ def run_capture(args) -> int:
         finally:
             if ready:
                 try:
-                    _write_record(report, _slow_snapshot(ds2, "postflight", revision, report))
+                    coil_after = _coil_shadow_snapshot(ds2, "postflight")
+                    _write_record(report, coil_after)
+                    _write_record(report, _slow_snapshot(ds2, "postflight", revision, report, standalone))
                 except Exception as post_error:
                     post_text = f"{type(post_error).__name__}: {post_error}"
                     _write_record(report, {
@@ -1933,6 +2094,7 @@ def run_capture(args) -> int:
                 "samples": sample_count,
                 "transport_gaps": transport_gaps,
                 "recovery_anomaly_samples": recovery_anomaly_samples,
+                "coil_shadow_comparison": _compare_coil_shadows(coil_before, coil_after),
                 "complete": exit_code == 0,
                 "error": error_text,
             })
@@ -1984,7 +2146,7 @@ def run(ctx):
     if exit_code == 130:
         ctx.check_cancelled()
     if exit_code != 0:
-        raise RuntimeError(report.error or "MS41.3 diagnostic capture failed")
+        raise RuntimeError((report.error or "MS41.3 diagnostic capture failed").removeprefix("RuntimeError: "))
     return {"exit_code": exit_code}
 
 

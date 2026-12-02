@@ -316,6 +316,19 @@ def test_e36_ms41_never_claims_complete_k_line_readiness():
                for reason in plan.reasons)
 
 
+def test_compatibility_rejects_a_changed_dme_before_module_or_record_reads():
+    class ChangedDme:
+        def identify(self):
+            return b"1406464" + bytes(35)
+
+    result = tx.prepare_connected_swap(
+        ChangedDme(), Transmission.MANUAL, expected_identity=b"SHINDE1" + bytes(35),
+        read_eeprom_record=lambda *_: pytest.fail("record read started for another ECU"),
+    )
+    assert not result.ready
+    assert "identity changed" in result.reasons[0]
+
+
 @pytest.mark.parametrize(
     "source", (Transmission.MANUAL, Transmission.AUTOMATIC),
 )
@@ -341,6 +354,7 @@ def test_connected_ms41_e36_reports_ordinary_cluster_boundary(monkeypatch, sourc
     result = tx._prepare_ms41_swap(
         object(), b"dme-ident", "MS41.2", "MS41.2",
         Transmission.AUTOMATIC, None,
+        lambda *_: pytest.fail("the unsupported cluster should block the physical read"),
     )
 
     assert not result.ready
@@ -413,11 +427,12 @@ def test_connected_ms41_e36_compact_k_line_path_reaches_all_preflight_gates(
     assert result.title == "Already configured for a manual transmission"
     assert calls == [
         "ews", "ews_coding", "cluster", "cluster_mode", "stability",
-        "selector", "eeprom", "runtime", "target", "egs",
+        "selector", "runtime", "egs", "eeprom", "target",
     ]
 
 
-def test_connected_ms41_same_target_finishes_every_read_only_gate(monkeypatch):
+@pytest.fixture
+def manual_ms412_vehicle(monkeypatch):
     from engines.softbsl import eeprom_ram
 
     calls = []
@@ -486,17 +501,28 @@ def test_connected_ms41_same_target_finishes_every_read_only_gate(monkeypatch):
     monkeypatch.setattr(
         tx, "_probe_egs", lambda _ds2: calls.append("egs") or None)
 
+    return calls, eeprom
+
+
+def test_connected_ms41_same_target_finishes_every_read_only_gate(manual_ms412_vehicle):
+    calls, eeprom = manual_ms412_vehicle
+
+    def read_record(family, identity):
+        assert (family, identity) == ("MS41.2", b"dme-ident")
+        calls.append("physical_read")
+        return eeprom
+
     result = tx._prepare_ms41_swap(
         object(), b"dme-ident", "1406464", "MS41.2",
-        Transmission.MANUAL, eeprom,
+        Transmission.MANUAL, None, read_record,
     )
 
     assert not result.ready
     assert result.title == "Already configured for a manual transmission"
     assert calls == [
         "ews_zcs", "production", "ews_coding", "cluster", "cluster_mode",
-        "stability", "selector", "eeprom_record", "dme_runtime",
-        "eeprom_target", "egs",
+        "stability", "selector", "dme_runtime", "egs", "physical_read",
+        "eeprom_record", "eeprom_target",
     ]
 
 

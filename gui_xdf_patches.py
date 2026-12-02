@@ -1,9 +1,10 @@
 """Windows file workflow for an imported community patch list."""
 
+import gui_language as ui_language
 from html import escape
 from pathlib import Path
 
-from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtCore import QEvent, Qt, pyqtSignal
 from PyQt5.QtWidgets import (
     QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout,
     QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QTableWidget, QTableWidgetItem,
@@ -18,11 +19,12 @@ class FieldDialog(QDialog):
 
     def __init__(self, fields, drafts, parent):
         super().__init__(parent)
-        self.setWindowTitle("Configure patch settings")
+        ui_language.bind(self, "windowTitle", "Configure patch settings")
         self.fields, self.edits = fields, dict(drafts)
+        self.decimal_point = ui_language.numeric_locale().decimalPoint()
         self.editors, self.grids = {}, {}
         layout = QVBoxLayout(self)
-        intro = QLabel("Settings apply to the next patched image. Apply Settings keeps these edits until you build.")
+        intro = ui_language.caption(QLabel("Settings apply to the next patched image. Apply Settings keeps these edits until you build."))
         intro.setWordWrap(True)
         layout.addWidget(intro)
         scroll = QScrollArea()
@@ -58,10 +60,12 @@ class FieldDialog(QDialog):
                     editor.toggled.connect(lambda value, k=key, old=original: self._set_edit(k, value, old))
                     editor.setEnabled(not read_only)
                 else:
-                    editor = QLineEdit(str(value))
+                    initial = self._display(original, field.get("display_decimals", field.get("decimals")))
+                    editor = QLineEdit(str(value).replace(".", self.decimal_point) if key in self.edits else initial)
                     editor.setMinimumWidth(100)
                     editor.setReadOnly(bool(read_only))
-                    editor.textChanged.connect(lambda value, k=key, old=original: self._set_edit(k, value.strip(), old))
+                    editor.textChanged.connect(lambda value, k=key, old=original, shown=initial:
+                                               self._set_edit(k, value.strip(), old, shown))
                 editor.setAccessibleName(field["title"])
                 editor.setObjectName(field["id"])
                 label.setBuddy(editor)
@@ -71,12 +75,13 @@ class FieldDialog(QDialog):
                 grid = self._grid(field)
                 controls.addWidget(grid)
                 self.grids[field["id"]] = grid
-            info = [field.get("description"), field.get("reason"), field.get("ownership_note")]
+            info = [field.get("description"), *(ui_language.operator_message(entry) for entry in (
+                field.get("reason"), field.get("ownership_note")) if entry)]
             bounds = []
             if field.get("minimum") is not None:
-                bounds.append(f"Minimum: {field['minimum']:g}")
+                bounds.append(ui_language.tr("Minimum: {0}", f"{field['minimum']:g}".replace(".", self.decimal_point)))
             if field.get("maximum") is not None:
-                bounds.append(f"Maximum: {field['maximum']:g}")
+                bounds.append(ui_language.tr("Maximum: {0}", f"{field['maximum']:g}".replace(".", self.decimal_point)))
             if field.get("units"):
                 bounds.append(field["units"])
             info.insert(0, " · ".join(bounds))
@@ -90,7 +95,7 @@ class FieldDialog(QDialog):
         scroll.setWidget(body)
         layout.addWidget(scroll)
         buttons = QDialogButtonBox(QDialogButtonBox.Cancel)
-        buttons.addButton("Apply Settings", QDialogButtonBox.AcceptRole)
+        ui_language.caption(buttons.addButton("Apply Settings", QDialogButtonBox.AcceptRole))
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -98,7 +103,21 @@ class FieldDialog(QDialog):
         body_height = form.heightForWidth(width - 40)
         fit_window_to_screen(self, width, min(680, max(220, body_height + 120)))
 
-    def _set_edit(self, key, value, original):
+    def _display(self, value, decimals):
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            return str(value)
+        text = f"{value:.{decimals}f}" if decimals is not None else format(value, ".15g")
+        return text.replace(".", self.decimal_point)
+
+    def _set_edit(self, key, value, original, shown=None):
+        if isinstance(value, str):
+            value = value.replace(self.decimal_point, ".")
+            try:
+                if float(value) == original or (shown is not None and
+                        float(value) == float(shown.replace(self.decimal_point, "."))):
+                    value = original
+            except ValueError:
+                pass  # The editor keeps an incomplete draft until Apply validates it.
         if str(value) == str(original):
             self.edits.pop(key, None)
         else:
@@ -115,7 +134,10 @@ class FieldDialog(QDialog):
         def add(row, col, axis, r, c, value, read_only):
             key = (field["id"], axis, r, c)
             display = self.edits.get(key, value)
-            item = QTableWidgetItem(str(display))
+            layout = field if axis == "z" else axes[axis]
+            initial = self._display(value, layout.get("display_decimals", layout.get("decimals")))
+            item = QTableWidgetItem(str(display).replace(".", self.decimal_point) if key in self.edits else initial)
+            item.setData(Qt.UserRole + 1, initial)
             is_switch = field["kind"] == "flag" and axis == "z"
             item.setData(Qt.UserRole, (key, value, is_switch))
             if is_switch:
@@ -137,8 +159,8 @@ class FieldDialog(QDialog):
         for row, values in enumerate(field.get("values", ())):
             for col, value in enumerate(values):
                 add(row + top, col + left, "z", row, col, value, row in field.get("read_only_rows", ()))
-        grid.setHorizontalHeaderLabels((["Y axis"] if left else []) + [str(c + 1) for c in range(field["columns"])])
-        grid.setVerticalHeaderLabels((["X axis"] if top else []) + [str(r + 1) for r in range(field["rows"])])
+        grid.setHorizontalHeaderLabels(([ui_language.tr("Y axis")] if left else []) + [str(c + 1) for c in range(field["columns"])])
+        grid.setVerticalHeaderLabels(([ui_language.tr("X axis")] if top else []) + [str(r + 1) for r in range(field["rows"])])
         grid.resizeColumnsToContents()
         grid.setMinimumHeight(120)
         grid.setMaximumHeight(300)
@@ -149,7 +171,7 @@ class FieldDialog(QDialog):
         data = item.data(Qt.UserRole)
         if data is not None:
             value = item.checkState() == Qt.Checked if data[2] else item.text().strip()
-            self._set_edit(data[0], value, data[1])
+            self._set_edit(data[0], value, data[1], item.data(Qt.UserRole + 1))
 
 
 class ExternalPatchesPanel(QWidget):
@@ -169,20 +191,20 @@ class ExternalPatchesPanel(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         bar = QHBoxLayout()
         self.sources = ConfigComboBox()
-        self.sources.setAccessibleName("Community patch list")
+        ui_language.bind(self.sources, "accessibleName", "Community patch list")
         self.sources.setMinimumContentsLength(20)
         self.sources.setSizeAdjustPolicy(ConfigComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.sources.currentIndexChanged.connect(lambda _index: self._select(remember=True))
         bar.addWidget(self.sources, 1)
-        self.settings = QPushButton("All XDF settings…")
+        self.settings = ui_language.caption(QPushButton("All XDF settings…"))
         self.settings.clicked.connect(lambda: self.configure())
         bar.addWidget(self.settings)
-        actions = QPushButton("Rollback / files…")
+        actions = ui_language.caption(QPushButton("Rollback / files…"))
         menu = QMenu(actions)
-        self.add_reference = menu.addAction("Choose reference BIN…", self.choose_reference)
-        self.undo_build = menu.addAction("Undo last XDF build", self.undo)
-        self.import_record = menu.addAction("Import rollback record…", lambda: self.record(False))
-        self.export_record = menu.addAction("Export rollback record…", lambda: self.record(True))
+        self.add_reference = ui_language.menu_action(menu, "Choose reference BIN…", self.choose_reference)
+        self.undo_build = ui_language.menu_action(menu, "Undo last XDF build", self.undo)
+        self.import_record = ui_language.menu_action(menu, "Import rollback record…", lambda: self.record(False))
+        self.export_record = ui_language.menu_action(menu, "Export rollback record…", lambda: self.record(True))
         actions.setMenu(menu)
         bar.addWidget(actions)
         layout.addLayout(bar)
@@ -197,6 +219,9 @@ class ExternalPatchesPanel(QWidget):
         layout.addWidget(self.scroll, 1)
         self.checkboxes, self.configure_buttons, self.remove_buttons = {}, {}, {}
         self.detail_buttons, self.statuses, self.details, self.row_widgets = {}, {}, {}, {}
+        self._single_row_width = None
+        self._stacked_rows = False
+        self.scroll.viewport().installEventFilter(self)
 
     def _library(self):
         if self.library is None:
@@ -231,7 +256,7 @@ class ExternalPatchesPanel(QWidget):
         self.history = history if history and history["operations"] else None
         self.sources.blockSignals(True)
         self.sources.clear()
-        self.sources.addItem("Select a patch list…" if ids else "Import a matching community patch list…", None)
+        ui_language.choice(self.sources, "Select a patch list…" if ids else "Import a matching community patch list…", None)
         for entry in choices:
             self.sources.addItem(entry["label"], entry["id"])
         index = ids.index(preferred) + 1 if preferred in ids else 1 if len(ids) == 1 else 0
@@ -243,7 +268,7 @@ class ExternalPatchesPanel(QWidget):
         from ms42_ms43_xdf_patches import inspect
         digest = self.sources.currentData()
         if remember and self.catalog and self.has_changes():
-            if QMessageBox.question(self, "Change patch list", "Discard the unsaved changes for this list?",
+            if QMessageBox.question(self, ui_language.tr("Change patch list"), ui_language.tr("Discard the unsaved changes for this list?"),
                                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                 self.sources.blockSignals(True)
                 self.sources.setCurrentIndex(self.sources.findData(self.catalog.digest))
@@ -253,7 +278,7 @@ class ExternalPatchesPanel(QWidget):
         self.catalog = None
         self.rows, self.actions, self.drafts = [], {}, {}
         self.field_owners = {}
-        self.settings.setText("All XDF settings…")
+        ui_language.bind(self.settings, "text", "All XDF settings…")
         self.reference = None
         try:
             if digest:
@@ -264,7 +289,7 @@ class ExternalPatchesPanel(QWidget):
         except (ValueError, OSError) as error:
             self.catalog = None
             self.rows = []
-            QMessageBox.warning(self, "Patch list unavailable", str(error))
+            QMessageBox.warning(self, ui_language.tr("Patch list unavailable"), ui_language.operator_message(error))
         self._render_rows()
         self.settings.setEnabled(self.catalog is not None)
         self.add_reference.setEnabled(self.catalog is not None)
@@ -273,10 +298,12 @@ class ExternalPatchesPanel(QWidget):
             self.undo_build.setEnabled(self._library().previous(self.image) is not None)
         except (ValueError, OSError) as error:
             self.undo_build.setEnabled(False)
-            self.window.patches_log.append("Undo unavailable: " + escape(str(error)))
+            self.window.patches_log.append(ui_language.tr("Undo unavailable:") + " " + escape(ui_language.operator_message(error)))
         self.changed.emit()
 
     def _render_rows(self):
+        self._single_row_width = None
+        self._stacked_rows = False
         self.checkboxes, self.configure_buttons, self.remove_buttons = {}, {}, {}
         self.detail_buttons, self.statuses, self.details, self.row_widgets = {}, {}, {}, {}
         body = QWidget()
@@ -284,10 +311,10 @@ class ExternalPatchesPanel(QWidget):
         rows = QVBoxLayout(body)
         rows.setContentsMargins(0, 0, 0, 0)
         rows.setAlignment(Qt.AlignTop)
-        self.notice.setText("\n".join(self.catalog.notices) if self.catalog else "")
+        self.notice.setText("\n".join(ui_language.operator_message(n) for n in self.catalog.notices) if self.catalog else "")
         self.notice.setVisible(bool(self.notice.text()))
         if not self.rows:
-            rows.addWidget(QLabel("Select a matching patch list to see its patches."))
+            rows.addWidget(ui_language.caption(QLabel("Select a matching patch list to see its patches.")))
             self.scroll.setWidget(body)
             return
         header = QWidget()
@@ -297,27 +324,14 @@ class ExternalPatchesPanel(QWidget):
         font = body.font()
         font.setBold(True)
         header.setFont(font)
-        metrics = header.fontMetrics()
-        status_width = max(metrics.horizontalAdvance(text) for text in
-                           ("Not installed", "Matching bytes", "Install pending", "Removal pending",
-                            "Unsupported", "Requires patch", "Conflicting bytes")) + 8
-        probe = QPushButton()
-        probe.setFont(body.font())
-        action_width = 0
-        for text in ("Configure *", "Cancel removal", "Restore baseline", "Details"):
-            probe.setText(text)
-            action_width = max(action_width, probe.sizeHint().width())
-        probe.deleteLater()
         header_layout = QGridLayout(header)
         header_layout.setContentsMargins(0, 5, 0, 5)
         header_layout.setHorizontalSpacing(8)
         header_layout.setColumnStretch(0, 1)
-        for column, text, width in ((0, "Patch", None), (1, "State", status_width),
-                                    (2, "Actions", action_width * 3 + 16)):
-            label = QLabel(text)
+        for column, text in enumerate(("Patch", "State", "Actions")):
+            label = ui_language.caption(QLabel(text))
             label.setStyleSheet("color:#aaa;")
-            if width:
-                label.setFixedWidth(width)
+            if column:
                 label.setAlignment(Qt.AlignCenter)
             else:
                 label.setIndent(18)
@@ -334,24 +348,22 @@ class ExternalPatchesPanel(QWidget):
             checkbox = QCheckBox(entry["title"])
             checkbox.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
             checkbox.setStyleSheet("QCheckBox{font-weight:normal;color:#d4d4d4;}")
-            checkbox.setToolTip("\n".join(filter(None, (entry["title"], entry["reason"], entry.get("compatibility_note"), entry["description"]))))
+            checkbox.setToolTip("\n".join(filter(None, (entry["title"], ui_language.operator_message(entry["reason"]),
+                ui_language.operator_message(entry.get("compatibility_note") or ""), entry["description"]))))
             checkbox.setChecked(entry["state"] in ("applied", "configured", "matching"))
             checkbox.setEnabled(entry["installable"] or entry["state"] == "requires")
             checkbox.toggled.connect(lambda selected, k=key: self._set_action(k, "install" if selected else ""))
             grid.addWidget(checkbox, 0, 0)
             status = QLabel()
-            status.setFixedWidth(status_width)
             status.setAlignment(Qt.AlignCenter)
             grid.addWidget(status, 0, 1)
-            configure = QPushButton("Configure")
-            configure.setFixedWidth(action_width)
+            configure = ui_language.caption(QPushButton("Configure"))
             configure.setEnabled(entry["has_settings"])
-            configure.setToolTip("Configure this patch's settings, including values saved before installation."
+            ui_language.bind(configure, "toolTip", "Configure this patch's settings, including values saved before installation."
                                  if entry["has_settings"] else "This patch has no associated configuration settings.")
             configure.clicked.connect(lambda _=False, k=key: self.configure(k))
             grid.addWidget(configure, 0, 2)
             remove = QPushButton()
-            remove.setFixedWidth(action_width)
             remove.setEnabled(entry["removable"])
             remove.setStyleSheet("QPushButton:enabled{color:#f0a0a0;}")
             remove.clicked.connect(lambda _=False, k=key: self._set_action(k,
@@ -378,7 +390,7 @@ class ExternalPatchesPanel(QWidget):
                                            entry.get("compatibility_note"), rollback, *self.catalog.notices)):
                 if not text:
                     continue
-                label = QLabel(text)
+                label = QLabel(text if index < 2 else ui_language.operator_message(text))
                 label.setTextFormat(Qt.PlainText)
                 label.setWordWrap(True)
                 label.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -386,9 +398,8 @@ class ExternalPatchesPanel(QWidget):
                 content_layout.addWidget(label)
             scroll.setWidget(content)
             popup_layout.addWidget(scroll)
-            detail = QPushButton("Details")
-            detail.setFixedWidth(action_width)
-            detail.setToolTip("Show description and requirements. Close with Escape or click outside.")
+            detail = ui_language.caption(QPushButton("Details"))
+            ui_language.bind(detail, "toolTip", "Show description and requirements. Close with Escape or click outside.")
             detail.clicked.connect(lambda _=False, popup=details, button=detail:
                                    self.window._show_patch_details(popup, button))
             grid.addWidget(detail, 0, 4)
@@ -400,6 +411,56 @@ class ExternalPatchesPanel(QWidget):
             rows.addWidget(row)
             self._update_row(entry)
         self.scroll.setWidget(body)
+        self.fit_row_controls()
+
+    def fit_row_controls(self):
+        if not self.rows:
+            return
+        metrics = self.header.fontMetrics()
+        status_width = max(metrics.horizontalAdvance(ui_language.tr(text)) for text in (
+            "Not installed", "Matching bytes", "Install pending", "Removal pending", "Read-only",
+            "Configured", "Unsupported", "Requires patch", "Conflicting bytes")) + 8
+        probe = QPushButton()
+        probe.setFont(self.font())
+        width = 0
+        for text in ("Configure *", "✕ Remove", "Cancel removal", "Restore baseline", "Details"):
+            probe.setText(ui_language.tr(text))
+            width = max(width, probe.sizeHint().width())
+        for controls in (self.configure_buttons, self.remove_buttons, self.detail_buttons):
+            for button in controls.values():
+                button.setFixedWidth(width)
+        probe.deleteLater()
+        for label in self.statuses.values():
+            label.setFixedWidth(status_width)
+        header = self.header.layout()
+        header.itemAtPosition(0, 1).widget().setFixedWidth(status_width)
+        header.itemAtPosition(0, 2).widget().setFixedWidth(3 * width + 16)
+        title_width = min(max(box.sizeHint().width() for box in self.checkboxes.values()),
+                          metrics.horizontalAdvance("M" * 32))
+        self._single_row_width = title_width + status_width + 3 * width + 32
+        self._fit_titles(self.scroll.viewport().width())
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Resize:
+            self._fit_titles(event.size().width())
+        return super().eventFilter(watched, event)
+
+    def _fit_titles(self, width):
+        if self._single_row_width is None:
+            return
+        stacked = width < self._single_row_width
+        if self._stacked_rows == stacked:
+            return
+        self._stacked_rows = stacked
+        header = self.header.layout()
+        for column in (1, 2):
+            header.itemAtPosition(0, column).widget().setVisible(not stacked)
+        for key, box in self.checkboxes.items():
+            grid = self.row_widgets[key].layout()
+            grid.addWidget(box, 0, 0, 1, 5 if stacked else 1)
+            controls = (self.statuses[key], self.configure_buttons[key], self.remove_buttons[key], self.detail_buttons[key])
+            for column, control in enumerate(controls, 1):
+                grid.addWidget(control, int(stacked), column)
 
     def _update_row(self, row):
         key = row["id"]
@@ -411,14 +472,14 @@ class ExternalPatchesPanel(QWidget):
             status = "Read-only"
         if action:
             status = "Install pending" if action == "install" else "Removal pending"
-        self.statuses[key].setText(status)
+        ui_language.bind(self.statuses[key], "text", status)
         self.statuses[key].setStyleSheet("color:#e8c46a;" if action else
                                          "color:#9ece6a;" if row["state"] in ("applied", "configured", "matching") else "color:#aaa;")
-        self.statuses[key].setToolTip(row["reason"])
+        ui_language.bind(self.statuses[key], "toolTip", row["reason"])
         removal = self.remove_buttons[key]
-        removal.setText("Cancel removal" if action == "remove" else
+        ui_language.bind(removal, "text", "Cancel removal" if action == "remove" else
                         "Restore baseline" if row["rollback_kind"] == "xdf_baseline" else "✕ Remove")
-        removal.setToolTip("Cancel the pending removal." if action == "remove" else
+        ui_language.bind(removal, "toolTip", "Cancel the pending removal." if action == "remove" else
                           "Restore XDF baseline: use the original bytes declared in the XDF, without an installation record."
                           if row["rollback_kind"] == "xdf_baseline" else
                           "Remove using the original bytes saved in this image's rollback record."
@@ -433,7 +494,7 @@ class ExternalPatchesPanel(QWidget):
         return bool(self.drafts or any(self.actions.values()))
 
     def choose_reference(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Choose a matching reference BIN", "", "BIN (*.bin)")
+        path, _ = QFileDialog.getOpenFileName(self, ui_language.tr("Choose a matching reference BIN"), "", ui_language.file_filters("BIN (*.bin)"))
         if path:
             try:
                 from ms42_ms43_xdf_patches import catalog_matches
@@ -441,15 +502,15 @@ class ExternalPatchesPanel(QWidget):
                 if not catalog_matches(self.catalog, data):
                     raise ValueError("The reference must match this catalog's family, software and edition.")
                 self.reference = data
-                self.window.patches_log.append("Reference BIN: " + escape(Path(path).name))
+                self.window.patches_log.append(ui_language.tr("Reference BIN:") + " " + escape(Path(path).name))
             except (OSError, ValueError) as error:
-                QMessageBox.warning(self, "Reference BIN unavailable", str(error))
+                QMessageBox.warning(self, ui_language.tr("Reference BIN unavailable"), ui_language.operator_message(error))
 
     def record(self, export):
         from external_patch_library import EditedPatchImage
         chooser = QFileDialog.getSaveFileName if export else QFileDialog.getOpenFileName
-        path, _ = chooser(self, "Export rollback record" if export else "Import rollback record",
-                          "patch-rollback.json" if export else "", "Rollback record (*.json)")
+        path, _ = chooser(self, ui_language.tr("Export rollback record" if export else "Import rollback record"),
+                          "patch-rollback.json" if export else "", ui_language.file_filters("Rollback record (*.json)"))
         if path:
             try:
                 if export:
@@ -459,15 +520,15 @@ class ExternalPatchesPanel(QWidget):
                         self._library().import_receipt(self.image, path)
                     except EditedPatchImage:
                         if QMessageBox.question(
-                                self, "Attach rollback record",
-                                "Attach this record to the edited BIN after checking every owned range?",
+                                self, ui_language.tr("Attach rollback record"),
+                                ui_language.tr("Attach this record to the edited BIN after checking every owned range?"),
                                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                             return
                         self._library().import_receipt(self.image, path, allow_edited=True)
                     self.open_image(self.image)
                 self.window.patches_log.append(("Exported" if export else "Imported") + " rollback record.")
             except (ValueError, OSError) as error:
-                QMessageBox.warning(self, "Rollback record unavailable", str(error))
+                QMessageBox.warning(self, ui_language.tr("Rollback record unavailable"), ui_language.operator_message(error))
 
     def _requested(self, action):
         return [key for key, selected in self.actions.items() if selected == action]
@@ -483,7 +544,7 @@ class ExternalPatchesPanel(QWidget):
                                       source="Patched: " + summary, notes=self.catalog.title if self.catalog else summary,
                                       original=self.image)
         except (ValueError, OSError, RuntimeError) as error:
-            QMessageBox.warning(self, "Undo unavailable", str(error))
+            QMessageBox.warning(self, ui_language.tr("Undo unavailable"), ui_language.operator_message(error))
 
     def _compose(self, *, preview=False, drafts=None):
         from ms42_ms43_xdf_patches import build
@@ -500,9 +561,9 @@ class ExternalPatchesPanel(QWidget):
                     needs.append(f"{row['title']} — {', '.join(missing)}")
         if needs and not preview:
             answer = QMessageBox.question(
-                self, "Capture original bytes",
-                "The XDF does not provide original bytes for these ranges. Apply the selected patches "
-                "and save the current BIN bytes for rollback?\n\n" + "\n".join(needs),
+                self, ui_language.tr("Capture original bytes"),
+                ui_language.tr("The XDF does not provide original bytes for these ranges. Apply the selected patches "
+                "and save the current BIN bytes for rollback?\n\n" + "\n".join(needs)),
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if answer != QMessageBox.Yes:
                 return None
@@ -524,28 +585,28 @@ class ExternalPatchesPanel(QWidget):
             if group_id is not None:
                 fields = [field for field in fields if group_id in field.get("owners", ())]
             if not fields:
-                QMessageBox.information(self, "Patch settings", "This catalog has no configuration fields.")
+                QMessageBox.information(self, ui_language.tr("Patch settings"), ui_language.tr("This catalog has no configuration fields."))
                 return
             dialog = FieldDialog(fields, self.drafts, self)
-            dialog.setWindowTitle("Configure " + next(row["title"] for row in self.rows if row["id"] == group_id)
-                                  if group_id is not None else "All XDF settings")
+            dialog.setWindowTitle(ui_language.tr("Configure") + " " + next(row["title"] for row in self.rows if row["id"] == group_id)
+                                  if group_id is not None else ui_language.tr("All XDF settings"))
             while dialog.exec_() == QDialog.Accepted:
                 try:
                     if dialog.edits:
                         self._compose(preview=True, drafts=dialog.edits)
                 except ValueError as error:
-                    QMessageBox.warning(self, "Check patch settings", str(error))
+                    QMessageBox.warning(self, ui_language.tr("Check patch settings"), ui_language.operator_message(error))
                     continue
                 self.drafts = dialog.edits
                 pending_fields = {key[0] for key in self.drafts}
                 for key, button in self.configure_buttons.items():
                     pending = any(key in self.field_owners.get(field, ()) for field in pending_fields)
-                    button.setText("Configure *" if pending else "Configure")
-                self.settings.setText("All XDF settings *" if self.drafts else "All XDF settings…")
+                    ui_language.bind(button, "text", "Configure *" if pending else "Configure")
+                ui_language.bind(self.settings, "text", "All XDF settings *" if self.drafts else "All XDF settings…")
                 self.changed.emit()
                 break
         except (ValueError, OSError) as error:
-            QMessageBox.warning(self, "Patch settings unavailable", str(error))
+            QMessageBox.warning(self, ui_language.tr("Patch settings unavailable"), ui_language.operator_message(error))
 
     def build_output(self, *, temporary=False):
         if not self.has_changes() or not self.catalog:
@@ -569,4 +630,4 @@ class ExternalPatchesPanel(QWidget):
                 notes=self.catalog.title, temporary=temporary, original=parent,
                 before_output=lambda: lib.save_receipt(output, history, parent=parent))
         except (ValueError, OSError, RuntimeError) as error:
-            QMessageBox.warning(self, "Patch build failed", str(error))
+            QMessageBox.warning(self, ui_language.tr("Patch build failed"), ui_language.operator_message(error))
