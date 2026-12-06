@@ -42,6 +42,7 @@ from ds2_fast_plans import (
     PROGRAM_HIGH_START,
     PROGRAM_LOW_END,
     PROGRAM_LOW_START,
+    TUNE_END,
     TUNE_ERASE_ADDRESS,
     TUNE_PRE_ERASE_POLL_ADDRESS,
     TUNE_START,
@@ -135,11 +136,11 @@ class NativeFastFullWriteTransport(NativeFastPartialWriteTransport):
                 raise FullWriteError("full program request cannot be empty")
             if state == SessionState.HIGH_FULL_PROGRAM:
                 valid = (
-                    PROGRAM_LOW_START <= address < end <= PROGRAM_LOW_END
-                    or PROGRAM_HIGH_START <= address < end <= PROGRAM_HIGH_END
+                    PROGRAM_LOW_START <= address < end < PROGRAM_LOW_END
+                    or PROGRAM_HIGH_START <= address < end < PROGRAM_HIGH_END
                 )
             elif state == SessionState.HIGH_FULL_TUNE:
-                valid = TUNE_START <= address < end <= TUNE_ERASE_ADDRESS + 0x10000
+                valid = TUNE_START <= address < end < TUNE_END
             else:
                 valid = False
             if not valid:

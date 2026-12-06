@@ -170,7 +170,11 @@ def test_library_folder_filter_move_and_portable_rename(window, monkeypatch):
     window._backup_mgr.create_folder("Road/Baselines")
     window._refresh_backup_table()
     window.backup_table.selectRow(0)
-    monkeypatch.setattr(QInputDialog, "getItem", lambda *a, **k: ("Road/Baselines", True))
+    def choose_folder(dialog):
+        dialog.setTextValue("Road/Baselines")
+        return QInputDialog.Accepted
+
+    monkeypatch.setattr(QInputDialog, "exec_", choose_folder)
     window.act_backup_move.trigger()
     assert entry.folder == "Road/Baselines"
     window.cb_backup_folder.setCurrentIndex(1)  # Unfiled

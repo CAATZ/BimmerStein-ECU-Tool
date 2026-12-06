@@ -2,9 +2,9 @@
 
 **Programmation et diagnostic BMW MS41, MS42 et MS43**
 
-Version 0.1.0b21 - Windows x64/x86 et Windows 7 x64/x86
+Version 0.1.0b22 - Windows x64/x86 et Windows 7 x64/x86
 
-Documentation mise à jour le 2 décembre 2026.
+Documentation mise à jour le 5 décembre 2026.
 
 BimmerStein ECU Tool réunit dans une application de bureau la programmation de la mémoire flash, le diagnostic, les données en temps réel, la configuration du calculateur et le travail hors ligne sur les fichiers. Sur MS42 et MS43, les lectures et écritures rapides prises en charge utilisent des agents temporaires en RAM. Sur MS41, l’application propose également un Soft-BSL persistant, une récupération par amorçage matériel et un catalogue de correctifs du micrologiciel.
 
@@ -96,6 +96,12 @@ Le dossier de l'application et les raccourcis sont nommés **BimmerStein ECU Too
 Conservez le dossier extrait complet ensemble. Les environnements d'exécution de l'application, les ressources du protocole, les descripteurs de correctifs et les charges utiles de l'agent RAM sont requis en plus de l'exécutable.
 
 L'exécutable peut ne pas être signé avec un certificat de code. Windows peut afficher un avertissement indiquant un éditeur inconnu. Vérifiez l'exactitude du programme d'installation ou du fichier ZIP téléchargé par rapport à son fichier `.exe.sha256` ou `.zip.sha256` correspondant, ou à son entrée dans `SHA256SUMS.txt`, avant de continuer.
+
+### Mises à jour Windows
+
+Installez la bêta 22 manuellement. Pour les prochaines versions, ouvrez **Paramètres → Mises à jour du logiciel**. La recherche quotidienne et le téléchargement automatique sont facultatifs. L’application vérifie la signature de la liste des mises à jour et contrôle le téléchargement. Vous choisissez quand lancer l’installation. Pour la version portable, extrayez le ZIP dans un nouveau dossier.
+
+Terminez les opérations sur le calculateur, enregistrez vos modifications et fermez les autres instances avant l’installation. Conservez le dossier portable d’origine et ses données jusqu’à la vérification de la nouvelle copie. Si la recherche en ligne est indisponible, utilisez la page des versions et vérifiez la somme de contrôle manuellement. La compatibilité avec Windows 7 SP1 reste à tester sur ce système.
 
 ### Pilote de l'interface
 
@@ -502,7 +508,9 @@ La liste affiche la version, la maturité, l'état d'installation, les avertisse
 - **Émulateur vérifié**, **Testé sur banc** et **Testé sur véhicule** identifient la portée des tests enregistrés. Les résultats de l'émulateur ou du banc ne signifient pas une validation sur véhicule ; **Détails** conserve les notes de preuve complètes.
 - Les correctifs de la zone de démarrage nécessitent un chemin de transfert capable de transmettre leurs octets.
 
-La coupure d'allumage V23 est la seule version proposée pour les nouvelles installations sur MS41.0, MS41.1, MS41.2 et MS41.3.. Les versions antérieures sont reconnues sur les images existantes pour être supprimées ou mises à niveau. Un système de contrôle de lancement V20 installé peut être conservé lors d'une mise à niveau de l'allumage éligible. Pour supprimer le module d'allumage, supprimez d'abord le système de contrôle de lancement qui en dépend. Sur une image propre, la sélection du système de contrôle de lancement V20 sélectionne également la coupure d'allumage V23, même si l'interrupteur de coupure d'allumage autonome est désactivé.
+Les nouvelles installations utilisent la coupure d'allumage V23 sur les quatre versions MS41 prises en charge. Le Launch Control utilise la V21 sur MS41.1 et la V20 sur MS41.0, MS41.2 et MS41.3. Sa sélection installe aussi la logique de coupure commune. Le limiteur indépendant peut rester désactivé. Retirez le Launch Control avant de retirer la coupure d'allumage.
+
+Sur MS41.1, enregistrez les réglages, retirez l'ancienne version du Launch Control et installez la V21. Vérifiez ensuite les réglages. La V21 déplace le marqueur de version pour permettre une écriture complète par le DS2 d'origine. Pour ces deux correctifs, utilisez un outil qui écrit la zone étendue du programme. Un ancien outil peut omettre du code malgré une somme de contrôle valide.
 
 V23 conserve le nombre d'échantillons de tension de la batterie lorsque la numérisation ADC redémarre. Il conserve le comportement de l'injecteur de V22 pendant la coupure de l'allumage et la correction du registre de vilebrequin V21. Après la libération, une impulsion déjà ouverte se termine à son échéance prévue. Une nouvelle injection principale utilise sa largeur de cylindre normale.
 
@@ -512,7 +520,7 @@ V21 attribue à chaque calcul d'angle final sa propre zone de registres, de sort
 
 La stratégie de secours AlphaN V4 en cas de défaut du débitmètre (MAF) est disponible sur MS41.3. En cas de défaut confirmé, le moteur utilise la charge calculée par le modèle pendant que le diagnostic continue d’évaluer la mesure du débitmètre. La V4 utilise également l’axe de régime propre à la courbe de défaut du capteur de position du papillon (TPS). Des essais ciblés de la V4 ont été réalisés sur émulateur. La validation sur banc et sur véhicule reste à faire. Les installations complètes correspondant exactement aux versions V1, V2 ou V3 peuvent être mises à niveau vers la V4. L’outil de correction refuse les installations partielles ou mixtes.
 
-Le pilote Flash AMD 29F V5, CalGuard V6, Soft-BSL, l'entrée V2 et le chargeur V12 ont un statut de validation **Testé** après confirmation du propriétaire. Ce statut s'applique aux configurations enregistrées ; consultez **Détails** pour connaître la portée du test. La coupure d'allumage V23 et le contrôle de lancement V20 nécessitent toujours une validation du véhicule. Les résultats sur banc sont spécifiques au calculateur, à la mémoire flash et à la banque testés ; **Détails** enregistre cette portée. La suppression de CalGuard supprime également son temps d'attente au démarrage, tout en conservant Soft-BSL et le pilote flash.
+Le pilote Flash AMD 29F V5, CalGuard V6, Soft-BSL, l'entrée V2 et le chargeur V12 ont un statut de validation **Testé** après confirmation du propriétaire. Ce statut s'applique aux configurations enregistrées ; consultez **Détails** pour connaître la portée du test. La coupure d'allumage V23 et le contrôle de lancement nécessitent toujours une validation du véhicule. Les résultats sur banc sont spécifiques au calculateur, à la mémoire flash et à la banque testés ; **Détails** enregistre cette portée. La suppression de CalGuard supprime également son temps d'attente au démarrage, tout en conservant Soft-BSL et le pilote flash.
 
 ### Mise à niveau des correctifs existants
 

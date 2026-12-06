@@ -1,17 +1,14 @@
-# BimmerStein ECU Tool — Beta 21
+# BimmerStein ECU Tool — Beta 22
 
-Version 0.1.0b21
+Version 0.1.0b22
 
-## Changes since Beta 20
+## Changes since Beta 21
 
-- **Language selection.** In Settings, choose **English**, **Spanish**, or **French**. The selection covers menus, workflows, dialogs, built-in fault descriptions and the bundled manuals. A change requested during an operation takes effect once the application is idle.
-- **BIN and XDF editing.** The editor respects the decimal precision declared in the XDF and accepts a French decimal comma. Imported names, descriptions, identifiers and formulas retain their original values. Equivalent edits in the three languages produce identical BIN files. The MS41 RPM preview now updates when using the spinner arrows.
-- **Bins and diagnostics.** Folder and file actions keep their meaning when the interface language changes. Saved notes and filenames retain their original spelling. Diagnostic charts, live-data controls and recovery prompts follow the selected language. If a completed read cannot be archived in Bins, the app offers another save location.
-- **MS42/MS43 ECU Config.** On supported revisions, the app can read configuration from the connected ECU, review requested changes against a fresh read and select the required write scope. MS43 also retries the first resident identification request once after a validated B4 response. This retry applies only to initial identification.
-- **Reconnect after programming.** After a successful MS42/MS43 write, you can disconnect and connect to the same ECU or a different one without an ignition-cycle confirmation.
-- **MS41 full-write verification.** With verification enabled after a full write over the standard 9,600-baud connection, the app now checks the entire 64 KiB calibration sector, including the last 40 KiB that earlier versions skipped.
-- **ECU Config.** File actions and guidance keep the selected language when you open a BIN. Long filenames and transmission settings fit at the default window width, and French distinguishes manual-only and automatic-only transmission settings.
-- **MS41 limiters.** Ignition Cut V23 fixes the crankshaft position sensor fault (BMW DTC 83) that could occur when the limiter engaged. It also preserves the battery-voltage averaging count when the ADC restarts. Launch Control V20 uses the matching ignition-cut revision on a clean image. Existing installations must match a supported revision before upgrading.
+- **MS41.1 program writes.** Earlier versions could skip part of Ignition Cut V23 or Launch Control on firmware 1437806, even when the checksum passed. Beta 22 writes the extended program area. If you used an earlier version to flash either patch, review your BIN and repeat the full write with verification enabled.
+- **MS41.1 Launch Control V21.** Save your settings, remove the older Launch Control patch, install V21 and check your settings before writing. V20 remains available for detection and removal on MS41.1. MS41.0, MS41.2 and MS41.3 continue to use V20. Ignition Cut remains V23.
+- **MS41 write verification.** Optional readback now checks both complete program regions, including bytes that should remain erased. The app stops before erasing if the selected write cannot reproduce the image.
+- **Consecutive high-speed reads.** Starting a read soon after switching on the ignition could make the next read time out. The app now waits for the ECU to be ready before switching speed. If it is already ready, the read starts immediately.
+- **Windows updates.** Install Beta 22 manually. For future releases, open **Settings → Software updates**. Daily checks and automatic downloads are optional. The app verifies the signed update list and checks the download. You decide when to install. Portable users receive a ZIP to extract into a new folder.
 
 ## Before using it
 

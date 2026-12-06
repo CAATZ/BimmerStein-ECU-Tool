@@ -681,7 +681,7 @@ def test_retained_program_recovery_accepts_incomplete_pre_erase_polls(
     ]
     assert serial.flash_requests[-1] == (FlashOperation.POLL, 0x1D07, b"")
     assert serial.final_key_accepted and session.flash_completed
-    assert result.verified_bytes == (0x24000 if program_only else 0x36000)
+    assert result.verified_bytes == (0x26000 if program_only else 0x36000)
     assert result.final_link is LinkRate.HIGH
     assert session.transport is transport and transport.serial is serial
     assert transport.is_open

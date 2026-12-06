@@ -1,17 +1,14 @@
-# BimmerStein ECU Tool — Bêta 21
+# BimmerStein ECU Tool — Bêta 22
 
-Version 0.1.0b21
+Version 0.1.0b22
 
-## Changements depuis la bêta 20
+## Changements depuis la bêta 21
 
-- **Choix de la langue.** Dans les paramètres, choisissez **English**, **Spanish** ou **French**. Ce réglage s’applique aux menus, aux procédures, aux boîtes de dialogue et aux descriptions intégrées des codes défaut. Les manuels sont également fournis dans les trois langues. Si vous changez de langue pendant une opération, le réglage prend effet à la fin de celle-ci.
-- **Édition de fichiers BIN et XDF.** L’éditeur respecte le nombre de décimales défini dans le fichier XDF et accepte la virgule décimale en français. Les noms, descriptions, identifiants et formules de la définition importée sont conservés. Une même modification produit un fichier BIN identique dans les trois langues. Sur MS41, l’aperçu du régime moteur s’actualise aussi lorsque vous utilisez les flèches du champ de saisie.
-- **Bibliothèque de fichiers BIN et diagnostic.** Le dossier sélectionné est conservé lors d’un changement de langue. Les noms de fichiers et les notes gardent leur libellé d’origine. Les graphiques de diagnostic, les commandes de données en temps réel et les messages de récupération suivent la langue choisie. Si une lecture aboutit mais que l’archivage échoue, vous pouvez choisir un autre emplacement.
-- **Configuration des MS42 et MS43.** Sur les versions prises en charge, l’application peut lire la configuration du calculateur connecté, comparer les modifications demandées à une nouvelle lecture et déterminer les régions à programmer. Sur MS43, l’application relance une seule fois l’identification initiale de l’agent résident après réception d’une réponse B4 valide.
-- **Reconnexion après la programmation.** Après avoir programmé un MS42 ou un MS43 avec succès, vous pouvez vous déconnecter, puis vous reconnecter au même calculateur ou à un autre sans avoir à confirmer le cycle de contact dans l’application.
-- **Vérification de l’écriture complète sur MS41.** Si vous activez la vérification après une écriture complète via la liaison standard à 9 600 bauds, l’application contrôle la totalité du secteur de calibration de 64 Kio, y compris les 40 derniers Kio que les versions précédentes omettaient.
-- **Configuration du calculateur.** À l’ouverture d’un fichier BIN, les commandes de gestion des fichiers et les instructions conservent la langue sélectionnée. À la largeur de fenêtre par défaut, les noms de fichiers longs et les réglages de boîte de vitesses s’affichent en entier. En français, les options réservées aux boîtes manuelles et celles réservées aux boîtes automatiques ont désormais des libellés distincts.
-- **Limiteurs MS41.** Ignition Cut V23 corrige le défaut du capteur de position du vilebrequin (code BMW 83) qui pouvait apparaître au déclenchement du limiteur. Il conserve également le compteur d’échantillons servant au calcul de la tension moyenne de la batterie lors du redémarrage du convertisseur analogique-numérique. Sur une image sans correctif, l’installation de Launch Control V20 sélectionne la révision correspondante d’Ignition Cut. La mise à niveau d’une installation existante exige que sa révision soit reconnue.
+- **Écriture du programme MS41.1.** Sur le firmware 1437806, les versions précédentes pouvaient omettre une partie de la coupure d’allumage V23 ou du Launch Control malgré une somme de contrôle correcte. La bêta 22 écrit la zone étendue du programme. Si vous avez utilisé une version précédente pour écrire l’un de ces correctifs, vérifiez le BIN et refaites une écriture complète avec vérification.
+- **Launch Control V21 pour MS41.1.** Notez vos réglages, retirez l’ancien correctif, installez la V21 et vérifiez les réglages avant l’écriture. Sur MS41.1, seules la détection et la suppression de la V20 restent possibles. MS41.0, MS41.2 et MS41.3 conservent la V20. La coupure d’allumage reste en V23.
+- **Vérification des écritures MS41.** La relecture facultative compare désormais les deux zones complètes du programme, y compris les octets qui doivent rester effacés. Si l’écriture choisie ne peut pas reproduire l’image, l’application s’arrête avant l’effacement.
+- **Lectures rapides successives.** Une première lecture juste après la mise du contact pouvait entraîner un dépassement du délai à la lecture suivante. L’application attend désormais que le calculateur soit prêt avant de changer de vitesse. S’il est déjà prêt, la lecture commence immédiatement.
+- **Mises à jour Windows.** Installez la bêta 22 manuellement. Pour les prochaines versions, ouvrez **Paramètres → Mises à jour du logiciel**. La recherche quotidienne et le téléchargement automatique sont facultatifs. L’application vérifie la signature de la liste des mises à jour et contrôle le téléchargement. Vous choisissez quand lancer l’installation. Pour la version portable, extrayez le ZIP dans un nouveau dossier.
 
 ## Avant utilisation
 

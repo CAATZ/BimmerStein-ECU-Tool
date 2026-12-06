@@ -95,7 +95,7 @@ def launch_runtime_probes(ecu_id):
         return ()
     patches = load_patches()
     profiles = []
-    for revision in ("V20", "V19", "V18", "V17", "V16", "V15", "V14", "V13", "V12", "V11", "V10", "V9", "V8", "V7"):
+    for revision in ("V21", "V20", "V19", "V18", "V17", "V16", "V15", "V14", "V13", "V12", "V11", "V10", "V9", "V8", "V7"):
         patch_id = "launch_control_" + revision.lower() + suffix
         patch = patches.get(patch_id)
         if patch is None:

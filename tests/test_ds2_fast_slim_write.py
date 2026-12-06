@@ -18,6 +18,7 @@ from ds2_fast_plans import (
     TUNE_END,
     TUNE_START,
     file_image_to_ds2_layout,
+    PlanValidationError,
 )
 from ds2_fast_slim_write import (
     SlimNativeFastFullWriteSession,
@@ -144,6 +145,7 @@ def _sparse_driver_session(tmp_path, *, modify_target=False):
     image[
         ecu_info.DRV_SIG_ADDR:ecu_info.DRV_SIG_ADDR + ecu_info.DRV_SIG_LEN
     ] = signature
+    image[TUNE_END - 1] = 0xFF  # stock DS2 leaves the endpoint erased
     live_tune = bytes(image[TUNE_START:TUNE_END])
     target = bytearray(live_tune)
     if modify_target:
@@ -292,6 +294,41 @@ def _full_session(tmp_path, *, verify_write, progress_cb=None):
     return session, serial, journal
 
 
+@pytest.mark.parametrize("program_only", [False, True])
+def test_extended_program_delivery_and_readback(tmp_path, program_only):
+    session, serial, _ = _full_session(tmp_path, verify_write=True)
+    target = bytearray(session.target_file_image)
+    target[0x2000:0x2004] = b"code"
+    session.target_file_image = bytes(target)
+    result = session.execute_program_only() if program_only else session.execute()
+    assert bytes(serial.memory[0x6000:0x6004]) == b"code"
+    assert result.verified_bytes == (0x26000 if program_only else 0x36000)
+
+
+def test_program_only_verify_rejects_stale_patch_after_blank_target(tmp_path, monkeypatch):
+    session, serial, _ = _full_session(tmp_path, verify_write=True)
+    verify = session._verify_program_only_ranges
+
+    def stale_byte():
+        serial.memory[0x7000] = 0
+        return verify()
+
+    monkeypatch.setattr(session, "_verify_program_only_ranges", stale_byte)
+    with pytest.raises(FullWriteError, match="0x007000"):
+        session.execute_program_only()
+
+
+def test_unwritable_target_never_erases_or_offers_slow_fallback(tmp_path):
+    session, serial, _ = _full_session(tmp_path, verify_write=False)
+    target = bytearray(session.target_file_image)
+    target[0x3bfff] = 0x44
+    session.target_file_image = bytes(target)
+    with pytest.raises(PlanValidationError, match="03FFFF"):
+        session.execute()
+    assert not session.destructive_started and not session.safe_legacy_fallback
+    assert not serial.flash_requests
+
+
 def test_slim_partial_without_verify_has_no_backup_readback_or_hashes(tmp_path):
     session, serial, journal, target = _partial_session(tmp_path, verify_write=False)
 
@@ -418,7 +455,7 @@ def test_slim_full_verify_reads_only_the_affected_ranges_once(tmp_path):
             (0x20000, 0x40000, "full_optional_verify_20000"),
         )),
         ("program_only", (
-            (0x02000, 0x06000, "program_only_optional_verify_02000"),
+            (0x02000, 0x08000, "program_only_optional_verify_02000"),
             (0x20000, 0x40000, "program_only_optional_verify_20000"),
         )),
     ],

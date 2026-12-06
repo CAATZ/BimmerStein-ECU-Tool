@@ -30,6 +30,8 @@ def test_launch_probe_requires_its_own_hooks_and_matching_state_layout(
             return bytes(image[(address + index) ^ 0x4000] for index in range(length))
 
     launch_revision = "V20" if revision in ("V21", "V22", "V23") else revision
+    if suffix == "_ms411" and revision == "V23":
+        launch_revision = "V21"
     ds2 = ImageDS2()
     expected = "legacy" if revision == "V14" else "V16"
     assert detect_cut_runtime(ds2, ecu_id) == expected

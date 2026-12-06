@@ -1,17 +1,14 @@
-# BimmerStein ECU Tool — Beta 21
+# BimmerStein ECU Tool — Beta 22
 
-Versión 0.1.0b21
+Versión 0.1.0b22
 
-## Cambios desde la Beta 20
+## Cambios desde la Beta 21
 
-- **Selección de idioma.** En Configuración, elija **English**, **Spanish** o **French**. El idioma se aplica a los menús, procedimientos, cuadros de diálogo, descripciones de códigos de falla integradas y manuales incluidos. Si cambia de idioma durante una operación, el cambio se aplica cuando la herramienta vuelve a estar disponible.
-- **Edición de archivos BIN y XDF.** El editor respeta el número de decimales indicado en el XDF y acepta la coma decimal en francés. Conserva los nombres, las descripciones, los identificadores y las fórmulas de la definición importada. Una misma edición produce un archivo BIN idéntico en los tres idiomas. La vista previa del régimen del motor en MS41 también se actualiza al usar las flechas del control de RPM.
-- **Archivos BIN y diagnóstico.** Puede cambiar de idioma sin perder la carpeta seleccionada. Los nombres de archivo y las notas conservan su texto original. Las gráficas de diagnóstico, los controles de datos en tiempo real y los mensajes de recuperación se muestran en el idioma seleccionado. Si una lectura termina y no se puede archivar, la aplicación permite elegir otra ubicación.
-- **Configuración de MS42 y MS43.** En las revisiones compatibles, la aplicación puede leer la configuración de la ECU conectada, contrastar los cambios solicitados con una lectura reciente y determinar qué regiones se deben escribir. En MS43 se reintenta una sola vez la identificación inicial del agente residente si se recibe una respuesta B4 válida.
-- **Reconexión después de programar.** Después de programar correctamente una MS42 o MS43, puede desconectarse y volver a conectarse a la misma ECU o a otra sin tener que confirmar el ciclo de encendido en la aplicación.
-- **Verificación de escritura completa en MS41.** Si activa la verificación después de una escritura completa mediante la conexión estándar de 9 600 baudios, la aplicación comprueba los 64 KiB del sector de calibración, incluidos los últimos 40 KiB que se omitían en versiones anteriores.
-- **Configuración de la ECU.** Al abrir un archivo BIN, las acciones de archivo y las instrucciones conservan el idioma seleccionado. Con el ancho de ventana predeterminado, se muestran completos los nombres de archivo largos y los ajustes de transmisión. En francés, las opciones de transmisión exclusivamente manual y exclusivamente automática tienen etiquetas distintas.
-- **Limitadores de MS41.** Ignition Cut V23 corrige la falla del sensor de posición del cigüeñal (código BMW 83) que podía registrarse al activarse el limitador. También conserva el contador de muestras para el cálculo del voltaje promedio de la batería cuando se reinicia el convertidor analógico-digital. Al instalar Launch Control V20 en una imagen sin parches, se selecciona la revisión correspondiente de Ignition Cut. Para actualizar una instalación existente, la aplicación debe reconocer la revisión instalada.
+- **Escritura del programa en MS41.1.** En el firmware 1437806, las versiones anteriores podían omitir parte de Corte de Encendido V23 o de Launch Control aunque la suma de verificación fuera correcta. La Beta 22 escribe la zona ampliada del programa. Si usaste una versión anterior para grabar alguno de estos parches, revisa el BIN y repite la escritura completa con la verificación activada.
+- **Launch Control V21 para MS41.1.** Guarda tus ajustes, retira el parche anterior, instala V21 y revisa los ajustes antes de escribir. En MS41.1, la herramienta solo permite detectar y retirar V20. MS41.0, MS41.2 y MS41.3 conservan V20. Corte de Encendido sigue en V23.
+- **Verificación de escritura en MS41.** La lectura de verificación opcional ahora compara las dos zonas completas del programa, incluidos los bytes que deben quedar borrados. Si la escritura seleccionada no puede reproducir la imagen, la herramienta se detiene antes de borrar.
+- **Lecturas rápidas consecutivas.** Si la primera lectura empezaba justo después de dar contacto, la siguiente podía agotar el tiempo de espera. La herramienta ahora espera a que la ECU esté lista antes de cambiar de velocidad. Si ya está lista, empieza de inmediato.
+- **Actualizaciones de Windows.** Instala la Beta 22 manualmente. Para versiones futuras, abre **Configuración → Actualizaciones de software**. La consulta diaria y la descarga automática son opcionales. La herramienta verifica la firma de la lista de actualizaciones y comprueba la descarga. Tú decides cuándo instalarla. Para la versión portátil, extrae el ZIP en una carpeta nueva.
 
 ## Antes de usar la herramienta
 

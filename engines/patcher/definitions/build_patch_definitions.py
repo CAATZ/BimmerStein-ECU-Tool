@@ -197,6 +197,8 @@ def _for_full_read(fragment: str) -> str:
 
 
 def _remap_addresses(fragment: str, address_map: dict[int, int] | None) -> str:
+    if address_map == MS411_ADDRESS_MAP:
+        fragment = fragment.replace("Launch Control V20", "Launch Control V21")
     if not address_map:
         return fragment
 

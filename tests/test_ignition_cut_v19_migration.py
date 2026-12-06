@@ -6,6 +6,9 @@ import patch_service
 from engines.patcher import patch_ms41
 from tests.conftest import ref
 
+# Preserve the historical V20 upgrade contract without adding a V21 migration.
+pytestmark = pytest.mark.usefixtures("launch_v20_catalog")
+
 
 PREDECESSORS = (
     *((family, suffix, revision, "v20")

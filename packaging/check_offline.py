@@ -17,6 +17,7 @@ ADMISSION_TEST = (
     "test_latest_ms412_patch_set_passes_canonical_emulator_gate"
 )
 DEV_TESTS = tuple("tests/" + name + ".py" for name in (
+    "test_ms41_patch_delivery",
     "test_ds2_transport", "test_ds2_program_readback", "test_ds2_native_fast_service",
     "test_ds2_legacy_recovery_wire", "test_ds2_legacy_recovery", "test_ds2_fast_slim_write",
     "test_ds2_fast_safety", "test_ds2_fast_read", "test_ds2_fast_plans",

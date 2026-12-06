@@ -2266,7 +2266,7 @@ def test_install_phase1_cycle_recovery_reuses_prepared_images_and_live_family(
 
     bootstrap = tmp_path / "bootstrap-retry.bin"
     target = tmp_path / "target-retry.bin"
-    bootstrap_bytes = b"\xA5" * 0x40000
+    bootstrap_bytes = b"\xFF" * 0x40000
     target_bytes = b"\x5A" * 0x40000
     bootstrap.write_bytes(bootstrap_bytes)
     target.write_bytes(target_bytes)
@@ -2521,7 +2521,7 @@ def test_phase1_native_retry_never_downshifts_to_legacy_writer(monkeypatch, tmp_
     import ds2_native_fast_service
 
     bootstrap = tmp_path / "bootstrap-no-fallback.bin"
-    image = b"\xA5" * 0x40000
+    image = b"\xFF" * 0x40000
     bootstrap.write_bytes(image)
     preflight = {
         "port": "COM1",
@@ -2727,17 +2727,28 @@ def test_bootstrap_readback_reports_typed_cumulative_progress():
     d = object.__new__(DS2Interface)
     def fake_read(lo, total, chunk, progress_cb):
         progress_cb(total, total, "ignored")
-        return b"\x00" * total
+        return b"\xFF" * total
     d.read_memory_range = fake_read
     progress = []
 
     ok, total, mismatches, first_bad = d.verify_deployed_program(
-        b"\x00" * 0x40000,
+        b"\xFF" * 0x40000,
         progress_cb=lambda done, size, label: progress.append((done, size, label)))
 
     assert ok and mismatches == 0 and first_bad is None
-    assert total == 0x24000
+    assert total == 0x26000
     assert progress == [
-        (0x4000, 0x24000, "bootstrap read-back"),
-        (0x24000, 0x24000, "bootstrap read-back"),
+        (0x6000, 0x26000, "bootstrap read-back"),
+        (0x26000, 0x26000, "bootstrap read-back"),
     ]
+
+
+def test_bootstrap_readback_detects_stale_code_in_erased_extension():
+    from engines.softbsl.ds2 import DS2Interface
+
+    d = object.__new__(DS2Interface)
+    target = b"\xff" * 0x40000
+    actual = bytearray(target)
+    actual[0x7000] = 0
+    d.read_memory_range = lambda lo, size, **kw: actual[lo:lo + size]
+    assert d.verify_deployed_program(target) == (False, 0x26000, 1, 0x7000)

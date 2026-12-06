@@ -2,9 +2,9 @@
 
 **BMW MS41, MS42 and MS43 programming and diagnostics**
 
-Version 0.1.0b21 - Windows x64/x86 and Windows 7 x64/x86
+Version 0.1.0b22 - Windows x64/x86 and Windows 7 x64/x86
 
-Documentation updated 2 December 2026.
+Documentation updated 5 December 2026.
 
 BimmerStein ECU Tool combines flashing, diagnostics, live data, ECU configuration
 and offline files in one desktop application. MS42/MS43 use temporary RAM agents
@@ -115,6 +115,12 @@ An update keeps the existing installation location.
 The executable may not be code-signed. Windows can show an unknown-publisher warning.
 Verify the exact downloaded installer against its corresponding `.exe.sha256`
 file, or its entry in `SHA256SUMS.txt`, before continuing.
+
+### Windows updates
+
+Install Beta 22 manually. For future releases, open **Settings → Software updates**. Daily checks and automatic downloads are optional. The app verifies the signed update list and checks the download. You decide when to install. Portable users receive a ZIP to extract into a new folder.
+
+Finish ECU operations, save your edits and close other copies before installing. Keep your original portable folder and data until you have checked the new copy. If online checks are unavailable, use the release page and verify the checksum manually. Windows 7 SP1 compatibility still needs testing on that operating system.
 
 ### Interface driver
 
@@ -902,12 +908,16 @@ and **Details** stay in the same position in every row; unavailable actions are 
   Emulator or bench results do not imply vehicle validation; **Details** retains the full proof notes.
 - Boot-region patches require a transfer path that can actually deliver their bytes.
 
-Ignition Cut V23 is the only version offered for new installations on MS41.0,
-MS41.1, MS41.2 and MS41.3. Earlier versions are recognized on existing images
-for removal or upgrade. An installed Launch Control V20 can be retained during
-an eligible ignition upgrade. To remove the ignition engine, remove its
-dependent Launch Control first. On a clean image, selecting Launch Control V20
-also selects Ignition Cut V23, even if the standalone Ignition Cut switch is Off.
+New installations use Ignition Cut V23 on all four supported MS41 targets.
+Launch Control uses V21 on MS41.1 and V20 on MS41.0, MS41.2 and MS41.3.
+Selecting Launch on a clean image also selects its shared Ignition Cut engine.
+The standalone limiter can remain off. Remove Launch before removing Ignition Cut.
+
+On MS41.1, remove an older Launch patch before installing V21. Save your settings
+and check them after installation. V21 moves the revision marker so stock DS2 can
+write the complete image. Use a flasher that writes the extended low program area
+for MS41.1 Ignition Cut and Launch. An older writer can omit code even when the
+standard checksum passes.
 
 V23 preserves the battery-voltage sample count when the ADC scan restarts.
 It retains V22's injector behavior during spark cut and the V21 crank-register
@@ -961,7 +971,7 @@ to V4. The patcher rejects partial or mixed installations.
 AMD 29F Flash Driver V5, CalGuard V6,
 Soft-BSL entry V2 and loader V12 have **Tested** validation status following owner
 confirmation. This status applies to the recorded configurations; check **Details**
-for the test scope. Ignition Cut V23 and Launch Control V20 still require vehicle validation.
+for the test scope. Ignition Cut V23 and Launch Control still require vehicle validation.
 Bench results are specific to the tested ECU, flash device and bank; **Details**
 records that scope. Removing CalGuard also removes its startup wait while
 preserving Soft-BSL and the flash driver.

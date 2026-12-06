@@ -102,6 +102,18 @@ SYNTHETIC_IDENTITIES = {
 }
 
 
+@pytest.fixture
+def launch_v20_catalog(monkeypatch):
+    """Recreate the previous catalog only for historical upgrade tests."""
+    from engines.patcher import patch_ms41
+    library = patch_ms41.load_patches()
+    library.pop("launch_control_v21_ms411")
+    old = library["launch_control_v20_ms411"]
+    old.pop("deprecated")
+    old.pop("superseded_by")
+    monkeypatch.setattr(patch_ms41, "load_patches", lambda: library)
+
+
 def _optional_data_root() -> Path | None:
     value = os.environ.get("MS41_TEST_DATA_ROOT", "").strip()
     if not value:

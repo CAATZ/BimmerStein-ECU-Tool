@@ -102,7 +102,7 @@ class FastReadStateError(FastReadError):
 
 
 class NativeFastReadReentryNotReady(FastReadStateError):
-    """The ECU cannot safely accept another native-fast selector this cycle."""
+    """The ECU did not establish readiness for a native-fast read selector."""
 
 
 @dataclass(frozen=True)
@@ -605,24 +605,30 @@ class NativeFastReadSession:
             reason="identity and session token validated",
         )
 
-    def _wait_for_native_fast_reentry(self) -> None:
-        """Wait for the shared post-native-fast completion latch when armed.
+    def _wait_for_read_selector(self) -> None:
+        """Keep the ECU at low rate until its read selector is ready.
 
-        A fresh first operation does not use this gate. The caller arms it only
-        when this process previously completed or recovered a native-fast
-        selector session on the same port. E72E/E659 are common across the
-        supported MS41 variants; the F1FA/F7E0/F7E8 counters are not.
+        Shortly after key-on the ECU can accept a selector with E659 still
+        clear. The dump succeeds but cleanup can leave E659 clear indefinitely.
+        E72E can be zero throughout startup. This check applies only to reads,
+        independently of the per-port guard on subsequent write authorization.
         """
 
         if self.state is not SessionState.TOKEN_KNOWN or self.link is not LinkRate.LOW:
             raise FastReadStateError(
-                "native-fast reentry polling requires TOKEN_KNOWN at low rate"
+                "native-fast read entry requires TOKEN_KNOWN at low rate"
             )
-        if not self.reentry_required:
-            self._emit("native_fast_read_reentry_not_required")
-            return
 
         started = self._monotonic()
+        if not self.reentry_required:
+            latch = self._read_mem(
+                ReadRequest(NATIVE_FAST_REENTRY_LATCH_ADDRESS, 1),
+                label="native_fast_initial_E659",
+            )[0]
+            self._emit("native_fast_read_initial_latch", e659=latch)
+            if latch == NATIVE_FAST_REENTRY_LATCH_READY_VALUE:
+                return
+
         sample = 0
         wait_announced = False
         while True:
@@ -648,6 +654,7 @@ class NativeFastReadSession:
             )[0]
             elapsed = max(0.0, self._monotonic() - started)
             marker_fields = {
+                "entry": "reentry" if self.reentry_required else "initial",
                 "sample": sample,
                 "elapsed_s": round(elapsed, 6),
                 "e658": e658,
@@ -678,9 +685,10 @@ class NativeFastReadSession:
                     "ignition off, wait at least 10 seconds, then turn it on"
                 )
             if latch == NATIVE_FAST_REENTRY_LATCH_READY_VALUE:
-                self.reentry_required = False
-                if self.reentry_ready_cb is not None:
-                    self.reentry_ready_cb()
+                if self.reentry_required:
+                    self.reentry_required = False
+                    if self.reentry_ready_cb is not None:
+                        self.reentry_ready_cb()
                 self._emit(
                     "native_fast_read_reentry_ready",
                     **marker_fields,
@@ -704,7 +712,7 @@ class NativeFastReadSession:
                     **marker_fields,
                 )
                 raise NativeFastReadReentryNotReady(
-                    "native-fast read reentry did not complete within "
+                    "native-fast read selector was not ready within "
                     f"{self.reentry_timeout:g} seconds; ignition cycle required"
                 )
 
@@ -797,8 +805,7 @@ class NativeFastReadSession:
         )
 
     def _enter_high(self) -> None:
-        if self.state is not SessionState.TOKEN_KNOWN:
-            raise FastReadStateError("high-rate entry requires TOKEN_KNOWN")
+        self._wait_for_read_selector()
         self.cleanup_b0_seen = False
         if not self.rates.direct_low_to_high:
             self._switch_up(
@@ -1056,7 +1063,6 @@ class NativeFastReadSession:
 
         try:
             self._begin()
-            self._wait_for_native_fast_reentry()
             self._enter_high()
             plan = build_fast_partial_read_plan()
             payloads = self._execute_read_requests(
@@ -1114,7 +1120,6 @@ class NativeFastReadSession:
                 raise FastReadStateError(
                     "live ECU identity differs from the identity bound to the request"
                 )
-            self._wait_for_native_fast_reentry()
             self._enter_high()
             # Selector 0x01 stages the variant marker (F18E/F728/F732) to 0x55;
             # stock READ_MEM selector 0x03 is rejected outside that state.
@@ -1160,7 +1165,6 @@ class NativeFastReadSession:
 
         try:
             self._begin()
-            self._wait_for_native_fast_reentry()
             self._enter_high()
             plan = build_fast_full_read_plan(pass_count=1)
             ds2_image = self._execute_full_pass(plan, 0)

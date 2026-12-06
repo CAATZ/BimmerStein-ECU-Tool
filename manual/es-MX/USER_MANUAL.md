@@ -2,9 +2,9 @@
 
 **Programación y diagnóstico de BMW MS41, MS42 y MS43**
 
-Versión 0.1.0b21 - Windows x64/x86 y Windows 7 x64/x86
+Versión 0.1.0b22 - Windows x64/x86 y Windows 7 x64/x86
 
-Documentación actualizada el 2 de diciembre de 2026.
+Documentación actualizada el 5 de diciembre de 2026.
 
 BimmerStein ECU Tool reúne en una aplicación de escritorio la programación de la memoria flash, el diagnóstico, los datos en tiempo real, la configuración de la ECU y el trabajo con archivos sin conexión. En MS42 y MS43, las operaciones compatibles de lectura y escritura rápida utilizan agentes temporales en RAM. MS41 también ofrece Soft-BSL persistente, recuperación por arranque de hardware y un catálogo de parches de firmware.
 
@@ -96,6 +96,12 @@ La carpeta de la aplicación y los accesos directos tienen el nombre **BimmerSte
 Mantenga la carpeta extraída completa unida. Junto con el ejecutable, se requieren los tiempos de ejecución de la aplicación, los recursos del protocolo, los descriptores de parche y las cargas útiles del agente RAM.
 
 El ejecutable puede no estar firmado con código. Windows puede mostrar una advertencia de "editor desconocido". Verifique el instalador o el archivo ZIP descargado exactamente contra su archivo correspondiente `.exe.sha256` o `.zip.sha256`, o su entrada en `SHA256SUMS.txt`, antes de continuar.
+
+### Actualizaciones de Windows
+
+Instala la Beta 22 manualmente. Para versiones futuras, abre **Configuración → Actualizaciones de software**. La consulta diaria y la descarga automática son opcionales. La herramienta verifica la firma de la lista de actualizaciones y comprueba la descarga. Tú decides cuándo instalarla. Para la versión portátil, extrae el ZIP en una carpeta nueva.
+
+Termina las operaciones con la ECU, guarda los cambios y cierra las demás copias antes de instalar. Conserva la carpeta portátil original y sus datos hasta comprobar la copia nueva. Si la consulta en línea no está disponible, usa la página de versiones y verifica la suma manualmente. Falta probar la compatibilidad en Windows 7 SP1.
 
 ### Controlador de interfaz
 
@@ -502,7 +508,9 @@ La lista muestra la versión, la madurez, el estado de instalación, las adverte
 - **Emulador verificado**, **Probado en banco** y **Probado en vehículo** identifican el alcance de la prueba registrada. Los resultados del emulador o de la prueba en banco no implican la validación del vehículo; **Detalles** conserva las notas completas de la prueba.
 - Los parches de la región de arranque requieren una ruta de transferencia que pueda entregar realmente sus bytes.
 
-La función de corte de encendido V23 es la única versión disponible para nuevas instalaciones en MS41.0, MS41.1, MS41.2 y MS41.3.. Las versiones anteriores se reconocen en las imágenes existentes para su eliminación o actualización. Un Launch Control V20 instalado puede conservarse durante una actualización de encendido válida. Para eliminar el módulo de encendido del motor, primero elimine el Launch Control dependiente. En una imagen limpia, seleccionar Launch Control V20 también selecciona Corte de Encendido V23, incluso si el interruptor independiente de Corte de Encendido está en la posición Off.
+Las instalaciones nuevas usan Corte de Encendido V23 en las cuatro versiones compatibles de MS41. Launch Control usa V21 en MS41.1 y V20 en MS41.0, MS41.2 y MS41.3. Al seleccionarlo también se instala la lógica de corte compartida. El limitador independiente puede permanecer desactivado. Retira Launch Control antes de quitar Corte de Encendido.
+
+En MS41.1, guarda los ajustes, retira la versión anterior de Launch Control e instala V21. Revisa los ajustes después. V21 reubica la marca de revisión para permitir la escritura completa por DS2 de fábrica. Para ambos parches, usa una herramienta que escriba la zona ampliada del programa. Una herramienta anterior puede omitir código aunque la suma de verificación sea correcta.
 
 V23 conserva el conteo de muestras de voltaje de la batería cuando el escaneo del ADC se reinicia. Mantiene el comportamiento del inyector de V22 durante el corte de chispa y la corrección del registro de encendido V21. Después de la liberación, un pulso ya abierto finaliza en su fecha límite programada. Una nueva inyección primaria utiliza su ancho de cilindro normal.
 
@@ -512,7 +520,7 @@ V21 asigna registros separados para los cálculos del ángulo final, de modo que
 
 La protección AlphaN V4 ante fallas del MAF está disponible para MS41.3. Cuando se confirma una falla del MAF, el motor utiliza la carga calculada por el modelo mientras el diagnóstico continúa evaluando la medición del MAF. La versión V4 también utiliza el eje de RPM propio de la curva de falla del TPS. Se realizaron pruebas específicas de V4 en el emulador. La validación en banco y en vehículo sigue pendiente. Las instalaciones completas que coincidan con V1, V2 o V3 pueden actualizarse a V4. La herramienta de parches rechaza las instalaciones parciales o mixtas.
 
-El controlador de memoria flash AMD 29F V5, CalGuard V6, Soft-BSL, la entrada V2 y el cargador V12 tienen un estado de validación **Probado** después de la confirmación del propietario. Este estado se aplica a las configuraciones registradas; consulte **Detalles** para conocer el alcance de la prueba. El corte de encendido V23 y el control de lanzamiento V20 aún requieren validación del vehículo. Los resultados de la prueba en banco son específicos de la ECU, el dispositivo de memoria flash y el banco probados; **Detalles** registra ese alcance. Eliminar CalGuard también elimina su tiempo de espera de inicio, mientras que se conserva Soft-BSL y el controlador de memoria flash.
+El controlador de memoria flash AMD 29F V5, CalGuard V6, Soft-BSL, la entrada V2 y el cargador V12 tienen un estado de validación **Probado** después de la confirmación del propietario. Este estado se aplica a las configuraciones registradas; consulte **Detalles** para conocer el alcance de la prueba. El corte de encendido V23 y el control de lanzamiento aún requieren validación del vehículo. Los resultados de la prueba en banco son específicos de la ECU, el dispositivo de memoria flash y el banco probados; **Detalles** registra ese alcance. Eliminar CalGuard también elimina su tiempo de espera de inicio, mientras que se conserva Soft-BSL y el controlador de memoria flash.
 
 ### Actualización de parches existentes
 

@@ -7,6 +7,7 @@ import checksum
 import pytest
 
 EXPECTED_IDS = {
+    "launch_control_v21_ms411",
     "alphan_failsafe", "alphan_failsafe_v1", "alphan_failsafe_v2", "alphan_failsafe_v3", "amd_flash", "amd_flash_v3", "amd_flash_v4", "top_ds2_guard", "cal_guard", "cal_guard_v1",
     "cal_guard_v2", "cal_guard_v4", "cal_guard_v5", "softbsl_loader_v11", "door_0x43",
     "door_0x43_ms410", "door_0x43_ms411", "door_magic", "door_magic_ms410",
@@ -187,6 +188,7 @@ def test_v22_migration_preserves_launch_and_exact_release_identity(family, suffi
     # still exercises automatic retention of an installed Launch V20.
     assert patches[candidate]["deprecated"]
     patches = {**patches, candidate: {**patches[candidate], "deprecated": False}}
+    patches[launch] = dict(patches[launch], deprecated=False)
     expected, _ = patch_ms41.build(stock, [candidate, launch], patches)
     for predecessor in (archived, previous):
         installed, _ = patch_ms41.build(stock, [predecessor, launch], patches, allow_deprecated=True)
@@ -1093,7 +1095,7 @@ def test_latest_ms413_program_patches_recompute_all_checksums():
             "MS41.1",
             [
                 "ignition_cut_v23_ms411",
-                "launch_control_v20_ms411",
+                "launch_control_v21_ms411",
                 "vanos_minrpm_v2_ms411",
             ],
         ),
@@ -1121,7 +1123,7 @@ def test_latest_older_firmware_feature_ports_compose_and_recompute_program(
         (
             "MS41.1",
             ["ignition_cut_v8_ms411", "launch_control_v6_ms411"],
-            ["ignition_cut_v23_ms411", "launch_control_v20_ms411"],
+            ["ignition_cut_v23_ms411", "launch_control_v21_ms411"],
         ),
         (
             "MS41.2",

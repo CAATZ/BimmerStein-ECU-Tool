@@ -1336,7 +1336,7 @@ def test_ambiguous_erase_ack_is_commit_unknown_and_never_retried(tmp_path, fault
 @pytest.mark.parametrize("missing_erase", (False, True))
 def test_native_partial_never_offers_invalid_retained_erase(tmp_path, missing_erase):
     session, serial, journal = _authorization_session(tmp_path)
-    session.target_tune = bytes(index % 251 for index in range(TUNE_END - TUNE_START))
+    session.target_tune = bytes(index % 251 for index in range(TUNE_END - TUNE_START - 1)) + b"\xff"
     if missing_erase:
         serial.missing_flash_response_at = 1
     else:
@@ -1360,7 +1360,7 @@ def test_native_partial_never_offers_invalid_retained_erase(tmp_path, missing_er
 
 def test_original_partial_a2_never_qualifies_retained_replay(tmp_path):
     session, serial, _journal = _authorization_session(tmp_path)
-    session.target_tune = bytes(index % 251 for index in range(TUNE_END - TUNE_START))
+    session.target_tune = bytes(index % 251 for index in range(TUNE_END - TUNE_START - 1)) + b"\xff"
     serial.flash_outer_status_at = {4: ResponseStatus.READINESS_A2}
 
     with pytest.raises(ContractViolation, match="status 0xA2, expected 0xA0") as caught:

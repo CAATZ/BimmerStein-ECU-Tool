@@ -51,8 +51,8 @@ from ds2_fast_partial_write import (
 )
 from ds2_fast_plans import (
     FULL_IMAGE_SIZE,
-    PROGRAM_ERASE_TAIL_END,
-    PROGRAM_ERASE_TAIL_START,
+    PlanValidationError,
+    PROGRAM_VERIFY_RANGES,
     PROGRAM_HIGH_END,
     PROGRAM_HIGH_START,
     PROGRAM_LOW_END,
@@ -489,6 +489,8 @@ class SlimNativeFastPartialWriteSession(
                         "partial_pre_erase_recovery_failed",
                         error=f"{type(cleanup_error).__name__}: {cleanup_error}",
                     )
+            if isinstance(error, PlanValidationError):
+                self.safe_legacy_fallback = False
             power_cycle_required = not recovered and (
                 self.destructive_started
                 or self.write_authorized
@@ -875,9 +877,8 @@ class SlimNativeFastFullWriteSession(
         ranges: Tuple[Tuple[int, int, bytes], ...] = (
             (
                 PROGRAM_LOW_START,
-                PROGRAM_ERASE_TAIL_END,
-                target[PROGRAM_LOW_START:PROGRAM_LOW_END]
-                + b"\xFF" * (PROGRAM_ERASE_TAIL_END - PROGRAM_ERASE_TAIL_START),
+                PROGRAM_LOW_END,
+                target[PROGRAM_LOW_START:PROGRAM_LOW_END],
             ),
             (
                 TUNE_START,
@@ -974,10 +975,7 @@ class SlimNativeFastFullWriteSession(
         if self.plan is None:
             raise FullWriteError("program-only plan is unavailable during verification")
         target = self.plan.effective_target_ds2
-        ranges = (
-            (PROGRAM_LOW_START, PROGRAM_LOW_END),
-            (PROGRAM_HIGH_START, PROGRAM_HIGH_END),
-        )
+        ranges = PROGRAM_VERIFY_RANGES
         total = sum(end - start for start, end in ranges)
         self._progress("Verifying", 0, total)
         checked = 0
@@ -1184,6 +1182,8 @@ class SlimNativeFastFullWriteSession(
                         "pre_erase_cleanup_failed",
                         error=f"{type(cleanup_error).__name__}: {cleanup_error}",
                     )
+            if isinstance(error, PlanValidationError):
+                self.safe_legacy_fallback = False
             power_cycle_required = not recovered and (
                 self.destructive_started
                 or self.write_authorized
@@ -1301,6 +1301,8 @@ class SlimNativeFastFullWriteSession(
                         "program_only_pre_erase_cleanup_failed",
                         error=f"{type(cleanup_error).__name__}: {cleanup_error}",
                     )
+            if isinstance(error, PlanValidationError):
+                self.safe_legacy_fallback = False
             power_cycle_required = not recovered and (
                 self.destructive_started
                 or self.write_authorized

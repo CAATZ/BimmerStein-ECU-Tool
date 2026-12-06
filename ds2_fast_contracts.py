@@ -20,6 +20,12 @@ READ_MEMORY_COMMAND = 0x06
 # 243 data bytes produce a 252-byte (0xFC) DS2 frame, the accepted frame ceiling.
 MAX_FLASH_DATA = 243
 
+# Half-open physical windows. The stock worker compares start + count to
+# the last address, so each final byte can only retain its erased value.
+PROGRAM_LOW_START, PROGRAM_LOW_END = 0x02000, 0x08000
+PROGRAM_HIGH_START, PROGRAM_HIGH_END = 0x20000, 0x40000
+TUNE_START, TUNE_END = 0x10000, 0x16000
+
 
 class FastDS2Error(Exception):
     """Base class for native-fast offline validation failures."""
@@ -291,7 +297,8 @@ def program_readback_window(address: int, count: int, *, full=False):
     Keep short-block padding in the same 16 KB page and writable region.
     The returned offset selects only the originally requested program bytes.
     """
-    ranges = ((0x2000, 0x6000), (0x10000, 0x16000), (0x20000, 0x40000)) if full else ((0x10000, 0x16000),)
+    ranges = ((PROGRAM_LOW_START, PROGRAM_LOW_END), (TUNE_START, TUNE_END),
+              (PROGRAM_HIGH_START, PROGRAM_HIGH_END)) if full else ((TUNE_START, TUNE_END),)
     region_end = next((end for start, end in ranges if start <= address < address + count <= end), None)
     if not (1 <= count <= MAX_FLASH_DATA and region_end is not None
             and address // 0x4000 == (address + count - 1) // 0x4000):

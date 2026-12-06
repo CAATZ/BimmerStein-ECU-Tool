@@ -5,6 +5,14 @@ All notable changes to this project are documented in this file.
 Release numbers use a `major.minor.patch` base and the compact `bN` beta suffix
 shared by BimmerStein applications.
 
+## [0.1.0b22]
+
+- **MS41.1 program writes.** Earlier versions could skip part of Ignition Cut V23 or Launch Control on firmware 1437806, even when the checksum passed. Beta 22 writes the extended program area. If you used an earlier version to flash either patch, review your BIN and repeat the full write with verification enabled.
+- **MS41.1 Launch Control V21.** Save your settings, remove the older Launch Control patch, install V21 and check your settings before writing. V20 remains available for detection and removal on MS41.1. MS41.0, MS41.2 and MS41.3 continue to use V20. Ignition Cut remains V23.
+- **MS41 write verification.** Optional readback now checks both complete program regions, including bytes that should remain erased. The app stops before erasing if the selected write cannot reproduce the image.
+- **Consecutive high-speed reads.** Starting a read soon after switching on the ignition could make the next read time out. The app now waits for the ECU to be ready before switching speed. If it is already ready, the read starts immediately.
+- **Windows updates.** Install Beta 22 manually. For future releases, open **Settings → Software updates**. Daily checks and automatic downloads are optional. The app verifies the signed update list and checks the download. You decide when to install. Portable users receive a ZIP to extract into a new folder.
+
 ## [0.1.0b21]
 
 - Added Settings language selection for English, Spanish and French, including localized fault descriptions and user manuals.

@@ -665,6 +665,7 @@ def build(base_data, patch_ids, patches=None, marker=None, *, allow_deprecated=F
     # calibration addresses; relocated historical controls need explicit review.
     for successor in patches.values():
         if (successor.get("family_id") not in ("launch_control_v12", "launch_control_v14", "launch_control_v15", "launch_control_v16", "launch_control_v17", "launch_control_v18", "launch_control_v19", "launch_control_v20")
+                or (successor.get("deprecated") and not allow_deprecated)
                 or successor["id"] in resolved
                 or not supports_target(successor, target)
                 or not any(pid in resolved for req in successor.get("requires", ())

@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from typing import Sequence, Tuple
 
 from ds2_fast_contracts import (
+    PROGRAM_LOW_START, PROGRAM_LOW_END, PROGRAM_HIGH_START, PROGRAM_HIGH_END,
+    TUNE_START, TUNE_END,
     FastOperation,
     FlashOperation,
     FlashRequest,
@@ -23,17 +25,11 @@ FULL_IMAGE_SIZE = 0x40000
 ROM_BLOCK_SIZE = 0x4000
 MAX_READ_DATA = 247
 
-TUNE_START = 0x10000
-TUNE_SIZE = 0x6000
-TUNE_END = TUNE_START + TUNE_SIZE
+TUNE_SIZE = TUNE_END - TUNE_START
 TUNE_SECTOR_END = 0x20000
-
-PROGRAM_LOW_START = 0x02000
-PROGRAM_LOW_END = 0x06000
-PROGRAM_ERASE_TAIL_START = PROGRAM_LOW_END
-PROGRAM_ERASE_TAIL_END = 0x08000
-PROGRAM_HIGH_START = 0x20000
-PROGRAM_HIGH_END = 0x40000
+# Erase covers both complete windows. Patch removal must also verify blank bytes.
+PROGRAM_VERIFY_RANGES = ((PROGRAM_LOW_START, PROGRAM_LOW_END),
+                         (PROGRAM_HIGH_START, PROGRAM_HIGH_END))
 
 PROGRAM_CONTROL_ADDRESS = 0x02000
 TUNE_PRE_ERASE_POLL_ADDRESS = 0x00100
@@ -71,12 +67,7 @@ UNMAPPED_RANGE = AddressRange(0x0C000, 0x10000, "unmapped hole")
 
 PRESERVED_RANGES: Tuple[AddressRange, ...] = (
     AddressRange(0x00000, PROGRAM_LOW_START, "boot"),
-    AddressRange(
-        PROGRAM_ERASE_TAIL_START,
-        PROGRAM_ERASE_TAIL_END,
-        "program erase tail",
-    ),
-    AddressRange(PROGRAM_ERASE_TAIL_END, TUNE_START, "program gap"),
+    AddressRange(PROGRAM_LOW_END, TUNE_START, "program gap"),
     AddressRange(TUNE_END, TUNE_SECTOR_END, "tune erase tail"),
 )
 
@@ -289,6 +280,19 @@ def file_image_to_ds2_layout(image: bytes) -> bytes:
     return swap_adjacent_rom_blocks(image)
 
 
+def validate_program_endpoints(ds2_image):
+    for end in (PROGRAM_LOW_END, PROGRAM_HIGH_END):
+        if ds2_image[end - 1] != 0xFF:
+            raise PlanValidationError(
+                f"Stock DS2 cannot write program byte 0x{end - 1:06X}. "
+                "Use a compatible image or a full BSL write.")
+
+
+def validate_tune_endpoint(tune):
+    if tune[-1] != 0xFF:
+        raise PlanValidationError("Stock DS2 requires calibration byte 0x015FFF to remain FF.")
+
+
 def legacy_full_write_mismatches(target_file: bytes, readback_file: bytes):
     """Yield (DS2 address, expected, read) for the two program windows and full tune sector."""
     expected = file_image_to_ds2_layout(target_file)
@@ -392,6 +396,7 @@ def build_fast_partial_write_plan(
         raise PlanValidationError(
             f"partial target must be {TUNE_SIZE} bytes, got {len(tune)}"
         )
+    validate_tune_endpoint(tune)
     expected_tail = TUNE_SECTOR_END - TUNE_END
     if len(erase_tail) != expected_tail:
         raise PlanValidationError(
@@ -461,20 +466,10 @@ def build_fast_full_write_plan(
                 f"verified backup tune erase tail contains {non_ff_tail} non-0xFF bytes"
             )
 
-    # The stock full/program erase path targets 0x2200, 0x4000,
-    # and 0x20000.  On the Intel 28F200 geometry the 0x4000 target erases
-    # through 0x7FFF, while the capture only rewrites through 0x5FFF.
-    # Refuse any source whose erased-but-unwritten 0x6000..0x7FFF tail is
-    # not already blank.
-    program_erase_tail = backup_ds2[
-        PROGRAM_ERASE_TAIL_START:PROGRAM_ERASE_TAIL_END
-    ]
-    non_ff_program_tail = sum(byte != 0xFF for byte in program_erase_tail)
-    if non_ff_program_tail:
-        raise PlanValidationError(
-            "verified backup program erase tail contains "
-            f"{non_ff_program_tail} non-0xFF bytes"
-        )
+    # The entire low sector is erased. Restore its extension when present.
+    validate_program_endpoints(target_ds2)
+    if not program_only:
+        validate_tune_endpoint(target_ds2[TUNE_START:TUNE_END])
 
     program = (
         _program_window_requests(target_ds2, PROGRAM_LOW_START, PROGRAM_LOW_END)

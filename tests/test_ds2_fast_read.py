@@ -479,11 +479,13 @@ def test_eeprom_record_refusal_stops_at_the_original_rate_and_allows_retry(statu
             "COM1", "MS41.3", expected_identity=serial.identity,
             serial_factory=lambda **kwargs: serial,
         )
-    assert [baud for baud, _, _ in serial.requests] == [9600] * 4
-    assert [command for _, command, _ in serial.requests] == [0x00, 0x06, 0x06, SELECTOR_COMMAND]
+    assert [baud for baud, _, _ in serial.requests] == [9600] * 5
+    assert [command for _, command, _ in serial.requests] == [
+        0x00, 0x06, 0x06, 0x06, SELECTOR_COMMAND,
+    ]
     assert not native_reentry.reentry_required("COM1")
 
-    retry = ReadOnlyStockSerial(reentry_states=[{"e658": 0, "e659": 0, "e74b": 0, "e72e": 0}])
+    retry = ReadOnlyStockSerial()
     expected = bytes.fromhex("AD A5 53 01")
     retry.eeprom[0x1CA:0x1CE] = expected
     result = read_eeprom_record_d2xx(
@@ -491,7 +493,8 @@ def test_eeprom_record_refusal_stops_at_the_original_rate_and_allows_retry(statu
         serial_factory=lambda **kwargs: retry,
     )
     assert result.record == expected
-    assert not retry.read_hits[NATIVE_FAST_REENTRY_LATCH_ADDRESS]
+    assert retry.read_hits[NATIVE_FAST_REENTRY_LATCH_ADDRESS] == 1
+    assert not retry.read_hits[NATIVE_FAST_REENTRY_TIMER_ADDRESS]
     assert native_reentry.reentry_required("COM1")
 
 
@@ -567,7 +570,7 @@ def test_standalone_read_arms_same_port_and_next_read_consumes_latch(monkeypatch
     read_partial_d2xx("COM1")
     assert native_reentry.reentry_required("com1")
     assert first_serial.read_hits[NATIVE_FAST_REENTRY_TIMER_ADDRESS] == 0
-    assert first_serial.read_hits[NATIVE_FAST_REENTRY_LATCH_ADDRESS] == 0
+    assert first_serial.read_hits[NATIVE_FAST_REENTRY_LATCH_ADDRESS] == 1
 
     read_partial_d2xx("com1")
     assert second_serial.read_hits[NATIVE_FAST_REENTRY_TIMER_ADDRESS] == 1
@@ -716,6 +719,34 @@ def test_recovered_selector_attempt_still_arms_reentry_without_valid_ack(
     assert native_reentry.reentry_required("COM1")
 
 
+@pytest.mark.parametrize("operation", ["read_full", "read_partial"])
+def test_first_read_waits_for_startup_latch_even_with_zero_timer(operation):
+    # COM3 accepts an early selector but can then leave E659 clear indefinitely.
+    cold = {"e658": 0, "e659": 0, "e74b": 0, "e72e": 0}
+    serial = ReadOnlyStockSerial(
+        reentry_states=[cold, cold, dict(cold, e659=0xCC)]
+    )
+    consumed = []
+    sleeps = []
+    session = _session(
+        serial, sleeper=sleeps.append, reentry_ready_cb=lambda: consumed.append(True)
+    )
+    getattr(session, operation)()
+
+    first_selector = next(
+        i for i, (_, command, _) in enumerate(serial.requests)
+        if command == SELECTOR_COMMAND
+    )
+    assert sum(
+        baud == 9600 and command == 0x06
+        and int.from_bytes(args[:4], "big") == NATIVE_FAST_REENTRY_LATCH_ADDRESS
+        for baud, command, args in serial.requests[:first_selector]
+    ) == 3
+    assert session.reentry_poll in sleeps
+    assert not consumed
+    assert session.state is SessionState.COMPLETE
+
+
 def test_pending_read_reentry_waits_for_shared_latch_before_selector():
     serial = ReadOnlyStockSerial(
         reentry_states=[
@@ -791,9 +822,10 @@ def test_ready_shared_latch_enters_fast_mode_without_artificial_delay():
     assert serial.baudrate == CAPTURED_RATE_PROFILE.low
 
 
-def test_reentry_latch_timeout_fails_before_selector_without_recovery_probe():
+@pytest.mark.parametrize(("pending", "timer"), [(False, 0), (True, 5), (True, 1000)])
+def test_latch_timeout_fails_before_selector_without_recovery_probe(pending, timer):
     serial = ReadOnlyStockSerial(
-        reentry_states=[{"e658": 0, "e659": 0, "e74b": 0, "e72e": 5}]
+        reentry_states=[{"e658": 0, "e659": 0, "e74b": 0, "e72e": timer}]
     )
     clock = [0.0]
 
@@ -806,7 +838,7 @@ def test_reentry_latch_timeout_fails_before_selector_without_recovery_probe():
         monotonic=lambda: clock[0],
         reentry_timeout=2.0,
         reentry_poll=1.0,
-        reentry_required=True,
+        reentry_required=pending,
     )
 
     with pytest.raises(NativeFastReadReentryNotReady, match="within 2 seconds"):

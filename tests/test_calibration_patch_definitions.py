@@ -246,7 +246,7 @@ def test_standalone_artifact_is_reproducible_and_patch_only():
         assert f"shared {revision} engine" in text
         assert "Ignition Cut V21" not in text and "shared V21 engine" not in text
         assert "Ignition Cut V13" not in text and "shared V13 engine" not in text
-        assert "Launch Control V20" in text
+        assert ("Launch Control V21" if "MS411" in xmlid else "Launch Control V20") in text
         if "VANOSRT" in xmlid:
             assert tables == patch_tables | {
                 "VANOS Retrofit - Minimum RPM (Closed Throttle)"
@@ -267,7 +267,7 @@ def test_standalone_addresses_match_patch_descriptors_for_each_framing():
             launch_id = "launch_control_v20_ms410"
         elif "MS411" in xmlid:
             ignition_id = "ignition_cut_v23_ms411"
-            launch_id = "launch_control_v20_ms411"
+            launch_id = "launch_control_v21_ms411"
         elif "MS412" in xmlid:
             ignition_id = "ignition_cut_v23_ms412"
             launch_id = "launch_control_v20_ms412"
@@ -396,21 +396,21 @@ def test_standalone_matches_real_images_after_each_tunable_patch_set():
         ),
         (
             "MS41.1",
-            ["ignition_cut_v23_ms411", "launch_control_v20_ms411"],
+            ["ignition_cut_v23_ms411", "launch_control_v21_ms411"],
             "BIMMERSTEIN_MS411_ID60_24K", "BIMMERSTEIN_MS411_ID60_256K",
         ),
         (
             "MS41.1",
             [
                 "ignition_cut_v23_ms411",
-                "launch_control_v20_ms411",
+                "launch_control_v21_ms411",
                 "vanos_minrpm_ms411",
             ],
             "BIMMERSTEIN_MS411_VANOSRT2_24K", "BIMMERSTEIN_MS411_VANOSRT2_256K",
         ),
         (
             "MS41.1",
-            ["ignition_cut_v23_ms411", "launch_control_v20_ms411", "vanos_minrpm_v2_ms411"],
+            ["ignition_cut_v23_ms411", "launch_control_v21_ms411", "vanos_minrpm_v2_ms411"],
             "BIMMERSTEIN_MS411_VANOSRT4_24K", "BIMMERSTEIN_MS411_VANOSRT4_256K",
         ),
     )

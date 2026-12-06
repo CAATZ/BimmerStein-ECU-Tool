@@ -10,6 +10,7 @@ param(
     [ValidateSet("x64", "x86")][string[]]$Architectures = @("x64"),
     [string]$PythonPath,
     [string]$PythonX86Path,
+    [string[]]$UpdateCertificates,
 
     [switch]$SkipTests,
 
@@ -106,7 +107,11 @@ function Stage-ReleasePackage {
         vc_runtime_files_unmodified = $true
         vc_runtime_files = $verification.msvc_runtime
     }
-    $metadata | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $releaseDir "RELEASE-METADATA.json") -Encoding utf8
+    if ($UpdateCertificates) {
+        . "$PSScriptRoot\windows_updates.ps1"
+        $metadata.windows_updates = New-UpdateConfig $UpdateCertificates "Windows-$Architecture"
+    }
+    $metadata | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $releaseDir "RELEASE-METADATA.json") -Encoding utf8
 
     & $PackagePython "packaging\verify_dist.py" --backend nuitka --architecture $Architecture --expected-version $Version $releaseDir | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "nuitka $Architecture release staging verification failed." }

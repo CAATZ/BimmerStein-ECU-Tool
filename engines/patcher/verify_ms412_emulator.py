@@ -5107,15 +5107,10 @@ ADMISSION_REGISTRY = {
     "door_magic": "loader-doors",
     "door_magic_ms410": "loader-doors",
     "door_magic_ms411": "loader-doors",
-    "ignition_cut_v21": "limiter-v21",
-    "ignition_cut_v21_ms410": "limiter-v21",
-    "ignition_cut_v21_ms411": "limiter-v21",
-    "ignition_cut_v21_ms412": "limiter-v21",
-    **{"ignition_cut_v22" + suffix: "limiter-v22" for suffix in ("", "_ms410", "_ms411", "_ms412")},
     **{"ignition_cut_v23" + suffix: "limiter-v23" for suffix in ("", "_ms410", "_ms411", "_ms412")},
     "launch_control_v20": "limiter-v21",
     "launch_control_v20_ms410": "limiter-v21",
-    "launch_control_v20_ms411": "limiter-v21",
+    "launch_control_v21_ms411": "limiter-v23",
     "launch_control_v20_ms412": "limiter-v21",
     "softbsl_loader": "loader-doors",
     "vanos_minrpm_v2_ms411": "features-ms411",
@@ -5182,7 +5177,7 @@ def _admission_fingerprint():
                     "ignition_cut_v16_ms41*.*", "launch_control_v16_ms41*.*",
                     "ignition_cut_v1[89]_ms41*.*", "launch_control_v1[89]_ms41*.*",
                     "ignition_cut_v20_ms41*.*", "launch_control_v20_ms41*.*",
-                    "ignition_cut_v21_ms41*.*",
+                    "ignition_cut_v21_ms41*.*", "launch_control_v21_ms411*.*",
                     "ignition_cut_v12_ms413_*.*", "ignition_cut_v13_ms413_*.*"):
         for path in sorted((ROOT / "engines" / "patcher").glob(pattern)):
             if path.suffix in (".asm", ".hex"):
@@ -5967,6 +5962,11 @@ def _group_limiter_v23():
         for revision in (22, 23):
             image = _build_from(path, [f"ignition_cut_v{revision}{suffix}"], marker=None)
             verify_v23_battery(gate, image, variant, corrected=revision == 23)
+            _collect_executed_opcodes()
+        if family == "MS41.1":
+            from engines.patcher import verify_launch_v20
+            paired = _build_from(path, ["ignition_cut_v23_ms411", "launch_control_v21_ms411"], marker=None)
+            verify_launch_v20.verify(gate, family, paired)
             _collect_executed_opcodes()
         print(f"[PASS] {family} V23 battery averaging, nested ADC/ADE and V22 negative controls", flush=True)
 

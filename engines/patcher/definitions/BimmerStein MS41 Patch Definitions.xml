@@ -668,7 +668,7 @@
   <state name="Switch - Pin 80 (SIR fd60.9)" data="01" />
   <state name="Switch - Pin 81 (SIR fd60.8)" data="02" />
   <state name="Switch - Pin 82 (SIR fd60.7)" data="04" />
-  <description>Arms the standalone Ignition Cut V23 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
+  <description>Arms the standalone Ignition Cut V23 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V21 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
 </table>
 
 <table type="2D" name="Ignition Cut - RPM Limit" category="Ignition Cut" storagetype="uint8" sizey="1" storageaddress="0x3701">
@@ -695,7 +695,7 @@
   <state name="Clutch - Pin 80 (SIR fd60.9)" data="01" />
   <state name="Clutch - Pin 81 (SIR fd60.8)" data="02" />
   <state name="Clutch - Pin 82 (SIR fd60.7)" data="04" />
-  <description>Arms Launch Control V20. Always acts as an asserted input and uses the same speed and throttle gates as clutch modes: arm below Arm Speed with TPS at or above Min TPS, retain the latch during rollout, and release at Max Speed or below Min TPS. After release, Always can rearm only below Arm Speed. A diagnosed vehicle-speed fault disarms Launch on all four supported variants. A stationary high-load hold can also qualify the native speed fault.</description>
+  <description>Arms Launch Control V21. Always acts as an asserted input and uses the same speed and throttle gates as clutch modes: arm below Arm Speed with TPS at or above Min TPS, retain the latch during rollout, and release at Max Speed or below Min TPS. After release, Always can rearm only below Arm Speed. A diagnosed vehicle-speed fault disarms Launch on all four supported variants. A stationary high-load hold can also qualify the native speed fault.</description>
 </table>
 
 <table type="Switch" name="LC - Cut Type" category="Launch Control" sizey="1" storageaddress="0x3711">
@@ -822,7 +822,7 @@
   <state name="Switch - Pin 80 (SIR fd60.9)" data="01" />
   <state name="Switch - Pin 81 (SIR fd60.8)" data="02" />
   <state name="Switch - Pin 82 (SIR fd60.7)" data="04" />
-  <description>Arms the standalone Ignition Cut V23 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
+  <description>Arms the standalone Ignition Cut V23 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V21 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
 </table>
 
 <table type="2D" name="Ignition Cut - RPM Limit" category="Ignition Cut" storagetype="uint8" sizey="1" storageaddress="0x17701">
@@ -849,7 +849,7 @@
   <state name="Clutch - Pin 80 (SIR fd60.9)" data="01" />
   <state name="Clutch - Pin 81 (SIR fd60.8)" data="02" />
   <state name="Clutch - Pin 82 (SIR fd60.7)" data="04" />
-  <description>Arms Launch Control V20. Always acts as an asserted input and uses the same speed and throttle gates as clutch modes: arm below Arm Speed with TPS at or above Min TPS, retain the latch during rollout, and release at Max Speed or below Min TPS. After release, Always can rearm only below Arm Speed. A diagnosed vehicle-speed fault disarms Launch on all four supported variants. A stationary high-load hold can also qualify the native speed fault.</description>
+  <description>Arms Launch Control V21. Always acts as an asserted input and uses the same speed and throttle gates as clutch modes: arm below Arm Speed with TPS at or above Min TPS, retain the latch during rollout, and release at Max Speed or below Min TPS. After release, Always can rearm only below Arm Speed. A diagnosed vehicle-speed fault disarms Launch on all four supported variants. A stationary high-load hold can also qualify the native speed fault.</description>
 </table>
 
 <table type="Switch" name="LC - Cut Type" category="Launch Control" sizey="1" storageaddress="0x17711">
@@ -976,7 +976,7 @@
   <state name="Switch - Pin 80 (SIR fd60.9)" data="01" />
   <state name="Switch - Pin 81 (SIR fd60.8)" data="02" />
   <state name="Switch - Pin 82 (SIR fd60.7)" data="04" />
-  <description>Arms the standalone Ignition Cut V23 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
+  <description>Arms the standalone Ignition Cut V23 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V21 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
 </table>
 
 <table type="2D" name="Ignition Cut - RPM Limit" category="Ignition Cut" storagetype="uint8" sizey="1" storageaddress="0x3701">
@@ -1003,7 +1003,7 @@
   <state name="Clutch - Pin 80 (SIR fd60.9)" data="01" />
   <state name="Clutch - Pin 81 (SIR fd60.8)" data="02" />
   <state name="Clutch - Pin 82 (SIR fd60.7)" data="04" />
-  <description>Arms Launch Control V20. Always acts as an asserted input and uses the same speed and throttle gates as clutch modes: arm below Arm Speed with TPS at or above Min TPS, retain the latch during rollout, and release at Max Speed or below Min TPS. After release, Always can rearm only below Arm Speed. A diagnosed vehicle-speed fault disarms Launch on all four supported variants. A stationary high-load hold can also qualify the native speed fault.</description>
+  <description>Arms Launch Control V21. Always acts as an asserted input and uses the same speed and throttle gates as clutch modes: arm below Arm Speed with TPS at or above Min TPS, retain the latch during rollout, and release at Max Speed or below Min TPS. After release, Always can rearm only below Arm Speed. A diagnosed vehicle-speed fault disarms Launch on all four supported variants. A stationary high-load hold can also qualify the native speed fault.</description>
 </table>
 
 <table type="Switch" name="LC - Cut Type" category="Launch Control" sizey="1" storageaddress="0x3711">
@@ -1130,7 +1130,7 @@
   <state name="Switch - Pin 80 (SIR fd60.9)" data="01" />
   <state name="Switch - Pin 81 (SIR fd60.8)" data="02" />
   <state name="Switch - Pin 82 (SIR fd60.7)" data="04" />
-  <description>Arms the standalone Ignition Cut V23 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
+  <description>Arms the standalone Ignition Cut V23 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V21 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
 </table>
 
 <table type="2D" name="Ignition Cut - RPM Limit" category="Ignition Cut" storagetype="uint8" sizey="1" storageaddress="0x17701">
@@ -1157,7 +1157,7 @@
   <state name="Clutch - Pin 80 (SIR fd60.9)" data="01" />
   <state name="Clutch - Pin 81 (SIR fd60.8)" data="02" />
   <state name="Clutch - Pin 82 (SIR fd60.7)" data="04" />
-  <description>Arms Launch Control V20. Always acts as an asserted input and uses the same speed and throttle gates as clutch modes: arm below Arm Speed with TPS at or above Min TPS, retain the latch during rollout, and release at Max Speed or below Min TPS. After release, Always can rearm only below Arm Speed. A diagnosed vehicle-speed fault disarms Launch on all four supported variants. A stationary high-load hold can also qualify the native speed fault.</description>
+  <description>Arms Launch Control V21. Always acts as an asserted input and uses the same speed and throttle gates as clutch modes: arm below Arm Speed with TPS at or above Min TPS, retain the latch during rollout, and release at Max Speed or below Min TPS. After release, Always can rearm only below Arm Speed. A diagnosed vehicle-speed fault disarms Launch on all four supported variants. A stationary high-load hold can also qualify the native speed fault.</description>
 </table>
 
 <table type="Switch" name="LC - Cut Type" category="Launch Control" sizey="1" storageaddress="0x17711">
@@ -2172,7 +2172,7 @@
   <state name="Switch - Pin 80 (SIR fd60.9)" data="01" />
   <state name="Switch - Pin 81 (SIR fd60.8)" data="02" />
   <state name="Switch - Pin 82 (SIR fd60.7)" data="04" />
-  <description>Arms the standalone Ignition Cut V23 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
+  <description>Arms the standalone Ignition Cut V23 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V21 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
 </table>
 
 <table type="2D" name="Ignition Cut - RPM Limit" category="Ignition Cut" storagetype="uint8" sizey="1" storageaddress="0x3701">
@@ -2199,7 +2199,7 @@
   <state name="Clutch - Pin 80 (SIR fd60.9)" data="01" />
   <state name="Clutch - Pin 81 (SIR fd60.8)" data="02" />
   <state name="Clutch - Pin 82 (SIR fd60.7)" data="04" />
-  <description>Arms Launch Control V20. Always acts as an asserted input and uses the same speed and throttle gates as clutch modes: arm below Arm Speed with TPS at or above Min TPS, retain the latch during rollout, and release at Max Speed or below Min TPS. After release, Always can rearm only below Arm Speed. A diagnosed vehicle-speed fault disarms Launch on all four supported variants. A stationary high-load hold can also qualify the native speed fault.</description>
+  <description>Arms Launch Control V21. Always acts as an asserted input and uses the same speed and throttle gates as clutch modes: arm below Arm Speed with TPS at or above Min TPS, retain the latch during rollout, and release at Max Speed or below Min TPS. After release, Always can rearm only below Arm Speed. A diagnosed vehicle-speed fault disarms Launch on all four supported variants. A stationary high-load hold can also qualify the native speed fault.</description>
 </table>
 
 <table type="Switch" name="LC - Cut Type" category="Launch Control" sizey="1" storageaddress="0x3711">
@@ -2320,7 +2320,7 @@
   <state name="Switch - Pin 80 (SIR fd60.9)" data="01" />
   <state name="Switch - Pin 81 (SIR fd60.8)" data="02" />
   <state name="Switch - Pin 82 (SIR fd60.7)" data="04" />
-  <description>Arms the standalone Ignition Cut V23 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V20 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
+  <description>Arms the standalone Ignition Cut V23 limiter at the proven six-channel P1L final-stage charge gate. Launch Control V21 owns a separate request to the same installed cut engine and does not depend on this switch.</description>
 </table>
 
 <table type="2D" name="Ignition Cut - RPM Limit" category="Ignition Cut" storagetype="uint8" sizey="1" storageaddress="0x17701">
@@ -2347,7 +2347,7 @@
   <state name="Clutch - Pin 80 (SIR fd60.9)" data="01" />
   <state name="Clutch - Pin 81 (SIR fd60.8)" data="02" />
   <state name="Clutch - Pin 82 (SIR fd60.7)" data="04" />
-  <description>Arms Launch Control V20. Always acts as an asserted input and uses the same speed and throttle gates as clutch modes: arm below Arm Speed with TPS at or above Min TPS, retain the latch during rollout, and release at Max Speed or below Min TPS. After release, Always can rearm only below Arm Speed. A diagnosed vehicle-speed fault disarms Launch on all four supported variants. A stationary high-load hold can also qualify the native speed fault.</description>
+  <description>Arms Launch Control V21. Always acts as an asserted input and uses the same speed and throttle gates as clutch modes: arm below Arm Speed with TPS at or above Min TPS, retain the latch during rollout, and release at Max Speed or below Min TPS. After release, Always can rearm only below Arm Speed. A diagnosed vehicle-speed fault disarms Launch on all four supported variants. A stationary high-load hold can also qualify the native speed fault.</description>
 </table>
 
 <table type="Switch" name="LC - Cut Type" category="Launch Control" sizey="1" storageaddress="0x17711">

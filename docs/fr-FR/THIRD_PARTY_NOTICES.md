@@ -1,6 +1,6 @@
 # Avis de tiers
 
-Ce fichier enregistre les licences, les mentions de copyright et les conditions de redistribution pour les composants utilisés par BimmerStein ECU Tool 0.1.0b21. Les noms de runtime et de licence sont conservés ici pour identifier les composants correspondants et leurs conditions. Le propriétaire de la version doit confirmer les conditions de redistribution applicables avant la publication.
+Ce fichier enregistre les licences, les mentions de copyright et les conditions de redistribution pour les composants utilisés par BimmerStein ECU Tool 0.1.0b22. Les noms de runtime et de licence sont conservés ici pour identifier les composants correspondants et leurs conditions. Le propriétaire de la version doit confirmer les conditions de redistribution applicables avant la publication.
 
 Les textes de licence exacts collectés pour l'environnement d'exécution figé sont fournis dans `THIRD_PARTY_LICENSES/`. Chaque fichier est copié à partir de l'environnement d'exécution installé ou du package, sauf si sa note d'origine indique le contraire. La version bêta publique sélectionne le chemin de licence GPLv3 PyQt5 gratuit.
 

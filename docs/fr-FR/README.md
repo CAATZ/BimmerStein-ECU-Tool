@@ -31,11 +31,11 @@ BimmerStein ECU Tool regroupe la programmation, le diagnostic, la calibration et
 
 Les fonctionnalités disponibles dépendent de la famille de calculateurs, du firmware, de la mémoire flash et du module du véhicule. Le [manuel utilisateur](../../manual/fr-FR/USER_MANUAL.md) explique les flux de travail individuels ; le [guide MS42/MS43](MS42_MS43.md) indique la couverture des révisions et les limites actuelles.
 
-### Bêta 21
+### Bêta 22
 
-**Version 0.1.0b21**
+**Version 0.1.0b22**
 
-Les paramètres permettent de choisir English, Spanish ou French. L’éditeur de fichiers BIN accepte le séparateur décimal de la langue choisie et conserve la définition XDF importée. Cette version met aussi à jour Ignition Cut pour MS41 et la configuration des MS42 et MS43. [Changements depuis la bêta 20](RELEASE_NOTES.md)
+La bêta 22 corrige l’écriture du programme MS41.1, ajoute le Launch Control V21 pour MS41.1 et améliore les lectures rapides successives. Installez cette version manuellement pour rechercher les prochaines mises à jour Windows. [Changements depuis la bêta 21](RELEASE_NOTES.md)
 
 ## Remerciements
 

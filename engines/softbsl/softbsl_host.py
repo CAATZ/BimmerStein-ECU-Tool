@@ -2430,11 +2430,13 @@ def cmd_deploy_splice(args):
     img = Path(args.image).read_bytes()
     if len(img) != DS2Interface.FULL_SIZE:
         raise SoftBSLError(f"image is {len(img)} B, expected {DS2Interface.FULL_SIZE} (256 KB)")
+    from ds2_fast_plans import PROGRAM_LOW_END, validate_program_endpoints
     block = DS2Interface._BLOCK
     ds2img = bytearray(len(img))                                  # inverse 16 KB block-swap -> DS2 order
     for blk in range(len(img) // block):
         s, t = blk * block, (blk ^ 1) * block
         ds2img[t:t + block] = img[s:s + block]
+    validate_program_endpoints(ds2img)
     _emit(f"image OK ({len(img)} B); program-region DS2 write (cal SKIPPED, tune preserved)")
     finalize = not getattr(args, "no_finalize", False)
     readback = not getattr(args, "no_readback", False)
@@ -2652,13 +2654,13 @@ def cmd_deploy_splice(args):
         _emit("-- erase program array (DS2 0x002000; ~2.7 s settle) --")
         d._erase_sector(0x002000, log_fn=log,
                         step=ds2.PROGRAM_ERASE_STEP_DELAY, settle=ds2.POST_PROGRAM_ERASE_DELAY)
-        _emit("-- write program-low (0x2000-0x5FFF) + program-high (0x20000-0x3FFFF) --")
+        _emit("-- write program-low (0x2000-0x7FFE) + program-high (0x20000-0x3FFFE) --")
         _external_progress = getattr(args, "progress_cb", None)
         pbar = (_progress_adapter(_external_progress, "bootstrap program")
                 if _external_progress else _progress_bar("program"))
-        lo_len = 0x006000 - 0x002000
+        lo_len = PROGRAM_LOW_END - 0x002000
         ptotal = lo_len + (d.FULL_SIZE - 0x020000)
-        w1, s1 = d._write_program_sectors(ds2img, 0x002000, 0x006000, log_fn=log,
+        w1, s1 = d._write_program_sectors(ds2img, 0x002000, PROGRAM_LOW_END, log_fn=log,
                                           progress_cb=pbar, prog_total=ptotal, prog_done=0)
         w2, s2 = d._write_program_sectors(ds2img, 0x020000, d.FULL_SIZE, log_fn=log,
                                           progress_cb=pbar, prog_total=ptotal, prog_done=lo_len)
@@ -3088,6 +3090,7 @@ def _read_ecu_base_fast(args, log=_emit, progress_cb=None):
 def _bootstrap_verify_ranges(patch_ids):
     """Return only patch edits that Phase 1 actually deploys via stock DS2."""
     from engines.patcher.patch_ms41 import load_patches
+    from ds2_fast_plans import PROGRAM_LOW_END
     patch_defs = load_patches()
     ranges = []
     for patch_id in patch_ids:
@@ -3095,7 +3098,7 @@ def _bootstrap_verify_ranges(patch_ids):
             file_off = int(edit["off"])
             length = len(bytes.fromhex(edit["data"]))
             cpu_off = file_off ^ DESCR
-            if ((0x02000 <= cpu_off < 0x06000) or
+            if ((0x02000 <= cpu_off < PROGRAM_LOW_END) or
                     (0x20000 <= cpu_off < 0x40000)):
                 ranges.append((cpu_off, length, patch_id))
     return ranges

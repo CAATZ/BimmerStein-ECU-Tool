@@ -130,8 +130,8 @@ def test_calibration_packets_do_not_cross_readback_pages(monkeypatch):
     client = PhaseClient(failures=0)
     writes = []
     monkeypatch.setattr(client, "_write_block", lambda address, data, **kw: writes.append((address, len(data))))
-    client.write_partial(b"\xa6" * 0x6000)
-    assert sum(count for _, count in writes) == 0x6000
+    client.write_partial(b"\xa6" * 0x5fff + b"\xff")
+    assert sum(count for _, count in writes) == 0x5fff
     assert all(address // 0x4000 == (address + count - 1) // 0x4000 for address, count in writes)
 
 

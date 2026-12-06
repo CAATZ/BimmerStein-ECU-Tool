@@ -184,6 +184,7 @@ class MS42MS43ConfigDesktop:
         self._reset_live_config_state()
         self._update_config_buttons()
         self._ms42_ms43_config_values(values)
+        self._saved_config_selection = self._config_selection()
         self.lbl_config_file.setText(f"{Path(path).name} ({identity['family']} {identity['software_id']})")
         self._log(OperatorText('Configuration loaded: {0}', Path(path).name), "ok")
 

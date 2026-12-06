@@ -50,11 +50,11 @@ Available features depend on the ECU family, firmware, flash device and vehicle
 module. The [user manual](manual/USER_MANUAL.md) explains the individual workflows;
 the [MS42/MS43 guide](docs/MS42_MS43.md) lists revision coverage and current limits.
 
-### Beta 21
+### Beta 22
 
-**Version 0.1.0b21**
+**Version 0.1.0b22**
 
-Settings now offers English, Spanish and French. The BIN editors accept regional numeric input and preserve imported XDF definitions. Beta 21 also updates MS41 Ignition Cut and the MS42/MS43 configuration workflow. [Changes since Beta 20](RELEASE_NOTES.md)
+Beta 22 corrects MS41.1 program writes, adds Launch Control V21 for MS41.1 and improves consecutive high-speed reads. Install this version manually to enable future Windows update checks. [Changes since Beta 21](RELEASE_NOTES.md)
 
 ## Acknowledgements
 

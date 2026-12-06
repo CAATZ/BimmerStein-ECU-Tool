@@ -5,7 +5,10 @@ from types import SimpleNamespace
 import pytest
 
 import ds2_native_fast_reentry as reentry
-from ds2_write_authorization import NATIVE_FAST_REENTRY_LATCH_ADDRESS
+from ds2_write_authorization import (
+    NATIVE_FAST_REENTRY_LATCH_ADDRESS,
+    NATIVE_FAST_REENTRY_TIMER_ADDRESS,
+)
 from tests.test_ds2_fast_read import ReadOnlyStockSerial
 from tests.test_transmission_conversion import manual_ms412_vehicle
 
@@ -17,7 +20,7 @@ def test_compatibility_retry_after_physical_record_refusal(
     ident = b"1406464" + bytes(35)
     normal = SimpleNamespace(identify=lambda: ident, close=lambda: None)
     refused = ReadOnlyStockSerial(refuse_selector=(status, b""))
-    accepted = ReadOnlyStockSerial(reentry_states=[{"e658": 0, "e659": 0, "e74b": 0, "e72e": 0}])
+    accepted = ReadOnlyStockSerial()
     refused.identity = accepted.identity = ident
     accepted.eeprom[0x1CA:0x1CE] = manual_record
     connections = iter([refused, accepted])
@@ -48,5 +51,7 @@ def test_compatibility_retry_after_physical_record_refusal(
     assert not reentry.reentry_required(port)
     assert check()["title"] == "Already configured for a manual transmission"
     assert not refused.is_open and not accepted.is_open
-    assert not accepted.read_hits[NATIVE_FAST_REENTRY_LATCH_ADDRESS]
+    # Refusal leaves only the initial readiness probe, with no pending session.
+    assert accepted.read_hits[NATIVE_FAST_REENTRY_LATCH_ADDRESS] == 1
+    assert not accepted.read_hits[NATIVE_FAST_REENTRY_TIMER_ADDRESS]
     assert reentry.reentry_required(port)

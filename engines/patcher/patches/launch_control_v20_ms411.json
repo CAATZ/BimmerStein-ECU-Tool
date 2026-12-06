@@ -2,7 +2,7 @@
   "id": "launch_control_v20_ms411",
   "family_id": "launch_control_v20",
   "version": "V20",
-  "status": "OFFLINE EXACT-BYTE VERIFIED - ON-CAR TEST REQUIRED",
+  "status": "DEPRECATED - detection and removal only",
   "tested": false,
   "maturity": "Experimental",
   "validation": "Needs testing",
@@ -242,5 +242,7 @@
       "ignition_cut_v21_ms411",
       "ignition_cut_v22_ms411"
     ]
-  }
+  },
+  "deprecated": true,
+  "superseded_by": "launch_control_v21_ms411"
 }

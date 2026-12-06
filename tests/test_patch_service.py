@@ -74,7 +74,7 @@ def test_current_ignition_and_launch_validation_is_software_only():
     definitions = patch_service.definitions()
     for kind in ("ignition_cut", "launch_control"):
         for suffix in ("", "_ms410", "_ms411", "_ms412"):
-            revision = "v23" if kind == "ignition_cut" else "v20"
+            revision = "v23" if kind == "ignition_cut" else ("v21" if suffix == "_ms411" else "v20")
             patch = definitions[f"{kind}_{revision}{suffix}"]
             display = patch_service._display_metadata(patch)
             assert display["maturity"] == "HIGHLY EXPERIMENTAL"
@@ -425,7 +425,7 @@ def test_ms410_vanos_v3_isolated_build_and_revert_have_valid_checksums():
 def test_ms411_exposes_current_feature_ports_and_softbsl():
     assert [patch["id"] for patch in patch_service.available_patches(ref("MS41.1"))] == [
         "amd_flash", "cal_guard", "door_magic_ms411",
-        "ignition_cut_v23_ms411", "launch_control_v20_ms411",
+        "ignition_cut_v23_ms411", "launch_control_v21_ms411",
         "softbsl_loader", "vanos_minrpm_v2_ms411",
     ]
 
@@ -485,7 +485,7 @@ def test_vanos_rejects_damaged_or_occupied_upgrade(variant, old_id, current_id, 
     "variant,ignition_id,launch_id",
     [
         ("MS41.0", "ignition_cut_v23_ms410", "launch_control_v20_ms410"),
-        ("MS41.1", "ignition_cut_v23_ms411", "launch_control_v20_ms411"),
+        ("MS41.1", "ignition_cut_v23_ms411", "launch_control_v21_ms411"),
     ],
 )
 def test_older_launch_ports_require_and_compose_with_matching_ignition_port(
@@ -585,7 +585,7 @@ def test_launch_control_requires_and_composes_with_ignition_cut_v10():
     "variant,ignition_id,launch_id",
     [
         ("MS41.0", "ignition_cut_v23_ms410", "launch_control_v20_ms410"),
-        ("MS41.1", "ignition_cut_v23_ms411", "launch_control_v20_ms411"),
+        ("MS41.1", "ignition_cut_v23_ms411", "launch_control_v21_ms411"),
         ("MS41.2", "ignition_cut_v23_ms412", "launch_control_v20_ms412"),
         ("MS41.3", "ignition_cut_v23", "launch_control_v20"),
     ],
@@ -1050,7 +1050,7 @@ def test_upgrade_checks_dependencies_on_resulting_bytes(monkeypatch):
 ])
 @pytest.mark.parametrize("with_launch", [False, True])
 def test_configured_v9_upgrade_and_current_removal_preserve_calibration(
-        variant, suffix, with_launch):
+        variant, suffix, with_launch, launch_v20_catalog):
     patches = patch_ms41.load_patches()
     old_id = "ignition_cut_v9" + suffix
     new_id = "ignition_cut_v23" + suffix

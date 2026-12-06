@@ -11,7 +11,6 @@ from ds2_fast_plans import (
     PROGRAM_CONTROL_ADDRESS,
     PROGRAM_HIGH_END,
     PROGRAM_HIGH_START,
-    PROGRAM_ERASE_TAIL_START,
     PROGRAM_LOW_END,
     PROGRAM_LOW_START,
     ROM_BLOCK_SIZE,
@@ -218,12 +217,26 @@ def test_program_only_plan_does_not_gate_on_untouched_tune_erase_tail():
     assert plan.tune == ()
 
 
-def test_full_write_refuses_non_ff_data_in_the_program_erase_tail():
-    ds2_image = bytearray(b"\xFF" * FULL_IMAGE_SIZE)
-    ds2_image[PROGRAM_ERASE_TAIL_START] = 0
-    image = ds2_image_to_file_layout(ds2_image)
-    with pytest.raises(PlanValidationError, match="program erase tail"):
+@pytest.mark.parametrize("end", [PROGRAM_LOW_END, PROGRAM_HIGH_END, TUNE_END])
+def test_factory_last_byte_is_erase_only(end):
+    data = bytearray(b"\xff" * FULL_IMAGE_SIZE)
+    data[end - 1] = 0
+    image = ds2_image_to_file_layout(data)
+    with pytest.raises(PlanValidationError, match="Stock DS2"):
         build_fast_full_write_plan(image, image)
+
+
+def test_extended_program_is_written_verified_and_removable():
+    from ds2_fast_plans import legacy_full_write_mismatches
+    stock = b"\xff" * FULL_IMAGE_SIZE
+    data = bytearray(stock)
+    data[0x6000] = data[0x7ffe] = 0
+    image = ds2_image_to_file_layout(data)
+    plan = build_fast_full_write_plan(image, stock)
+    assert plan.program[0].address == 0x4000
+    assert b"".join(r.data for r in plan.program) == data[0x4000:0x7fff]
+    assert [a for a, _, _ in legacy_full_write_mismatches(image, stock)] == [0x6000, 0x7ffe]
+    assert not build_fast_full_write_plan(stock, image).program
 
 
 def test_full_write_data_is_confined_to_proven_writable_windows():

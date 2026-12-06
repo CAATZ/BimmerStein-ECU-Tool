@@ -144,7 +144,7 @@ def full_session(peer):
 @pytest.mark.parametrize("fast", (False, True))
 @pytest.mark.parametrize("fault,partial", (("lost", False), ("late", False), ("lost", True)))
 @pytest.mark.parametrize("address,count", ((0x2000, 128), (0x20F3, 243), (0x3FFA, 6),
-                                         (0x5FFF, 1), (0x200F3, 243), (0x3FFFF, 1), (0x13FFA, 6)))
+                                         (0x5FFF, 1), (0x6000, 243), (0x7FFE, 1), (0x200F3, 243), (0x3FFFE, 1), (0x13FFA, 6)))
 def test_full_blocks_recover_without_resend(monkeypatch, fast, fault, partial, address, count):
     monkeypatch.setattr(ds2.time, "sleep", lambda _seconds: None)
     # A one-byte write cannot be partly committed; model it as not committed.
@@ -169,7 +169,7 @@ def test_full_blocks_recover_without_resend(monkeypatch, fast, fault, partial, a
     assert peer.is_open and peer.baudrate == (187500 if fast else 9600)
 
 
-@pytest.mark.parametrize("address,count", ((0x1FFF, 1), (0x6000, 1), (0x16000, 1),
+@pytest.mark.parametrize("address,count", ((0x1FFF, 1), (0x8000, 1), (0x16000, 1),
                                          (0x3FFF, 2), (0x3FFFF, 2), (0x2000, 244)))
 def test_full_readback_refuses_boot_gaps_crossings_and_oversized_blocks(address, count):
     with pytest.raises(ValueError):
@@ -178,7 +178,7 @@ def test_full_readback_refuses_boot_gaps_crossings_and_oversized_blocks(address,
 
 @pytest.mark.parametrize("fast", (False, True))
 @pytest.mark.parametrize("fault", ("lost", "late"))
-@pytest.mark.parametrize("address,count", ((0x1370E, 243), (0x13FFA, 6), (0x15FFF, 1)))
+@pytest.mark.parametrize("address,count", ((0x1370E, 243), (0x13FFA, 6), (0x15FFE, 1)))
 @pytest.mark.parametrize("fragment", (1, 62, 4096))
 def test_committed_block_continues_without_resend(monkeypatch, fast, fault, address, count, fragment):
     monkeypatch.setattr(ds2.time, "sleep", lambda _seconds: None)
@@ -249,7 +249,7 @@ def test_full_partial_session_still_requires_finalization(tmp_path, finalizer_fa
     from tests.test_ds2_fast_partial_write import _authorization_session
     from ds2_fast_contracts import ContractViolation
     session, serial, journal = _authorization_session(tmp_path)
-    session.target_tune = bytes(index % 251 for index in range(0x6000))
+    session.target_tune = bytes(index % 251 for index in range(0x5fff)) + b"\xff"
     serial.missing_flash_response_at = 4
     original = serial._handle_flash
     def flash(args):

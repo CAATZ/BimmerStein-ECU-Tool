@@ -16,8 +16,8 @@ CASES = (
     ),
     (
         "MS41.1",
-        ["ignition_cut_v23_ms411", "launch_control_v20_ms411", "vanos_minrpm_v2_ms411"],
-        {"ignition_cut_v23_ms411": 6, "launch_control_v20_ms411": 15,
+        ["ignition_cut_v23_ms411", "launch_control_v21_ms411", "vanos_minrpm_v2_ms411"],
+        {"ignition_cut_v23_ms411": 6, "launch_control_v21_ms411": 15,
          "vanos_minrpm_v2_ms411": 1},
     ),
     (
@@ -47,6 +47,7 @@ EXPECTED_PARAMETER_IDS["ignition_cut_v23"] = EXPECTED_PARAMETER_IDS["ignition_cu
 EXPECTED_PARAMETER_IDS["launch_control_v20"] = EXPECTED_PARAMETER_IDS["launch_control_v12"] | {
     "LC_RETARD_RANGE", "LC_CUT_IGN_ANGLE",
 }
+EXPECTED_PARAMETER_IDS["launch_control_v21"] = EXPECTED_PARAMETER_IDS["launch_control_v20"]
 
 
 @pytest.mark.parametrize("checksum_ok", [True, False])
@@ -253,7 +254,7 @@ def test_ms410_throttle_angle_schema_preserves_every_raw_value():
     assert patch_service._encode_parameter(spec, "119.5") == 255
     for suffix in ("_ms411", "_ms412", ""):
         other = next(spec for spec in patch_service._parameter_specs(
-            patch_service.definitions()["launch_control_v20" + suffix]) if spec["id"] == "LC_MINTPS")
+            patch_service.definitions()["launch_control_v21_ms411" if suffix == "_ms411" else "launch_control_v20" + suffix]) if spec["id"] == "LC_MINTPS")
         assert (other["units"], other["step"], other["maximum"]) == ("%", "0.47", "119.85")
 
 

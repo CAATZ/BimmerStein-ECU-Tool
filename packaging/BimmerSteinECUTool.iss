@@ -1,14 +1,14 @@
 #ifndef AppVersion
-  #define AppVersion "0.1.0b21"
+  #define AppVersion "0.1.0b22"
 #endif
 #ifndef AppDisplayVersion
-  #define AppDisplayVersion "0.1.0 Beta 21"
+  #define AppDisplayVersion "0.1.0 Beta 22"
 #endif
 #ifndef AppNumericVersion
-  #define AppNumericVersion "0.1.0.21"
+  #define AppNumericVersion "0.1.0.22"
 #endif
 #ifndef SourceDir
-  #define SourceDir "..\release\BimmerStein-ECU-Tool-0.1.0b21-Windows-x64"
+  #define SourceDir "..\release\BimmerStein-ECU-Tool-0.1.0b22-Windows-x64"
 #endif
 #ifndef OutputDir
   #define OutputDir "..\release"
@@ -56,7 +56,8 @@ ShowLanguageDialog=yes
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
-CloseApplications=yes
+AppMutex=Global\BimmerSteinECUToolRunning
+CloseApplications=no
 RestartApplications=no
 SetupLogging=yes
 
@@ -98,3 +99,29 @@ Type: filesandordirs; Name: "{app}\plugins\__pycache__"
 
 [Run]
 Filename: "{app}\BimmerStein ECU Tool.exe"; Description: "{cm:LaunchTool,{#SetupAppName}}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+var
+  InstallGuard: THandle;
+
+function CreateMutexW(Attributes: Integer; InitialOwner: Boolean; Name: string): THandle;
+  external 'CreateMutexW@kernel32.dll stdcall';
+function CloseHandle(Handle: THandle): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  if InstallGuard = 0 then
+    InstallGuard := CreateMutexW(0, False, 'Global\BimmerSteinECUToolInstalling');
+  if (InstallGuard = 0) or CheckForMutexes('Global\BimmerSteinECUToolRunning') then
+    Result := 'Close BimmerStein ECU Tool before installing.';
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if (CurStep = ssPostInstall) and (InstallGuard <> 0) then begin
+    CloseHandle(InstallGuard);
+    InstallGuard := 0;
+  end;
+end;

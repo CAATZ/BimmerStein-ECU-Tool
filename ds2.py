@@ -46,6 +46,11 @@ from dataclasses import dataclass
 from contextlib import contextmanager
 from enum import IntEnum
 
+from ds2_fast_plans import (
+    PROGRAM_LOW_START, PROGRAM_LOW_END, PROGRAM_HIGH_START, PROGRAM_HIGH_END,
+    TUNE_START, TUNE_END, file_image_to_ds2_layout, PROGRAM_VERIFY_RANGES, validate_program_endpoints,
+    validate_tune_endpoint,
+)
 from ds2_fast_contracts import (
     MAX_FLASH_DATA, FastDS2Error, FastOperation, FlashRequest,
     program_readback_window, validate_flash_exchange,
@@ -1562,7 +1567,7 @@ class DS2Interface:
             if log_fn:
                 send_to_sink(log_fn, message, level)
 
-        ranges = ((0x2000, 0x6000), (0x20000, 0x40000))
+        ranges = PROGRAM_VERIFY_RANGES
         verify_total = sum(hi - lo for lo, hi in ranges)
         verify_done = 0
         compared = mismatches = 0
@@ -1625,6 +1630,14 @@ class DS2Interface:
         expected = self.FULL_SIZE if operation == "full" else self.PARTIAL_SIZE
         if len(data) != expected:
             raise ValueError(f"{operation} write expects {expected} bytes, got {len(data)}")
+        if operation == "full":
+            image = file_image_to_ds2_layout(data)
+            validate_program_endpoints(image)
+            validate_tune_endpoint(image[TUNE_START:TUNE_END])
+            if image[TUNE_END:self._TUNE_DS2_END + 1].strip(b"\xff"):
+                raise ValueError("Stock DS2 cannot restore non-FF bytes beyond the calibration window")
+        else:
+            validate_tune_endpoint(data)
         previous = self.write_recovery
         if previous and previous.destructive_started and not previous.completed:
             raise LegacyWriteRecoveryRequired(previous)
@@ -1677,12 +1690,11 @@ class DS2Interface:
             raise error
 
     def _run_legacy_phases(self, recovery, progress_cb=None, log_fn=None, boundary_cb=None):
-        from ds2_fast_plans import file_image_to_ds2_layout
-
         full = recovery.operation == "full"
         image = file_image_to_ds2_layout(recovery.target) if full else None
         tune = image[self._TUNE_DS2_START:self._TUNE_DS2_END + 1] if full else recovery.target
-        program_bytes = 0x4000 + 0x20000 if full else 0
+        low_size = PROGRAM_LOW_END - PROGRAM_LOW_START
+        program_bytes = low_size + PROGRAM_HIGH_END - PROGRAM_HIGH_START if full else 0
         total = program_bytes + len(tune)
 
         def before_erase():
@@ -1701,11 +1713,11 @@ class DS2Interface:
                     if phase == "program":
                         self._erase_sector(0x2000, log_fn=log_fn, step=PROGRAM_ERASE_STEP_DELAY,
                                            settle=POST_PROGRAM_ERASE_DELAY, boundary_cb=before_erase)
-                        self._write_program_sectors(image, 0x2000, 0x6000, log_fn=log_fn,
+                        self._write_program_sectors(image, PROGRAM_LOW_START, PROGRAM_LOW_END, log_fn=log_fn,
                                                     progress_cb=progress_cb, prog_total=total)
-                        self._write_program_sectors(image, 0x20000, self.FULL_SIZE, log_fn=log_fn,
+                        self._write_program_sectors(image, PROGRAM_HIGH_START, PROGRAM_HIGH_END, log_fn=log_fn,
                                                     progress_cb=progress_cb, prog_total=total,
-                                                    prog_done=0x4000)
+                                                    prog_done=low_size)
                     else:
                         self._erase_sector(self.PARTIAL_DS2_ADDR, log_fn=log_fn,
                                            boundary_cb=before_erase)

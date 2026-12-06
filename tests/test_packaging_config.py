@@ -19,6 +19,17 @@ def _documented_beta_version():
     return match.group(1)
 
 
+@pytest.mark.parametrize("document", [
+    "README.md", "CHANGELOG.md", "manual/USER_MANUAL.md",
+    "docs/es-MX/README.md", "docs/es-MX/RELEASE_NOTES.md", "manual/es-MX/USER_MANUAL.md",
+    "docs/fr-FR/README.md", "docs/fr-FR/RELEASE_NOTES.md", "manual/fr-FR/USER_MANUAL.md",
+])
+def test_release_documents_identify_current_beta_first(document):
+    text = (ROOT / document).read_text(encoding="utf-8")
+    first_version = re.search(r"\b\d+\.\d+\.\d+b\d+\b", text)
+    assert first_version and first_version.group() == _documented_beta_version(), document
+
+
 def test_default_windows_build_uses_the_supported_compiler():
     text = (ROOT / "build_windows.ps1").read_text(encoding="utf-8")
     assert 'build_windows_nuitka.ps1" @args' in text

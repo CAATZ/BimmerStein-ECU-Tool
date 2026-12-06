@@ -37,6 +37,8 @@ from gui_controls import (
     ConfigComboBox, ConfigValueCombo, ConfigSpinBox, ElidedLabel as _ElidedLabel, fit_window_to_screen, scroll_editor_wheel,
 )
 import gui_language as ui_language
+import app_updates
+import gui_updates
 from gui_image_output import EditedImageOutputMixin, SavedImageActions, timestamped_bin_name, write_bin
 
 from ms41 import (
@@ -1478,6 +1480,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         self.btn_transfer_settings.setFlat(True)
         self.btn_transfer_settings.setStyleSheet(self.btn_about.styleSheet())
         self.btn_transfer_settings.clicked.connect(self._show_transfer_settings)
+        build = app_updates.load_build(install_root()) if getattr(sys, "frozen", False) else None
+        self._updates = gui_updates.Updates(self, build) if build else None
         self._update_high_speed_mode()
         status_row = QHBoxLayout()
         status_row.setContentsMargins(0, 0, 0, 0)
@@ -1551,6 +1555,20 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
         language.setCurrentIndex(language.findData(self._requested_language or ui_language.language()))
         language_layout.addWidget(language)
         layout.addWidget(language_group)
+        if self._updates:
+            update_button = ui_language.caption(QPushButton("Software updates"))
+            layout.addWidget(update_button)
+
+            def show_updates():
+                def draft():
+                    return (language.currentData() != initial_language
+                            or compatibility.isChecked() != initial_rate)
+                updates = gui_updates.UpdateDialog(dialog, self._updates, draft)
+                updates.exec_()
+                updates.deleteLater()
+                update_button.setFocus()
+
+            update_button.clicked.connect(show_updates)
         group = ui_language.caption(QGroupBox("High-speed transfer rate"), "title")
         choices = QVBoxLayout(group)
         choices.setSpacing(10)
@@ -1583,18 +1601,37 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             layout.addWidget(locked)
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         initial_language = language.currentData()
+        initial_rate = compatibility.isChecked()
         save = buttons.button(QDialogButtonBox.Save)
         save.setEnabled(editable)
         language.currentIndexChanged.connect(
             lambda _: save.setEnabled(editable or language.currentData() != initial_language))
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
-        fit_window_to_screen(dialog, 520, max(layout.sizeHint().height(), layout.totalHeightForWidth(520)))
+        if self._updates:
+            body = QWidget()
+            body.setLayout(layout)
+            scroll = QScrollArea()
+            scroll.setFrameShape(QScrollArea.NoFrame)
+            scroll.setWidgetResizable(True)
+            scroll.setWidget(body)
+            outer = QVBoxLayout(dialog)
+            outer.addWidget(scroll)
+            outer.addWidget(buttons)
+            fit_window_to_screen(dialog, 540, max(layout.sizeHint().height(),
+                                                layout.totalHeightForWidth(490))+buttons.sizeHint().height()+48)
+        else:
+            layout.addWidget(buttons)
+            fit_window_to_screen(dialog, 520, max(layout.sizeHint().height(), layout.totalHeightForWidth(520)))
         if dialog.exec_() == QDialog.Accepted:
             if editable:
                 self._save_transfer_rate(compatibility.isChecked())
             self._request_language(language.currentData())
+        elif self._updates and self._updates.handoff:
+            if gui_updates.blocked(self) or not self.close():
+                self._updates.handoff = None
+            else:
+                QCoreApplication.quit()
 
     def _request_language(self, tag):
         if tag not in ui_language.LANGUAGES:
@@ -6599,9 +6636,15 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                          OperatorText("{0}  ({1}, {2})", os.path.basename(path), profile_label, kind))
         self.lbl_config_file.setStyleSheet("color:#7ec8e3; font-style:normal;")
         self._update_config_buttons()
+        self._saved_config_selection = self._config_selection()
         self._log(
             OperatorText('Config loaded: {0} ({1}, {2})', os.path.basename(path), profile_label, kind), "ok")
         return True
+
+    def _config_selection(self):
+        combos = (self._ms42_ms43_config_combos if self._ms42_ms43_config_file_identity
+                  else self._config_combos)
+        return {name: box.currentData() for name, box in combos.items()}
 
     def _config_source_loaded(self, path):
         self._config_saved_actions.clear()
@@ -7076,6 +7119,7 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
                                           destination=destination.relative_to(library))
                 return
             write_bin(path, image)
+            self._saved_config_selection = self._config_selection()
             self._config_saved_actions.show_file(
                 path, image, lambda data, filename: self._review_config_image(
                     data, filename, family, original, temporary=False))
@@ -7116,6 +7160,8 @@ class MS41FlashGUI(EditedImageOutputMixin, MS42MS43Desktop, QMainWindow):
             folder = "/".join(destination.parts[:-1])
             entry = self._backup_mgr.add_data(data, name, folder=folder, source="ECU Config", **metadata)
             self._on_backup_refresh()
+        if self._config_data is not None:
+            self._saved_config_selection = self._config_selection()
         self._config_saved_actions.show_saved(
             entry, data, lambda image, filename: self._review_config_image(
                 image, filename, family, original, temporary=False))
@@ -15929,6 +15975,11 @@ def run_gui() -> int:
     app = QApplication(sys.argv)
     configure_application(app)
     ui_language.load_preference()
+    guard = app_updates.RunningGuard() if getattr(sys, "frozen", False) and os.name == "nt" else None
+    if guard and guard.installing():
+        QMessageBox.warning(None, ui_language.tr("Software updates"),
+                            ui_language.tr("Wait for the installer to finish."))
+        return 1
     install_exception_handler()
     try:
         window = MS41FlashGUI()
@@ -15936,7 +15987,23 @@ def run_gui() -> int:
         QMessageBox.critical(None, ui_language.tr("Backup Catalogue Error"), ui_language.operator_message(error))
         return 1
     window.show_fitted()
-    return app.exec_()
+    result = app.exec_()
+    service = window._updates
+    if service:
+        service.cancel.set()
+    if guard:
+        guard.close()
+    if service and service.handoff:
+        path, package = service.handoff
+        try:
+            app_updates.launch(path, package, service.build, install_root())
+            service.settings.setValue(service.prefix+"pending", package.release)
+            service.settings.sync()
+        except (OSError, ValueError):
+            QMessageBox.warning(None, ui_language.tr("Software updates"),
+                                ui_language.tr("The installer could not start. Reopen the app and check again."))
+            return 1
+    return result
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 """Validated transport and session primitives for native-fast tune writes.
 
 The transport allowlist is partial-only: command 0x07 can erase only the tune
-sector, program only 0x10000..0x15FFF with operation 0x00, and poll only the
+sector, program only 0x10000..0x15FFE with operation 0x00, and poll only the
     validated final address 0x1D07. Operation 0x02 and the program-sector erase
 address are structurally unreachable.
 """
@@ -396,9 +396,9 @@ class NativeFastPartialWriteTransport:
             return
         if operation == int(FlashOperation.PARTIAL_PROGRAM):
             end = request.address + request.count
-            if not TUNE_START <= request.address < end <= TUNE_END:
+            if not TUNE_START <= request.address < end < TUNE_END:
                 raise UnsafePartialWriteCommand(
-                    "partial program data must stay inside DS2 0x10000..0x15FFF"
+                    "partial program data must stay inside DS2 0x10000..0x15FFE"
                 )
             if request.address // ROM_BLOCK_SIZE != (end - 1) // ROM_BLOCK_SIZE:
                 raise UnsafePartialWriteCommand(
