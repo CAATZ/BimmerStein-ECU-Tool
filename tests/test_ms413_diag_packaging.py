@@ -1,15 +1,40 @@
-"""Recorder compatibility contract for current ignition-cut and launch-control revisions."""
+"""Recorder compatibility contract."""
 
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch as mock_patch
 
 import ms413_diag
 from engines.patcher import patch_ms41
 
 
 class CurrentRecorderCompatibilityTest(unittest.TestCase):
+    def test_v33_timing_builds_have_distinct_fingerprints_and_matched_launch(self):
+        patches = patch_ms41.load_patches()
+        for ignition in ("ignition_cut_v33_r1", "ignition_cut_v33"):
+            for launch in (None, "launch_control_v30_r1", "launch_control_v30"):
+                with self.subTest(ignition=ignition, launch=launch):
+                    image = bytearray(b"\xff" * 0x40000)
+                    for pid, field in ((launch or "launch_control_v30", "data" if launch else "expect"),
+                                       (ignition, "data")):
+                        patch = patches[pid]
+                        for edit in (*patch["edits"], *patch.get("match_anchors", ())):
+                            data = bytes.fromhex(edit[field])
+                            image[edit["off"]:edit["off"] + len(data)] = data
+
+                    class ImageDS2:
+                        def read_mem(self, address, length):
+                            return bytes(image[(address + index) ^ 0x4000] for index in range(length))
+
+                    probes = ms413_diag._patch_probe_snapshot(ImageDS2())
+                    self.assertEqual(ms413_diag._runtime_revision(probes), "V33")
+                    self.assertEqual(ms413_diag._ignition_fingerprint(probes, "V33", None),
+                                     ms413_diag._edits_sha256(patches[ignition]))
+                    self.assertEqual(ms413_diag._standalone_cut(probes, "V33"), launch is None)
+                    mixed = bool(launch and ignition not in patches[launch]["requires"])
+                    self.assertEqual(bool(ms413_diag._required_probe_failures(probes)), mixed)
+
     def test_recorder_requires_revision_aware_catalog(self):
-        with patch.object(ms413_diag, "_HAS_V21_HOOK_CHECKS", False):
+        with mock_patch.object(ms413_diag, "_HAS_V21_HOOK_CHECKS", False):
             with self.assertRaisesRegex(RuntimeError, "updated V21 patch catalog"):
                 ms413_diag._patch_probe_snapshot(None)
 
@@ -76,13 +101,26 @@ class CurrentRecorderCompatibilityTest(unittest.TestCase):
         ignitions = [patch for patch in patches.values()
                      if patch["id"].startswith("ignition_cut_") and patch.get("target") == "MS41.3"
                      and not patch.get("deprecated")]
-        self.assertEqual({"ignition_cut_v23"}, {patch["id"] for patch in ignitions})
+        self.assertEqual({"ignition_cut_v33"}, {patch["id"] for patch in ignitions})
+        self.assertEqual("launch_control_v30", launch["id"])
         supported = {pid for default in launch["requires"]
                      for pid in patch_ms41.installable_requirements(launch, default, patches)}
         for ignition in ignitions:
             with self.subTest(ignition=ignition["id"]):
                 self.assertIn(ignition["id"], supported)
                 self.check_recorded_pair(ignition, launch)
+        self.check_recorded_pair(patches["ignition_cut_v32"], patches["launch_control_v29"])
+        self.check_recorded_pair(patches["ignition_cut_v31"], patches["launch_control_v28"])
+        self.check_recorded_pair(patches["ignition_cut_v30"], patches["launch_control_v27"])
+        self.check_recorded_pair(patches["ignition_cut_v29"], patches["launch_control_v26"])
+        self.check_recorded_pair(patches["ignition_cut_v28"], patches["launch_control_v25"])
+        self.check_recorded_pair(patches["ignition_cut_v27"], patches["launch_control_v25"])
+        self.check_recorded_pair(patches["ignition_cut_v27"], patches["launch_control_v24"])
+        self.check_recorded_pair(patches["ignition_cut_v26"], patches["launch_control_v23"])
+        self.check_recorded_pair(patches["ignition_cut_v25"], patches["launch_control_v22"])
+        launch = patches["launch_control_v20"]
+        self.check_recorded_pair(patches["ignition_cut_v24"], launch)
+        self.check_recorded_pair(patches["ignition_cut_v23"], launch)
         self.check_recorded_pair(patches["ignition_cut_v22"], launch)
 
     def check_recorded_pair(self, ignition, launch):

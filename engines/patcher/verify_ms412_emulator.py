@@ -20,7 +20,8 @@ _GROUP_NAMES = (
     "cal-guard", "loader-doors", "intel-flash", "amd-flash", "top-ds2",
     "st9030-proxy",
     "features-ms410", "features-ms411", "features-ms412", "features-ms413",
-    "launch-retard", "limiter-v20", "limiter-v21", "limiter-v22", "limiter-v23",
+    "launch-retard", "limiter-v20", "limiter-v21", "limiter-v22", "limiter-v23", "limiter-v25", "limiter-v26",
+    "limiter-v27", "limiter-v30", "limiter-v31", "limiter-v32", "limiter-v33",
 )
 
 
@@ -230,7 +231,7 @@ def _build_from(stock_path, ids, *, marker="B"):
     stock = stock_path.read_bytes()
     # Historical groups deliberately compare these exact retired implementations.
     historical = any(pid.startswith(("ignition_cut_v19", "launch_control_v19", "ignition_cut_v20",
-                                    "ignition_cut_v21", "ignition_cut_v22")) for pid in ids)
+                                    "ignition_cut_v21", "ignition_cut_v22", "ignition_cut_v23", "ignition_cut_v24")) for pid in ids)
     image, _log = patch_ms41.build(stock, ids, marker=marker, allow_deprecated=historical)
     status = checksum.checksum_status(image)
     assert status["boot"] and status["program"] and status["cal"], status
@@ -568,9 +569,9 @@ def _run(emu, start, *, stop_at=(), breakpoints=(), **kwargs):
         **kwargs)
 
 
-def _call_native(emu, entry, *, max_steps=10000):
+def _call_native(emu, entry, *, max_steps=10000, r0=0xFA16):
     """Call one stock function through RETS with its full far-return frame."""
-    emu.reg.r[0] = 0xFA16
+    emu.reg.r[0] = r0
     emu.reg.sp = 0xFBFC
     emu.reg.dpp[:] = [4, 5, 0, 3]
     emu.mem.write_word_direct(0xFBFC, 0xE000)
@@ -583,7 +584,7 @@ def _call_native(emu, entry, *, max_steps=10000):
         res.final_pc == 0xE000
         and res.exit_reason == "stop_at"
         and emu.reg.sp == 0xFC00
-        and emu.reg.r[0] == 0xFA16
+        and emu.reg.r[0] == r0
         and (emu.reg.cp, tuple(emu.reg.dpp)) == architectural
     ), (hex(entry), res)
     return res
@@ -1018,6 +1019,7 @@ def _verify_joined_softbsl_agent_case(firmware_case, chip_case):
     assert _code_bytes(emu, commit_call, len(commit_spin)) == commit_spin
 
     emu.cpu.csp = 2
+    emu.reg.r[0] = 0xFA46  # stock foreground software stack for the marker commit
     emu.write_byte(0xE653, 0x2A)
     reset_count = emu.reset_count
     door_trace = set()
@@ -1232,11 +1234,11 @@ _ST9030_TELEMETRY_SLOTS = 15
 def _st9030_target_image():
     """Bind the captured image, then execute its current loader/guard upgrade."""
     historical = dict(PATCHES)
-    historical["door_magic"] = dict(
-        historical["door_magic"], requires=["softbsl_loader_v11"])
+    historical["door_magic_v2"] = dict(
+        historical["door_magic_v2"], requires=["softbsl_loader_v11"])
     captured, _log = patch_ms41.build(
         STOCK_413_PATH.read_bytes(),
-        ("amd_flash_v3", "softbsl_loader_v11", "door_magic", "cal_guard_v5",
+        ("amd_flash_v3", "softbsl_loader_v11", "door_magic_v2", "cal_guard_v5",
          "alphan_failsafe_v3"),
         patches=historical, marker="B", allow_deprecated=True)
     # This captured fixture predates firmware-directed checksum bounds. Restore
@@ -2645,10 +2647,10 @@ def _native_fuel_step(emu, context, rpm):
     return state, selected
 
 
-def verify_launch_v19_interlocks(case_image):
+def verify_launch_v19_interlocks(case_image, *, charge=None):
     values = {**A_THRESHOLDS, "LC_SW": 1, "LC_CUTTYPE": 1, "LC_MAXRPM": 125}
 
-    def step(emu, ctx, rpm, speed=0):
+    def step(emu, ctx, rpm, speed=0, *, spark_mode=True):
         variant, _, rpm_address, *_ = ctx
         _, _, speed_entry, delta, speed_address, *_ = _NATIVE_FUEL_LAYOUTS[variant]
         divisor = emu.read({"1429861": 0xE2, "1437806": 0x17C,
@@ -2657,7 +2659,12 @@ def verify_launch_v19_interlocks(case_image):
         emu.write_byte(rpm_address, rpm)
         _call_native(emu, speed_entry)
         assert emu.read_byte(speed_address) == speed
-        return _native_fuel_step(emu, ctx, rpm)[0]
+        state = _native_fuel_step(emu, ctx, rpm)[0]
+        if charge is not None:
+            # Modern ignition requests are published by the real CC6 interrupt.
+            expected = spark_mode and bool(emu.read_byte(_LAUNCH_LATCH_BY_VARIANT[variant]) & 0x40)
+            assert charge(emu, rpm) == expected, (variant, rpm, state)
+        return state
 
     for polarity, pressed, wanted in (
             (0, True, True), (1, False, True), (2, False, False), (255, True, False)):
@@ -2692,7 +2699,7 @@ def verify_launch_v19_interlocks(case_image):
             "LC_SW": 0, "LC_CUTTYPE": 0, "LC_MAXRPM": soft, "LC_HARDRPM": 128,
             "LC_FUEL_HYST_A": a, "LC_FUEL_HYST_B": b}, stock_a=stock_a, stock_b=stock_b)
         for _ in range(8):
-            state = step(emu, ctx, 130)
+            state = step(emu, ctx, 130, spark_mode=False)
         assert bool(emu.read_byte(_LAUNCH_LATCH_BY_VARIANT[ctx[0]]) & 0x40) == armed
         assert (state[0], state[1]) == ((6, True) if armed else (0, False))
         for _ in range(6 * 256):  # Six stages, each with its native byte delay.
@@ -2702,7 +2709,7 @@ def verify_launch_v19_interlocks(case_image):
         assert (state[0], state[1]) == (0, False), (ctx[0], a, b, state)
 
 
-def verify_launch_native_fuel_recovery(case_image=_case_image, layout=None):
+def verify_launch_native_fuel_recovery(case_image=_case_image, layout=None, *, charge=None):
     """Compare fuel staging against original native code, including crossed S/H.
 
     Each controller receives matched effective S/H and recovery values. Stock
@@ -2746,7 +2753,7 @@ def verify_launch_native_fuel_recovery(case_image=_case_image, layout=None):
             assert actual == expected, (context[0], name, rpm, actual, expected)
             assert selected == native_selected, (context[0], name, rpm, selected, native_selected)
             assert bool(emu.read_byte(_CUT_STATE_ADDR) & 8) == priority, (context[0], name, rpm)
-    verify_launch_v19_interlocks(case_image)
+    verify_launch_v19_interlocks(case_image, charge=charge)
 
 
 def verify_launch_hysteresis_priority(case_image=_case_image, layout=None):
@@ -2803,7 +2810,7 @@ def verify_launch_hysteresis_priority(case_image=_case_image, layout=None):
         assert selected == {"A": 1, "B": 0}, (ctx[0], fault, selected)
 
 
-def verify_launch_hysteresis_abi(case_image=_case_image, layout=None):
+def verify_launch_hysteresis_abi(case_image=_case_image, layout=None, *, charge=None):
     """Match displaced native MOVBZ, including PSW and all unaffected GPRs."""
     for marker, armed, mode, a, b in (
         (0xA0, True, 0, 6, 2), (0xA0, True, 0, 0, 0),
@@ -2841,14 +2848,21 @@ def verify_launch_hysteresis_abi(case_image=_case_image, layout=None):
                 assert results[0] == results[1], (context[0], marker, armed, mode, a, b, index, flags, results)
 
     image = case_image({"CUTSW": 255, "LC_SW": 255})
-    for hook in (layout["ignition_hooks"] if layout else IGNITION_HOOKS):
-        if layout:
-            cut, stock, hygiene = _run_older_ignition(
-                layout, image, rpm=200, hook=hook, state_in=0xA8)
-        else:
-            cut, stock, hygiene = _run_ignition(
-                image, rpm=200, hook=hook, state=0xA8)
-        assert not cut and stock and hygiene, ("priority-only ignition", hook)
+    if charge is not None:
+        for phase in (0, 1):
+            emu, _ = _native_fuel_fixture(lambda _: image, {})
+            emu.write_byte(_CUT_STATE_ADDR, 0xA8)
+            assert not charge(emu, 200, phase)
+            assert not emu.read_byte(_CUT_STATE_ADDR) & 7
+    else:
+        for hook in (layout["ignition_hooks"] if layout else IGNITION_HOOKS):
+            if layout:
+                cut, stock, hygiene = _run_older_ignition(
+                    layout, image, rpm=200, hook=hook, state_in=0xA8)
+            else:
+                cut, stock, hygiene = _run_ignition(
+                    image, rpm=200, hook=hook, state=0xA8)
+            assert not cut and stock and hygiene, ("priority-only ignition", hook)
 
     # Invoke the selector directly: older Cave A intentionally initializes an
     # invalid marker before normal dispatch, so it is not this negative fixture.
@@ -3023,7 +3037,7 @@ def _service_foreground_watchdog(emu, variant):
     )
 
 
-def _verify_cc6_interrupt_entry(emu, variant):
+def _verify_cc6_interrupt_entry(emu, variant, *, repeat_site=None):
     """Enter the real CC6 vector and witness its selected coil transaction and RETI."""
     service = _WATCHDOG_LAYOUTS[variant][4]
     emu.reg.sp = 0xFC00
@@ -3053,7 +3067,11 @@ def _verify_cc6_interrupt_entry(emu, variant):
     vector = code(0x2158, 4)
     entry = vector[1] << 16 | int.from_bytes(vector[2:], "little")
     assert vector[0] == 0xFA and entry in visited
-    if entry == original - 0x28:
+    if repeat_site is not None:
+        # Directed repeat transaction. Require its own CALLS and exclude the primary.
+        executed = (entry == original - 0x28 and original not in visited
+                    and visited.count(repeat_site) == 1 and code(repeat_site, 4) == code(original, 4))
+    elif entry == original - 0x28:
         executed = original in visited
     else:
         from . import v21_cc6, v20_launch
@@ -3254,14 +3272,14 @@ def _code_bytes(emu, address, length):
     )
 
 
-def _native_ds2(emu, dispatcher, tx_arm, command, index):
+def _native_ds2(emu, dispatcher, tx_arm, command, index, *, r0=0xFA16):
     """Run native command handlers and TX PEC after the decoded RX fields."""
     emu.asc0.tx.clear()
     emu.write_byte(0xE653, command)
     emu.write_byte(0xE422, command)
     emu.write_byte(0xE423, index)
-    _call_native(emu, dispatcher, max_steps=100000)
-    _call_native(emu, tx_arm, max_steps=100000)
+    _call_native(emu, dispatcher, max_steps=100000, r0=r0)
+    _call_native(emu, tx_arm, max_steps=100000, r0=r0)
     transfers = 0
     while emu.read(0xFEC4) & 0xFF:
         emu.interrupts.request("ASC0_TX")
@@ -5107,11 +5125,9 @@ ADMISSION_REGISTRY = {
     "door_magic": "loader-doors",
     "door_magic_ms410": "loader-doors",
     "door_magic_ms411": "loader-doors",
-    **{"ignition_cut_v23" + suffix: "limiter-v23" for suffix in ("", "_ms410", "_ms411", "_ms412")},
-    "launch_control_v20": "limiter-v21",
-    "launch_control_v20_ms410": "limiter-v21",
-    "launch_control_v21_ms411": "limiter-v23",
-    "launch_control_v20_ms412": "limiter-v21",
+    **{feature + suffix: "limiter-v33"
+       for feature in ("ignition_cut_v33", "launch_control_v30")
+       for suffix in ("", "_ms410", "_ms411", "_ms412")},
     "softbsl_loader": "loader-doors",
     "vanos_minrpm_v2_ms411": "features-ms411",
     "vanos_minrpm_v3_ms410": "features-ms410",
@@ -5148,6 +5164,9 @@ def _admission_fingerprint():
         ROOT / "checksum.py",
         ROOT / "engines" / "patcher" / "patch_ms41.py",
         ROOT / "engines" / "patcher" / "cal_guard_exact.py",
+        ROOT / "engines" / "patcher" / "door_magic_v3.py",
+        ROOT / "engines" / "patcher" / "door_magic_v4.py",
+        ROOT / "engines" / "patcher" / "verify_ms413_door_persistence.py",
         ROOT / "engines" / "patcher" / "top_ds2_guard.asm",
         ROOT / "engines" / "patcher" / "top_ds2_guard.hex",
         ROOT / "engines" / "softbsl" / "softbsl_host.py",
@@ -5167,6 +5186,28 @@ def _admission_fingerprint():
         ROOT / "engines" / "patcher" / "verify_launch_v20.py",
         ROOT / "engines" / "patcher" / "verify_v21_timing.py",
         ROOT / "engines" / "patcher" / "verify_v23_battery.py",
+        ROOT / "engines" / "patcher" / "build_v25.py",
+        ROOT / "engines" / "patcher" / "verify_limiter_v25.py",
+        ROOT / "engines" / "patcher" / "build_v26.py",
+        ROOT / "engines" / "patcher" / "verify_limiter_v26.py",
+        ROOT / "engines" / "patcher" / "build_v27.py",
+        ROOT / "engines" / "patcher" / "build_v28.py",
+        ROOT / "engines" / "patcher" / "build_v29.py",
+        ROOT / "engines" / "patcher" / "build_v30.py",
+        ROOT / "engines" / "patcher" / "build_v31.py",
+        ROOT / "engines" / "patcher" / "verify_limiter_v31.py",
+        ROOT / "engines" / "patcher" / "build_v32.py",
+        ROOT / "engines" / "patcher" / "build_v33.py",
+        ROOT / "engines" / "patcher" / "v33_coolant.py",
+        ROOT / "engines" / "patcher" / "verify_limiter_v33.py",
+        ROOT / "engines" / "patcher" / "verify_v33_timing.py",
+        ROOT / "engines" / "patcher" / "verify_coolant_consumers.py",
+        ROOT / "engines" / "patcher" / "verify_limiter_v32.py",
+        ROOT / "engines" / "patcher" / "verify_limiter_v29.py",
+        ROOT / "engines" / "patcher" / "verify_limiter_v28.py",
+        ROOT / "engines" / "patcher" / "build_launch_v25.py",
+        ROOT / "engines" / "patcher" / "verify_launch_v25.py",
+        ROOT / "engines" / "patcher" / "verify_limiter_v27.py",
     ):
         add(path.relative_to(ROOT).as_posix(), path)
     for path in sorted(
@@ -5176,8 +5217,8 @@ def _admission_fingerprint():
                     "ignition_cut_v14_ms41*.*", "ignition_cut_v15_ms410_*.*",
                     "ignition_cut_v16_ms41*.*", "launch_control_v16_ms41*.*",
                     "ignition_cut_v1[89]_ms41*.*", "launch_control_v1[89]_ms41*.*",
-                    "ignition_cut_v20_ms41*.*", "launch_control_v20_ms41*.*",
-                    "ignition_cut_v21_ms41*.*", "launch_control_v21_ms411*.*",
+                    "ignition_cut_v20_ms41*.*", "launch_control_v20_ms41*.*", "launch_control_v25_ms41*.*",
+                    "ignition_cut_v2[5679]*.*", "ignition_cut_v3[0123]*.*", "launch_control_v29*.*", "launch_control_v30*.*", "ignition_cut_v21_ms41*.*", "launch_control_v21_ms411*.*",
                     "ignition_cut_v12_ms413_*.*", "ignition_cut_v13_ms413_*.*"):
         for path in sorted((ROOT / "engines" / "patcher").glob(pattern)):
             if path.suffix in (".asm", ".hex"):
@@ -5221,7 +5262,10 @@ def _group_cal_guard():
 
 
 def _group_loader():
+    from engines.patcher.verify_ms413_door_persistence import verify as verify_persistence
+
     verify_loader_and_doors()
+    verify_persistence(sys.modules[__name__])
     verify_joined_softbsl_agent_cycle()
     print(
         "[PASS] 4-firmware x 3-chip doors/CalGuard recovery/loader/"
@@ -5959,16 +6003,109 @@ def _group_limiter_v23():
     for path, variant in _REFERENCE_VARIANTS.items():
         family = _FAMILY_BY_VARIANT[variant]
         suffix = "" if family == "MS41.3" else "_ms41" + family[-1]
-        for revision in (22, 23):
+        for revision in (22, 23, 24):
             image = _build_from(path, [f"ignition_cut_v{revision}{suffix}"], marker=None)
-            verify_v23_battery(gate, image, variant, corrected=revision == 23)
+            verify_v23_battery(gate, image, variant, corrected=revision >= 23)
             _collect_executed_opcodes()
         if family == "MS41.1":
             from engines.patcher import verify_launch_v20
-            paired = _build_from(path, ["ignition_cut_v23_ms411", "launch_control_v21_ms411"], marker=None)
+            paired = _build_from(path, ["ignition_cut_v24_ms411", "launch_control_v21_ms411"], marker=None)
             verify_launch_v20.verify(gate, family, paired)
             _collect_executed_opcodes()
-        print(f"[PASS] {family} V23 battery averaging, nested ADC/ADE and V22 negative controls", flush=True)
+        print(f"[PASS] {family} V23/V24 battery averaging, nested ADC/ADE and V22 negative controls", flush=True)
+
+
+def _group_limiter_v25():
+    from engines.patcher import build_v25, verify_limiter_v25, verify_launch_v20
+    from engines.patcher import verify_v20_diagnostics, verify_v23_battery
+
+    gate = sys.modules[__name__]
+    for family in reversed(build_v25.LAYOUTS):
+        raw = _cut_reference(family)
+        variant = _bound_variant(raw)
+        cut, launch = build_v25.descriptors(family, raw)
+        ids = [cut["id"], launch["id"]]
+        image = _bind_image(patch_ms41.build(raw, ids, allow_deprecated=True)[0], variant)
+        assert all(patch_ms41.is_applied(image, p) for p in (cut, launch))
+        installed = gate, family, raw, image, cut, launch
+        verify_limiter_v25.verify_native_injection(installed)
+        verify_limiter_v25.verify_both_timing_events(installed)
+        verify_launch_v20.verify(gate, family, image)
+        verify_v20_diagnostics.verify(gate, family, image)
+        verify_v20_diagnostics.verify_launch_observations(gate, family, image)
+        verify_v23_battery.verify_v23_battery(gate, image, variant, corrected=True)
+        _collect_executed_opcodes()
+        print(f"[PASS] {family} V25 fuel, timing, Launch V22, recovery and ADC", flush=True)
+
+
+def _group_limiter_fuel(revision):
+    from engines.patcher import verify_limiter_v25, verify_limiter_v26
+    from engines.patcher import verify_launch_v20, verify_v20_diagnostics, verify_v20_knock
+    from engines.patcher import verify_v20_recovery, verify_v23_battery
+
+    if revision == 26:
+        from engines.patcher import build_v26 as builder
+        checks = verify_limiter_v26
+    else:
+        from engines.patcher import build_v29, build_v30 as builder, verify_limiter_v27 as checks
+        from engines.patcher import verify_launch_v25, verify_limiter_v28, verify_limiter_v29
+        if revision == 31:
+            from engines.patcher import build_v31 as builder, verify_limiter_v31
+        elif revision == 33:
+            from engines.patcher import build_v33 as builder, verify_limiter_v31, verify_limiter_v32, verify_limiter_v33
+        elif revision == 32:
+            from engines.patcher import build_v32 as builder, verify_limiter_v31, verify_limiter_v32
+
+    gate = sys.modules[__name__]
+    for family in reversed(builder.build_v20.REFERENCES):
+        raw = _cut_reference(family)
+        variant = _bound_variant(raw)
+        if revision == 27:
+            # Preserve the previous focused group on its exact V27/V28 + V25 pair.
+            cut, launch = (PATCHES[pid] for pid in build_v29.predecessors(family))
+        else:
+            cut, launch = builder.descriptors(family, raw)
+        if revision >= 30:
+            assert (cut["version"], launch["version"]) == (f"V{revision}", f"V{revision - 3}")
+        for patches in ((cut,), (cut, launch)):
+            ids = [p["id"] for p in patches]
+            image = _bind_image(patch_ms41.build(raw, ids, allow_deprecated=revision < 33)[0], variant)
+            assert all(patch_ms41.is_applied(image, p) for p in patches)
+            assert all(checksum.checksum_status(image)[k] for k in ("boot", "program", "cal"))
+            verify_v20_diagnostics.verify(gate, family, image)
+            verify_v20_recovery.verify(gate, family, image)
+            cave = cut["cave"]
+            verify_v20_knock._recovery(gate, image, cave["knock_layout"], cave["knock_entries"])
+            verify_v23_battery.verify_v23_battery(gate, image, variant, corrected=True)
+            _collect_executed_opcodes()
+            if revision >= 30:
+                verify_limiter_v29.verify(gate, family, image, cut, launch if len(patches) == 2 else None)
+            if revision >= 31:
+                verify_limiter_v31.verify(gate, family, image, cut, launch if len(patches) == 2 else None)
+            if revision == 33:
+                verify_limiter_v33.verify(gate, family, image, cut, launch if len(patches) == 2 else None)
+            if revision >= 32:
+                verify_limiter_v32.verify(gate, family, image, cut, launch if len(patches) == 2 else None)
+                _collect_executed_opcodes()
+            if revision >= 27 and family == "MS41.3":
+                verify_limiter_v28.verify(gate, image)
+            if len(patches) == 1:
+                verify_launch_v20.verify_standalone(gate, family, image)
+                if revision >= 27:
+                    checks.verify_standalone((gate, family, raw, image, cut, None))
+            else:
+                installed = gate, family, raw, image, cut, launch
+                if revision >= 27:
+                    verify_launch_v25.verify(installed)
+                    print(f"[PASS] {family} Launch {launch['version']} switch release and retained rollout", flush=True)
+                checks.verify_native_injection(installed)
+                verify_limiter_v26.verify_launch_priority(installed)
+                verify_limiter_v25.verify_both_timing_events(installed)
+                verify_launch_v20.verify(gate, family, image)
+                verify_v20_diagnostics.verify_launch_observations(gate, family, image)
+            _collect_executed_opcodes()
+        print(f"[PASS] {family} {cut['version']} standalone and Launch {launch['version']}: "
+              "fuel, priority, timing, diagnostics, recovery, ADC", flush=True)
 
 
 GROUPS = {
@@ -5987,6 +6124,13 @@ GROUPS = {
     "limiter-v21": lambda: _group_limiter(21),
     "limiter-v22": _group_limiter_v22,
     "limiter-v23": _group_limiter_v23,
+    "limiter-v25": _group_limiter_v25,
+    "limiter-v26": lambda: _group_limiter_fuel(26),
+    "limiter-v27": lambda: _group_limiter_fuel(27),
+    "limiter-v30": lambda: _group_limiter_fuel(30),
+    "limiter-v31": lambda: _group_limiter_fuel(31),
+    "limiter-v32": lambda: _group_limiter_fuel(32),
+    "limiter-v33": lambda: _group_limiter_fuel(33),
 }
 assert tuple(GROUPS) == _GROUP_NAMES
 

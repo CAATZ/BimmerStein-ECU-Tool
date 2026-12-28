@@ -6,25 +6,26 @@ from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 
-from PyQt5.QtCore import Qt
-from PyQt5.QtGui import QFontDatabase, QValidator
+from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtGui import QValidator
 from PyQt5.QtWidgets import (
-    QAbstractItemView, QApplication, QComboBox, QDialog, QDialogButtonBox,
-    QFileDialog, QGridLayout, QGroupBox, QHeaderView, QHBoxLayout, QInputDialog, QLabel, QMessageBox, QPushButton,
+    QAbstractItemView, QComboBox, QDialog, QDialogButtonBox,
+    QFileDialog, QGridLayout, QGroupBox, QHeaderView, QInputDialog, QLabel, QMessageBox, QPushButton,
     QPlainTextEdit, QDoubleSpinBox, QTableWidget, QTableWidgetItem, QTabWidget,
     QVBoxLayout, QWidget,
 )
 
 from ms42_ms43_resident import PROFILES
 from backup_manager import BackupIndexError
-from gui_controls import ConfigComboBox
+from gui_controls import (ConfigComboBox, ConfigInputOutline, ResponsiveRow,
+                          fit_window_to_screen, monospace_font)
 from ms42_ms43_storage_units import storage_display_value, storage_raw_value, storage_format_value
 
 
 LAYOUTS = (("MS43", "eeprom"), ("MS42", "retained"), ("MS43", "retained"))
 
 
-class _StorageSpinBox(QDoubleSpinBox):
+class _StorageSpinBox(ConfigInputOutline, QDoubleSpinBox):
     def __init__(self, field):
         super().__init__()
         self.field = field
@@ -90,10 +91,11 @@ class _StorageBackupDialog(QDialog):
         self._restoring = False
         self._comparison_active = False
         ui_language.bind(self, "windowTitle", '{0} Storage Backup', snapshot['family'])
-        area = QApplication.primaryScreen().availableGeometry()
-        self.resize(min(840, area.width() - 60), min(620, area.height() - 60))
+        fit_window_to_screen(self, 840, 620)
         layout = QVBoxLayout(self)
-        toolbar = QHBoxLayout()
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(12)
+        toolbar = ResponsiveRow()
         self.undo_button = ui_language.caption(QPushButton("Undo"))
         self.redo_button = ui_language.caption(QPushButton("Redo"))
         self.compare_button = ui_language.caption(QPushButton("Compare file…"))
@@ -109,7 +111,7 @@ class _StorageBackupDialog(QDialog):
         self.inspection = text
         text.setReadOnly(True)
         text.setLineWrapMode(QPlainTextEdit.NoWrap)
-        text.setFont(QFontDatabase.systemFont(QFontDatabase.FixedFont))
+        text.setFont(monospace_font(self))
         data = snapshot["data"]
         inspection = format_storage_inspection(
             data, snapshot["family"], snapshot["software_id"], snapshot["kind"])
@@ -141,7 +143,7 @@ class _StorageBackupDialog(QDialog):
         self.fields.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         for column in (1, 2, 3):
             self.fields.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeToContents)
-        self.fields.horizontalHeader().sectionResized.connect(lambda *_: self.fields.resizeRowsToContents())
+        self.fields.horizontalHeader().sectionResized.connect(self._queue_field_row_fit)
         fields_layout.addWidget(self.fields, 1)
         ui_language.tab(self.tabs, page, "Verified fields")
         knock_page = QWidget()
@@ -187,6 +189,25 @@ class _StorageBackupDialog(QDialog):
         layout.addWidget(buttons)
         self._populate_fields()
         self._remember_state()
+        self.tabs.currentChanged.connect(self._queue_field_row_fit)
+
+    def _queue_field_row_fit(self, *_):
+        if not hasattr(self, "fields") or getattr(self, "_row_fit_pending", False):
+            return
+        self._row_fit_pending = True
+        QTimer.singleShot(0, self._fit_field_rows)
+
+    def _fit_field_rows(self):
+        self._row_fit_pending = False
+        self.fields.resizeRowsToContents()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._queue_field_row_fit()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._queue_field_row_fit()
 
     def _draft_values(self):
         drafts = {}
@@ -509,6 +530,9 @@ class MS42MS43StorageDesktop:
         self._ms42_ms43_storage_dirty = False
         group = ui_language.caption(QGroupBox("Memory backup and restore"), "title")
         grid = QGridLayout(group)
+        grid.setContentsMargins(12, 12, 12, 12)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(12)
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
         self._ms42_ms43_storage_layout = ConfigComboBox()
@@ -670,13 +694,16 @@ class MS42MS43StorageDesktop:
 
         self._run_task(task, on_success=done)
 
-    def _ms42_ms43_load_storage_bytes(self, data, source, *, family=None, kind=None):
+    def _ms42_ms43_load_storage_bytes(self, data, source, *, family=None, kind=None, software_id=None):
         from ms42_ms43_storage import make_snapshot
         from ms42_ms43_storage_edit import _storage_layout
         from ms42_ms43_diagnostics import _STORAGE_BINDINGS
 
         selected_family, selected_kind = self._ms42_ms43_storage_layout.currentData()
         family, kind = family or selected_family, kind or selected_kind
+        if software_id:
+            snapshot = make_snapshot(family, kind, bytes(data), software_id=software_id)
+            return self._ms42_ms43_show_storage(snapshot, source)
         connected = self._is_ms42_ms43() and self._ds2.family == family
         software = self._ecu_cal_id if connected else PROFILES[family]["software"]
         snapshot = make_snapshot(family, kind, bytes(data), software_id=software)
@@ -729,11 +756,10 @@ class MS42MS43StorageDesktop:
             ui_language.file_filters("Storage Snapshot (*.json);;Raw Binary (*.bin)"))
         if path:
             try:
-                if Path(path).suffix.lower() == ".bin":
-                    Path(path).write_bytes(snapshot["data"])
-                else:
-                    Path(path).write_text(encode_snapshot(snapshot), encoding="utf-8")
-            except (OSError, ValueError) as error:
+                payload = (snapshot["data"] if Path(path).suffix.lower() == ".bin"
+                           else encode_snapshot(snapshot).encode("utf-8"))
+                self._write_external_copy(path, payload)
+            except (OSError, ValueError, BackupIndexError) as error:
                 QMessageBox.warning(self, ui_language.tr("Storage Backup Not Saved"), ui_language.operator_message(error))
             else:
                 self._ms42_ms43_storage_dirty = False

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PyQt5.QtCore import QProcess
+from PyQt5.QtCore import QProcess, QSettings
 from PyQt5.QtWidgets import QApplication, QFileDialog, QInputDialog, QMessageBox
 
 import backup_manager
@@ -26,6 +26,8 @@ def window(tmp_path, monkeypatch):
     monkeypatch.setattr(backup_manager, "INDEX_FILE", str(root / "index.json"))
     monkeypatch.setattr(gui, "BACKUP_DIR", str(root))
     monkeypatch.setattr(gui, "mutable_path", lambda name: tmp_path / name)
+    monkeypatch.setattr(gui.MS41FlashGUI, "_live_settings", staticmethod(
+        lambda: QSettings(str(tmp_path / "desktop.ini"), QSettings.IniFormat)))
     monkeypatch.setattr(gui.MS41FlashGUI, "_refresh_ports", lambda self: None)
     monkeypatch.setattr(tuning_suite, "installation_candidates", lambda: iter(()))
     instance = gui.MS41FlashGUI()
@@ -42,6 +44,59 @@ def window(tmp_path, monkeypatch):
     instance._ds2 = None
     instance.close()
     app.processEvents()
+
+
+@pytest.mark.parametrize("cal,consistent", [("MS41.3", True), ("MS41.0", False)])
+def test_info_refresh_preserves_program_evidence_and_drops_unread_fields(window, monkeypatch, cal, consistent):
+    ident = b"1406464" + b"0" * 35
+    window._ds2 = SimpleNamespace(identify=lambda: ident, read_vin=lambda: "",
+                                  read_mem=lambda *_: b"")
+    monkeypatch.setattr(window, "_start_session_log", lambda: None)
+    monkeypatch.setattr(window, "_read_new_info_fields", lambda *args: {})
+    monkeypatch.setattr(window, "_read_live_identity_source", lambda *args: None)
+    window._on_connected(ident, "12000000", "initial", new_fields={"EWS2 ISN": "1234"},
+                         live_variants=(cal, "MS41.3", consistent))
+    window._on_show_raw_ident()
+    window._on_read_info()
+    labels = window._info_labels
+    assert labels["ECU Family"].text() == gui.ecu_info.format_family(cal, "MS41.3", consistent)
+    assert window._ecu_program_variant == "MS41.3"
+    assert window._ecu_variant == ("MS41.3" if consistent else None)
+    assert labels["Calibration ID"].text() == labels["EWS2 ISN"].text() == "—"
+    assert not window._ecu_vin and not window._ecu_cal_id
+    assert "initial" not in window._ecu_info_report()
+    replacement = b"1437806" + b"1" * 35
+    window._ds2.identify = lambda: replacement
+    window._on_read_info()
+    assert window._ecu_variant == "MS41.1" and not window._ecu_program_variant
+    assert window.raw_ident_view.toPlainText() == replacement.hex(" ").upper()
+
+
+@pytest.mark.parametrize("file_mode", [False, True])
+def test_disconnect_retires_live_configuration_but_keeps_loaded_draft(window, tmp_path, file_mode):
+    window._ds2 = gui.DS2Interface("offline")
+    window._ecu_variant = window._ecu_program_variant = "MS41.2"
+    window._ecu_cal_id = "12000000"
+    if file_mode:
+        assert window._load_config_from_path(str(tmp_path / "draft.bin"), data=bytes(0x6000))
+    else:
+        window._config_live_values_read = True
+        window._update_config_buttons()
+        window.lbl_config_file.setText("Live ECU values")
+    combo = window._config_combos["VANOS"]
+    combo.setCurrentIndex(0 if combo.currentIndex() == 1 else 1)
+    selection = combo.currentData()
+    if file_mode:
+        assert window._config_selection() != window._saved_config_selection
+    assert window._disconnect()
+    if file_mode:
+        assert window._config_data is not None and "draft.bin" in window.lbl_config_file.text()
+        assert combo.currentData() == selection
+        assert window._config_selection() != window._saved_config_selection
+    else:
+        assert not window._config_live_values_read and not window._config_live_edits
+        assert window.lbl_config_file.text() == "No file loaded"
+        assert combo.currentIndex() == 0
 
 
 def test_stored_shadow_details_export_and_stale_reset(window, monkeypatch, tmp_path):
@@ -120,6 +175,7 @@ def test_adaptation_reset_refreshes_or_invalidates_old_values(window, monkeypatc
     monkeypatch.setattr(window, "_show_adaptations", shown.append)
     window._on_reset_adaptations()
     assert calls[0] == "reset" and calls[1][1] == "1406464"
+    assert window._ms41_clear_pending("1406464")
     assert shown == ([] if fail else [{"refreshed": True}])
     assert ("refresh unavailable" if fail else "values refreshed") in window.lbl_adapt_status.text()
 

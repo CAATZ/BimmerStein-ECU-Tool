@@ -713,6 +713,29 @@ def test_folder_operations_roll_back_when_index_write_fails(tmp_path, monkeypatc
     assert mgr.read_data(entry.filename, entry.sha256) == bytes(512)
 
 
+def test_failed_notes_save_does_not_leak_into_later_catalogue_changes(tmp_path, monkeypatch):
+    mgr = _mgr(tmp_path, monkeypatch)
+    entry = mgr.add_data(bytes(512), "original.bin", notes="keep")
+    before = Path(backup_manager.INDEX_FILE).read_bytes()
+
+    with monkeypatch.context() as patch:
+        def fail(*args):
+            raise PermissionError("index locked")
+
+        patch.setattr(mgr, "_write_json", fail)
+        with pytest.raises(PermissionError, match="index locked"):
+            mgr.update_notes_exact(entry.filename, entry.sha256, "rejected edit")
+
+    assert entry.notes == "keep"
+    assert Path(backup_manager.INDEX_FILE).read_bytes() == before
+    mgr.add_data(bytes([1]) * 512, "another.bin")
+    restored = backup_manager.BackupManager()
+    assert restored.exact_entry(entry.filename, entry.sha256).notes == "keep"
+    mgr.update_notes_exact(entry.filename, entry.sha256, "retry accepted")
+    restored.refresh()
+    assert restored.exact_entry(entry.filename, entry.sha256).notes == "retry accepted"
+
+
 @pytest.mark.parametrize("folder", ["../escape", "/absolute", "bad?", "CON", ".pending", "bsl",
                                     "ms42_ms43/journals", ".catalog.lock", "a/../b"])
 def test_real_folder_names_cannot_escape_or_use_reserved_storage(tmp_path, monkeypatch, folder):

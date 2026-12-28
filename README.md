@@ -28,7 +28,7 @@ backups and logs.
   checking, correction and optional backup and readback verification.
 - **Fast transfers and recovery:** stock DS2, temporary MS42/MS43 RAM agents and
   MS41 Soft-BSL, with fallback before erase and recovery for interrupted writes.
-- **Diagnostics:** ECU identification, plain-English fault descriptions,
+- **Diagnostics:** ECU identification, localized fault descriptions,
   supported freeze frames, actuator tests, adaptations and cylinder roughness.
 - **Live Data:** selectable channels, graphs, gauges and CSV recording; saved
   logs open in the same viewer, with adjustable panels and display preferences.
@@ -50,11 +50,18 @@ Available features depend on the ECU family, firmware, flash device and vehicle
 module. The [user manual](manual/USER_MANUAL.md) explains the individual workflows;
 the [MS42/MS43 guide](docs/MS42_MS43.md) lists revision coverage and current limits.
 
-### Beta 22
+### Beta 23
 
-**Version 0.1.0b22**
+**Version 0.1.0b23** · 28 December 2026
 
-Beta 22 corrects MS41.1 program writes, adds Launch Control V21 for MS41.1 and improves consecutive high-speed reads. Install this version manually to enable future Windows update checks. [Changes since Beta 21](RELEASE_NOTES.md)
+MS41 diagnostics now show Stored and Shadow faults separately and check fuel trims
+after resets. You can recover the working bank from Golden TOP on supported dual-bank ECUs.
+
+Use the [Ignition Cut V33 and Launch Control V30 quick guide](docs/MS41_LIMITERS.md)
+to set up progressive spark cut, timing, fuel correction and coolant limits.
+The **Limiter** preset in Live Data helps you check when each limiter acts. Both patches remain
+**HIGHLY EXPERIMENTAL**. Read the [upgrade notes](RELEASE_NOTES.md) before
+changing a Soft-BSL installation or a patched BIN.
 
 ## Acknowledgements
 
@@ -135,9 +142,16 @@ Fallback is limited to a recoverable state before erase. After programming may
 have started, recovery keeps the active session and prepared image. It does not
 silently reconnect or switch protocols.
 
+During MS41 recovery, **Flash → End recovery** releases the adapter and
+discards the live retry. Backups and logs stay on disk. Ending the session
+does not confirm a successful write. Follow the bank-switch instructions
+on screen before restarting.
+
 **Back up before write** and **Verify after write** follow your selections.
 Required ECU-side finalization is separate from optional host readback. Including
-boot code requires explicit **WRITE BOOT** confirmation. MS42/MS43 boot writes
+boot code requires explicit **WRITE BOOT** confirmation. On MS42/MS43, use a
+raw RAM or hardware BSL read for boot replacement. A diagnostic DS2 read can
+leave protected bytes unread. MS42/MS43 boot writes
 require the RAM agent; stock DS2 writes preserve boot code. The identity-preserve
 option keeps the live VIN/history, pairing records and ECU identifiers when boot
 code is replaced. It does not clone or overwrite separate EEPROM storage.
@@ -153,6 +167,9 @@ installation.
 The installer identifies the ECU and flash family, prepares and verifies the
 loader, and checks normal DS2 communication after the guided ignition sequence.
 The temporary installation entry is removed after successful installation.
+On supported MS41.2 and MS41.3 units, the persistent 0x2A entry (Door Magic V4)
+saves and verifies pending fuel-trim and fault clears before a normal Soft-BSL
+restart. Updating the Windows app alone leaves the ECU entry unchanged.
 Once detected, a compatible Soft-BSL loader is selected automatically by the
 Flash tab. Interrupted writes retain the active agent and prepared image for
 recovery.
@@ -197,10 +214,16 @@ for file, preservation and recovery details.
 ## Diagnostics, adaptations and coding
 
 Read ECU identification, stored faults and supported freeze-frame details,
-with English descriptions and raw records available for inspection. The
+with localized descriptions and raw records available for inspection. The
 diagnostics view also provides actuator tests and cylinder roughness monitoring
 where supported. Adaptation values can be read and supported groups reset
 through their dedicated controls.
+
+On MS41, **Stored** shows faults that reached the logging threshold. **Shadow**
+also shows unconfirmed faults. A code can appear in both. Clearing engine
+faults clears both memories and reads them back. After a clear or adaptation
+reset, switch off the ignition, wait for full ECU shutdown and read again
+with the ignition on before starting the engine or flashing.
 
 Vehicle scanning extends diagnostics to supported transmission, ABS and other
 modules. Coding and guided manual/automatic transmission conversion use exact
@@ -290,12 +313,16 @@ to a compatible calibration editor. Install the matching patch before editing
 its tables, and match the ECU variant, calibration and patch revision. A
 mismatched definition can point to the wrong addresses.
 
-## Installation
+## Installation and updates
 
 1. Choose x64 for 64-bit Windows or x86 for 32-bit Windows. Use the separately
    labelled **Windows 7** package on Windows 7 SP1.
-2. Run the installer for your Windows version and architecture.
+2. Run the matching installer or extract the complete portable ZIP to a writable folder.
 3. Install the driver for your FTDI adapter, then start **BimmerStein ECU Tool**.
+
+From Beta 22 onward, check **Settings → Software updates** for the signed
+Windows update list. For a portable installation, extract the complete ZIP
+into a new folder with a short path. Back up your files before updating.
 
 Keep the complete application folder together. Required runtimes, resources,
 manual and license notices are included. Installers use a per-user location;

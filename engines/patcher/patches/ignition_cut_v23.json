@@ -932,5 +932,7 @@
     "ignition_cut_v21_r9",
     "ignition_cut_v21",
     "ignition_cut_v22"
-  ]
+  ],
+  "deprecated": true,
+  "superseded_by": "ignition_cut_v24"
 }

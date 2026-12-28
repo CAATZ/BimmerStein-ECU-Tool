@@ -422,17 +422,30 @@ def test_open_agent_retries_complete_entry_at_9600(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("variant", "entry_marker", "selector"),
+    ("variant", "entry_marker", "selector", "door_id"),
     (
-        ("MS41.0", 0, None),
-        ("MS41.1", 1, 0x2C),
-        ("MS41.2", 3, 0x2C),
-        ("MS41.3", 0, 0x2C),
+        ("MS41.0", 0, None, "door_magic_ms410"),
+        ("MS41.1", 1, 0x2C, "door_magic_ms411"),
+        ("MS41.2", 3, 0x2C, "door_magic"),
+        ("MS41.3", 0, 0x2C, "door_magic"),
+        ("MS41.2", 0, 0x2C, "door_magic_v3"),
+        ("MS41.3", 0, 0x2C, "door_magic_v3"),
+        ("MS41.2", 0, 0x2C, "door_magic_v2"),
+        ("MS41.3", 0, 0x2C, "door_magic_v2"),
     ),
 )
 def test_preflight_accepts_installed_softbsl_across_all_families(
-    monkeypatch, variant, entry_marker, selector
+    monkeypatch, variant, entry_marker, selector, door_id
 ):
+    from engines.patcher.patch_ms41 import load_patches
+
+    door = load_patches()[door_id]
+    flash = bytearray(b"\xff" * 0x40000)
+    reads = []
+    for edit in (*door["edits"], *door.get("match_anchors", ())):
+        data = bytes.fromhex(edit["data"])
+        flash[edit["off"]:edit["off"] + len(data)] = data
+
     class Interface:
         def open(self):
             pass
@@ -442,6 +455,11 @@ def test_preflight_accepts_installed_softbsl_across_all_families(
 
         def identify(self):
             pass
+
+        def read_memory_range(self, address, length):
+            reads.append((address, length))
+            start = address ^ 0x4000
+            return bytes(flash[start:start + length])
 
         def read_mem(self, address, length):
             if address == 0xE740:
@@ -457,8 +475,18 @@ def test_preflight_accepts_installed_softbsl_across_all_families(
         eeprom_ram._sb, "_detect_ecu_variant",
         lambda *_a, **_k: ("MS41.3", variant, False),
     )
-    monkeypatch.setattr(eeprom_ram._sb, "_live_patch_applied", lambda *_a: True)
-    assert eeprom_ram.preflight("COM1").program_variant == variant
+    admission = eeprom_ram.preflight("COM1")
+    assert admission.program_variant == variant
+    assert admission.door_patch == door_id
+    assert len(reads) == len(set(reads)) == len(door["edits"]) + len(door.get("match_anchors", ()))
+    for anchor in door.get("match_anchors", ()):
+        flash[anchor["off"]] ^= 1
+        with pytest.raises(eeprom_ram.EepromError, match="door hook"):
+            eeprom_ram.preflight("COM1")
+        flash[anchor["off"]] ^= 1
+    flash[door["cave"]["base"]] ^= 1
+    with pytest.raises(eeprom_ram.EepromError, match="door hook"):
+        eeprom_ram.preflight("COM1")
 
 
 def test_preflight_routes_stock_ecu_to_ch341a(monkeypatch):

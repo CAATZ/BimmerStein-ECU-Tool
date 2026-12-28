@@ -44,6 +44,7 @@ def test_patch_actions_cannot_replace_a_running_worker_or_start_flash_preflight(
     w._ds2 = SimpleNamespace(close=lambda: None)
     w._patch_base = bytes(gui.MS41ECU.FULL_ROM_SIZE)
     w._patch_removed_ids = {"removed_patch"}
+    monkeypatch.setattr(w, "_confirm_close_drafts", lambda: True)  # Discard the synthetic removal at teardown.
     w._update_patch_buttons()
     assert w.btn_patches_read.isEnabled() and w.btn_patches_build.isEnabled()
 

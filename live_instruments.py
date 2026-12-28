@@ -3,9 +3,11 @@
 import gui_language as ui_language
 import math
 
-from PyQt5.QtCore import QPointF, QRectF, Qt, pyqtSignal
-from PyQt5.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen
-from PyQt5.QtWidgets import QComboBox, QWidget
+from PyQt5.QtCore import QEvent, QPointF, QRectF, Qt, pyqtSignal
+from PyQt5.QtGui import QColor, QFontMetricsF, QPainter, QPainterPath, QPen
+from PyQt5.QtWidgets import QWidget
+
+from gui_controls import ConfigComboBox, monospace_font
 
 
 _MODES = {"gauge": "Gauge", "digital": "Digital", "box": "Box plot"}
@@ -61,6 +63,11 @@ class LiveInstruments(QWidget):
         self.update_geometry()
         super().resizeEvent(event)
 
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.FontChange, QEvent.LanguageChange) and hasattr(self, "view"):
+            self.update_geometry()
+
     def _presentation_changed(self, name):
         self.view.set_presentation(name, self.presentation_controls[name].currentData())
 
@@ -73,18 +80,19 @@ class LiveInstruments(QWidget):
         for name in names:
             control = self.presentation_controls.get(name)
             if control is None:
-                control = QComboBox(self)
+                control = ConfigComboBox(self)
                 ui_language.bind(control, "accessibleName", '{0}: Display as', name)
                 ui_language.bind(control, "toolTip", "{0}\n\nChoose this channel's display. Min/max cover capture or reset at the latest sample;\nin history they cover retained samples through the cursor, after the last reset.\nBox plot: valid samples from the last 30 seconds through the cursor. Box = Q1–Q3; line = median; whiskers = samples within 1.5×IQR; dots = outliers; white diamond = current value.", name)
                 control.currentIndexChanged.connect(
                     lambda _index, channel=name: self._presentation_changed(channel))
+                control.currentTextChanged.connect(lambda _text: self.update_geometry())
                 self.presentation_controls[name] = control
             options = tuple(self.view.presentation_options(name))
             control.blockSignals(True)
             if tuple(control.itemData(i) for i in range(control.count())) != options:
                 control.clear()
                 for mode in options:
-                    control.addItem(_MODES[mode], mode)
+                    ui_language.choice(control, _MODES[mode], mode)
             control.setCurrentIndex(control.findData(self.view.presentation_for(name)))
             control.blockSignals(False)
             control.show()
@@ -113,8 +121,7 @@ class LiveInstruments(QWidget):
         return max(0., min(1., (value - low) / (high - low))) if high > low else .5
 
     def _draw_value(self, painter, rect, snapshot, color, *, digital=False):
-        font = QFont(self.font())
-        font.setFamily("Consolas")
+        font = monospace_font(self)
         multiplier = ((2.0, 2.5, 3.1, 3.7) if digital else (1.3, 1.5, 1.8, 2.1))[self.size_level + 1]
         font.setPointSizeF(self.font().pointSizeF() * multiplier)
         text = snapshot["text"] if digital else f"{snapshot['text']} {snapshot['unit']}".strip()
@@ -240,6 +247,7 @@ class LiveInstruments(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
+        painter.setRenderHint(QPainter.TextAntialiasing)
         dirty = QRectF(event.rect())
         line = self.fontMetrics().lineSpacing()
         pad = max(6, line / 2)
@@ -247,7 +255,7 @@ class LiveInstruments(QWidget):
             if not dirty.intersects(rect):
                 continue
             snapshot = self.view.card_snapshot(name)
-            color = QColor(self.colors[self.view.table_rows[name] % len(self.colors)])
+            color = QColor(self.colors[self.view.channel_colors[name] % len(self.colors)])
             painter.setBrush(QColor("#242424"))
             painter.setPen(QColor("#444444"))
             painter.drawRoundedRect(rect, 5, 5)

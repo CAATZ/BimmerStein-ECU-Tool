@@ -1,4 +1,4 @@
-# bimmerstein-test: {"api":1,"id":"ms413-ignition-cut","name":"MS41.3 ignition-cut recovery diagnosis","description":"Identifies MS41.3 V23, V22, V21 and earlier supported builds with or without Launch Control. Records limiter, timing and recovery data and compares coil shadow frames before and after each run.","version":"19","mode":"read_only","ecu_ids":["SHINDE1","1406464"],"requires_ss1v2":true,"default_duration_seconds":60,"result_schema":"bimmerstein-ms413-diagnostic-v5"}
+# bimmerstein-test: {"api":1,"id":"ms413-ignition-cut","name":"MS41.3 ignition-cut recovery diagnosis","description":"Records MS41.3 limiter, timing and recovery data through both Ignition Cut V33 timing builds, with or without Launch Control. Includes coolant protection, switch release, progressive settings and inconsistent curve warnings.","version":"31","mode":"read_only","ecu_ids":["SHINDE1","1406464"],"requires_ss1v2":true,"default_duration_seconds":60,"result_schema":"bimmerstein-ms413-diagnostic-v5"}
 """Read-only MS41.3/SS1v2 cut, limiter, fueling, and self-test capture."""
 
 from __future__ import annotations
@@ -165,17 +165,18 @@ SLOW_READS = (
 
 
 # These firmware revisions share the V20 recording layout. Code probes identify each one.
-_V20_LAYOUT_REVISIONS = ("V20", "V21", "V22", "V23")
+_PERCENT_REVISIONS = ("V25", "V26", "V27", "V28", "V29", "V30", "V31", "V32", "V33")
+_V20_LAYOUT_REVISIONS = ("V20", "V21", "V22", "V23", "V24", *_PERCENT_REVISIONS)
 
 
 def _state_address(revision):
     address = cut_state_address(revision)
     if revision in ("V17", "V18", "V19", *_V20_LAYOUT_REVISIONS) and address != 0xD801:
-        raise RuntimeError("V17–V23 recording requires an updated app/core; update the application and try again")
+        raise RuntimeError("V17–V33 recording requires an updated app/core; update the application and try again")
     return address
 
 
-def _batch_layout_for_revision(layout, revision):
+def _batch_layout_for_revision(layout, revision, standalone=False):
     base = _state_address(revision)
     addresses = {"cut_state": base, "cut_recovery_pending": base + 1,
                  "timing_state_source": base + 2}
@@ -188,6 +189,12 @@ def _batch_layout_for_revision(layout, revision):
         resolved += tuple(item for item in (("input_82", 0xFD60, 1),
                                            ("input_80_81", 0xFD61, 1))
                           if item[0] not in names)
+    if revision == "V33" and not any(name == "cut_ect" for name, _, _ in resolved):
+        # With recovery and Launch this fills the last five of 49 entries.
+        resolved += (("cut_ect", 0xF694, 1), ("cut_ect_adc", 0xF692, 2),
+                     ("cut_ect_pending", 0xEA63, 1), ("cut_ect_status", 0xD81E, 1))
+        if not standalone:
+            resolved += (("launch_ect_status", 0xD81F, 1),)
     return resolved
 
 
@@ -202,19 +209,56 @@ def _batch_entries(layout):
     return entries
 
 
-def _slow_reads_for_revision(revision):
+def _v27_uses_launch_v25(revision, probes):
+    # IC V27 accepts either LC V24 (no release byte) or LC V25.
+    return revision == "V27" and bool(V25_LAUNCH_PROBES) and all(
+        probes.get(name, {}).get("matches") for name, _, _ in V25_LAUNCH_PROBES)
+
+
+def _slow_reads_for_revision(revision, *, standalone=False, launch_v25=False):
     if revision not in ("V16", "V17", "V18", "V19", *_V20_LAYOUT_REVISIONS):
         return SLOW_READS
     addresses = {"cut_recovery_pending": 0xD802,
                  "cut_state_and_recovery": 0xD801,
                  "cut_state_and_recovery_repeat": 0xD801,
                  "recovery_neighbors": 0xD800}
-    return tuple((name, addresses.get(name, address), length)
-                 for name, address, length in SLOW_READS) + (
+    reads = tuple((name, addresses.get(name, address), length)
+                  for name, address, length in SLOW_READS) + (
         (("knock_guard", 0xD805, 7),) if revision in ("V17", "V18", "V19", *_V20_LAYOUT_REVISIONS) else ()) + (
         (("fixed_ipw_state", 0xD80C, 1),) if revision in ("V18", "V19", *_V20_LAYOUT_REVISIONS) else ()) + (
         (("launch_fuel_stage_owner", 0xD80D, 1),
-         ("misfire_cylinder_recovery", 0xD80E, 6)) if revision in _V20_LAYOUT_REVISIONS else ())
+         ("misfire_cylinder_recovery", 0xD80E, 6)) if revision in _V20_LAYOUT_REVISIONS else ()) + (
+        (("timing_controls", 0x147F0, 8),) if revision in _PERCENT_REVISIONS else ())
+    if not standalone and (revision in ("V28", "V29", "V30", "V31", "V32", "V33") or (revision == "V27" and launch_v25)):
+        reads += (("launch_release", 0x147F8, 1),)
+    if revision in ("V29", "V30", "V31", "V32", "V33"):
+        # DS2 calibration addresses. Skip the Launch table and its two
+        # settings entirely on a standalone installation.
+        if standalone:
+            reads += (("progressive_curves", 0x15A50, 17), ("progressive_settings", 0x15A71, 2))
+        else:
+            reads += (("progressive_curves", 0x15A50, 37),)
+    if revision == "V33":
+        width = 1 if standalone else 2
+        reads += (("coolant_limits", 0x15A75, width), ("coolant_states", 0xD81E, width),
+                  ("coolant_sample", 0xF692, 3), ("coolant_pending", 0xEA63, 1),
+                  ("coolant_hold", 0xFD06, 2), ("coolant_plausibility", 0xFD50, 1))
+    return reads
+
+
+def _coolant_state(raw, valid):
+    if not valid:
+        return "uninitialized"
+    return {0: "off", 1: "available", 130: "overtemperature", 131: "coolant_fault",
+            132: "waiting_for_recovery", 133: "checking_signal", 134: "initializing",
+            135: "checking_signal"}.get(raw, "unknown")
+
+
+def _coolant_limit(raw):
+    if 64 <= raw <= 244:
+        return raw * 0.75 - 48
+    return "off" if raw == 255 else "invalid"
+
 
 SELF_TEST_BITS = {
     0x0001: "startup RAM pattern test: FA00-FDFE",
@@ -779,6 +823,30 @@ else:
     V20_PATCH_PROBES = V20_LAUNCH_PROBES = V20_LAUNCH_STOCK = ()
 V22_PATCH_PROBES = _code_probes(_patches["ignition_cut_v22"]) if "ignition_cut_v22" in _patches else ()
 V23_PATCH_PROBES = _code_probes(_patches["ignition_cut_v23"]) if "ignition_cut_v23" in _patches else ()
+V33_PATCH_PROBES = _code_probes(_patches["ignition_cut_v33"]) if "ignition_cut_v33" in _patches else ()
+V30_LAUNCH_PROBES = _code_probes(_patches["launch_control_v30"]) if "launch_control_v30" in _patches else ()
+# The two private V33/V30 builds share calibration and telemetry layouts.
+# Never report the corrected code fingerprint for the earlier timing build.
+_V33_FIRST = _code_probes(_patches["ignition_cut_v33_r1"]) if "ignition_cut_v33_r1" in _patches else ()
+_V30_FIRST = _code_probes(_patches["launch_control_v30_r1"]) if "launch_control_v30_r1" in _patches else ()
+_V33_FIRST_HASH = _edits_sha256(_patches["ignition_cut_v33_r1"]) if _V33_FIRST else None
+V32_PATCH_PROBES = _code_probes(_patches["ignition_cut_v32"]) if "ignition_cut_v32" in _patches else ()
+V29_LAUNCH_PROBES = _code_probes(_patches["launch_control_v29"]) if "launch_control_v29" in _patches else ()
+V31_PATCH_PROBES = _code_probes(_patches["ignition_cut_v31"]) if "ignition_cut_v31" in _patches else ()
+V28_LAUNCH_PROBES = _code_probes(_patches["launch_control_v28"]) if "launch_control_v28" in _patches else ()
+V30_PATCH_PROBES = _code_probes(_patches["ignition_cut_v30"]) if "ignition_cut_v30" in _patches else ()
+V27_LAUNCH_PROBES = _code_probes(_patches["launch_control_v27"]) if "launch_control_v27" in _patches else ()
+V29_PATCH_PROBES = _code_probes(_patches["ignition_cut_v29"]) if "ignition_cut_v29" in _patches else ()
+V26_LAUNCH_PROBES = _code_probes(_patches["launch_control_v26"]) if "launch_control_v26" in _patches else ()
+V28_PATCH_PROBES = _code_probes(_patches["ignition_cut_v28"]) if "ignition_cut_v28" in _patches else ()
+V27_PATCH_PROBES = _code_probes(_patches["ignition_cut_v27"]) if "ignition_cut_v27" in _patches else ()
+V25_LAUNCH_PROBES = _code_probes(_patches["launch_control_v25"]) if "launch_control_v25" in _patches else ()
+V24_LAUNCH_PROBES = _code_probes(_patches["launch_control_v24"]) if "launch_control_v24" in _patches else ()
+V26_PATCH_PROBES = _code_probes(_patches["ignition_cut_v26"]) if "ignition_cut_v26" in _patches else ()
+V23_LAUNCH_PROBES = _code_probes(_patches["launch_control_v23"]) if "launch_control_v23" in _patches else ()
+V25_PATCH_PROBES = _code_probes(_patches["ignition_cut_v25"]) if "ignition_cut_v25" in _patches else ()
+V22_LAUNCH_PROBES = _code_probes(_patches["launch_control_v22"]) if "launch_control_v22" in _patches else ()
+V24_PATCH_PROBES = _code_probes(_patches["ignition_cut_v24"]) if "ignition_cut_v24" in _patches else ()
 V21_PATCH_PROBES = _code_probes(_patches["ignition_cut_v21"]) if "ignition_cut_v21" in _patches else ()
 V21_BUILDS = {
     patch_id: _code_probes(patch)
@@ -789,7 +857,7 @@ _V21_EDITS_SHA256 = {name: _edits_sha256(_patches[name])
                      for name in ("ignition_cut_v21", *V21_BUILDS) if name in _patches}
 _EDITS_SHA256_BY_REVISION = {
     revision: _edits_sha256(_patches[patch_id])
-    for revision, patch_id in (("V22", "ignition_cut_v22"), ("V23", "ignition_cut_v23"))
+    for revision, patch_id in (("V22", "ignition_cut_v22"), ("V23", "ignition_cut_v23"), ("V24", "ignition_cut_v24"), ("V25", "ignition_cut_v25"), ("V26", "ignition_cut_v26"), ("V27", "ignition_cut_v27"), ("V28", "ignition_cut_v28"), ("V29", "ignition_cut_v29"), ("V30", "ignition_cut_v30"), ("V31", "ignition_cut_v31"), ("V32", "ignition_cut_v32"), ("V33", "ignition_cut_v33"))
     if patch_id in _patches
 }
 _HAS_V21_HOOK_CHECKS = (
@@ -799,7 +867,7 @@ _HAS_V21_HOOK_CHECKS = (
 )
 del _patches
 
-PATCH_PROBES = V23_PATCH_PROBES + V22_PATCH_PROBES + V21_PATCH_PROBES + V20_PATCH_PROBES + V20_LAUNCH_PROBES + V19_PATCH_PROBES + V19_LAUNCH_PROBES + V18_PATCH_PROBES + V18_LAUNCH_PROBES + V17_PATCH_PROBES + V17_LAUNCH_PROBES + V16_PATCH_PROBES + V16_LAUNCH_PROBES + V14_PATCH_PROBES + V14_LAUNCH_PROBES + V11_PATCH_PROBES + V10_PATCH_PROBES + (
+PATCH_PROBES = V33_PATCH_PROBES + V30_LAUNCH_PROBES + V32_PATCH_PROBES + V29_LAUNCH_PROBES + V31_PATCH_PROBES + V28_LAUNCH_PROBES + V30_PATCH_PROBES + V27_LAUNCH_PROBES + V29_PATCH_PROBES + V26_LAUNCH_PROBES + V28_PATCH_PROBES + V27_PATCH_PROBES + V25_LAUNCH_PROBES + V24_LAUNCH_PROBES + V26_PATCH_PROBES + V23_LAUNCH_PROBES + V25_PATCH_PROBES + V22_LAUNCH_PROBES + V24_PATCH_PROBES + V23_PATCH_PROBES + V22_PATCH_PROBES + V21_PATCH_PROBES + V20_PATCH_PROBES + V20_LAUNCH_PROBES + V19_PATCH_PROBES + V19_LAUNCH_PROBES + V18_PATCH_PROBES + V18_LAUNCH_PROBES + V17_PATCH_PROBES + V17_LAUNCH_PROBES + V16_PATCH_PROBES + V16_LAUNCH_PROBES + V14_PATCH_PROBES + V14_LAUNCH_PROBES + V11_PATCH_PROBES + V10_PATCH_PROBES + (
     ("ignition_cut_v9_hook", 0x3D92A, bytes.fromhex("da0370dc")),
     ("ignition_cut_v9_coil_hook", 0x3D98E, bytes.fromhex("da0370dc")),
     ("ignition_cut_v9_control_hook", 0x2755A, bytes.fromhex("da03a0de")),
@@ -1072,21 +1140,82 @@ def _angle(raw: int) -> float | None:
     return round(raw * 0.375 - 23.625, 3) if raw <= 63 else None
 
 
-def _decode_ignition_cals(raw: bytes, revision=None) -> dict:
+def _fuel_calibration(raw, revision):
+    if revision in _PERCENT_REVISIONS:
+        result = {"fuel_multiplier_q12": raw, "fuel_correction_pct": None}
+        if 819 <= raw <= 7373:
+            percent = (raw - 4096) * 100 / 4096
+            whole = round(percent)
+            canonical = ((whole + 100) * 4096 + 50) // 100 == raw
+            result["fuel_correction_pct"] = whole if canonical else round(percent, 4)
+            if not canonical:
+                result["fuel_warning"] = "Imported fractional correction. Only raw 4096 is neutral."
+        return result
+    return {"fixed_ipw_mode": "stock" if raw == 0xFFFF else "fixed",
+            "fixed_ipw_ms": None if raw == 0xFFFF else round(raw * 0.00534, 4)}
+
+
+def _timing_controls(raw, angle, revision):
+    result = {"mode": {0: "absolute", 1: "relative"}.get(raw[0], "off"),
+            "relative_retard_deg": raw[1] * 0.375,
+            "absolute_cap_deg_btdc": (angle - 63) * 0.375,
+            "transition": "progressive" if len(raw) > 2 and raw[2] == 1 else "immediate"}
+    if (raw[0] == 0 and angle > 127) or (raw[0] == 1 and not 1 <= raw[1] <= 64):
+        if revision in ("V32", "V33"):
+            result["warning"] = "Invalid timing target. Firmware skips this source before selection."
+        elif raw[0] == 0:
+            result["warning"] = "Unsupported cap. This firmware can still apply it."
+        else:
+            result["warning"] = "Invalid relative retard. This source can take priority without retarding timing."
+    return result
+
+
+def _progressive_calibration(curve, settings, revision=None):
+    # Use the exact editor rounding rules. Old hosts without progressive
+    # descriptors never need this import for their historical profiles.
+    from engines.patcher.patch_ms41 import progressive_curve
+
+    width, peak = settings
+    erased = settings == b"\xff\xff" and curve == b"\xff" * 16
+    if erased:
+        width, peak = 0, 6
+        status = "erased"
+    elif width > 16 or not 1 <= peak <= 16:
+        status = "invalid_settings"
+    else:
+        status = "match" if curve == progressive_curve(width, peak) else "mismatch"
+    result = {
+        "range_rpm": width * 32 if width <= 16 else None,
+        "max_cuts_per_17": peak if 1 <= peak <= 16 else None,
+        "max_cut_pct": round(100 * peak / 17, 1) if 1 <= peak <= 16 else None,
+        "curve_status": status,
+    }
+    if status in ("mismatch", "invalid_settings"):
+        if revision in ("V31", "V32", "V33"):
+            warning = ("This limiter cannot request new progressive omissions with these settings. "
+                       if not width or status == "invalid_settings" else
+                       "In-range curve entries within the configured maximum can still change the ramp. ")
+        else:
+            warning = "The ECU uses the stored curve. A zero range alone cannot disable stale entries. "
+        result["warning"] = warning + "Rebuild this limiter's curve in the patch editor before use."
+    return result
+
+
+def _decode_ignition_cals(raw: bytes, revision=None, controls=b"") -> dict:
     ipw = _le(raw[3:5])
     return {
         "switch": _selector(raw[0]),
         "rpm": raw[1] * 32,
         "hysteresis_rpm": 0 if raw[2] == 0xFF else raw[2] * 32,
-        "fixed_ipw_mode": "stock" if ipw == 0xFFFF else "fixed",
-        "fixed_ipw_ms": None if ipw == 0xFFFF else round(ipw * 0.00534, 4),
-        **({"retard_range_rpm": raw[5] * 32,
+        **_fuel_calibration(ipw, revision),
+        **({"retard_range_rpm": raw[5] * 32, "timing": _timing_controls(controls[:3], raw[6], revision) if controls else None}
+           if revision in _PERCENT_REVISIONS else {"retard_range_rpm": raw[5] * 32,
             "fixed_angle_raw": f"0x{raw[6]:02X}",
             "fixed_angle_deg_btdc": _angle(raw[6])} if revision in ("V14", "V16", "V17", "V18", "V19", *_V20_LAYOUT_REVISIONS) else {}),
     }
 
 
-def _decode_launch_cals(raw: bytes, revision=None) -> dict:
+def _decode_launch_cals(raw: bytes, revision=None, controls=b"") -> dict:
     ipw = _le(raw[9:11])
     return {
         "switch": _selector(raw[0]),
@@ -1105,16 +1234,18 @@ def _decode_launch_cals(raw: bytes, revision=None) -> dict:
                          if revision in ("V14", "V16", "V17", "V18", "V19", *_V20_LAYOUT_REVISIONS) else
                          ("soft + 96" if raw[7] == 0xFF else "fixed"),
         "hysteresis_rpm": 0 if raw[8] == 0xFF else raw[8] * 32,
-        "fixed_ipw_mode": "stock" if ipw == 0xFFFF else "fixed",
-        "fixed_ipw_ms": None if ipw == 0xFFFF else round(ipw * 0.00534, 4),
+        **_fuel_calibration(ipw, revision),
         **({"fuel_hysteresis_b_rpm": None if raw[11] == 0xFF else raw[11] * 32,
             "fuel_hysteresis_a_rpm": None if raw[12] == 0xFF else raw[12] * 32,
             "fuel_hysteresis_default": "None means follow native calibration",
-            "fuel_cut_angle_raw": f"0x{raw[13]:02X}",
+            **({"fuel_timing": _timing_controls(controls[6:8], raw[13], revision) if controls else None,
+                "spark_timing": _timing_controls(controls[3:6], raw[15], revision) if controls else None,
+                "retard_range_rpm": raw[14] * 32}
+               if revision in _PERCENT_REVISIONS else {"fuel_cut_angle_raw": f"0x{raw[13]:02X}",
             "fuel_cut_angle_deg_btdc": _angle(raw[13]),
             "retard_range_rpm": raw[14] * 32,
             "ignition_cut_angle_raw": f"0x{raw[15]:02X}",
-            "ignition_cut_angle_deg_btdc": _angle(raw[15])}
+            "ignition_cut_angle_deg_btdc": _angle(raw[15])})}
            if revision in ("V14", "V16", "V17", "V18", "V19", *_V20_LAYOUT_REVISIONS) else {}),
     }
 
@@ -1144,7 +1275,7 @@ def _probe_read_blocks(profiles):
 def _patch_probe_snapshot(ds2) -> dict:
     if not _HAS_V21_HOOK_CHECKS:
         raise RuntimeError("Recorder requires the updated V21 patch catalog and application core.")
-    blocks = _probe_read_blocks((PATCH_PROBES, *V21_BUILDS.values()))
+    blocks = _probe_read_blocks((PATCH_PROBES, _V33_FIRST, _V30_FIRST, *V21_BUILDS.values()))
     image = bytearray(blocks[-1][0] + blocks[-1][1])
     progress = getattr(ds2, "progress", None)
     for i, (address, length) in enumerate(blocks):
@@ -1162,6 +1293,9 @@ def _patch_probe_snapshot(ds2) -> dict:
         }
 
     probes = {name: read_probe(address, expected) for name, address, expected in PATCH_PROBES}
+    if _V33_FIRST and all(image[a:a + len(data)] == data for _, a, data in _V33_FIRST):
+        probes.update({name: read_probe(address, data)
+                       for name, address, data in _V33_FIRST + _V30_FIRST})
     revision = _runtime_revision(probes)
     if revision == "V22" and not V23_PATCH_PROBES:
         raise RuntimeError("Update the application patch catalog to distinguish V22 from V23.")
@@ -1187,7 +1321,21 @@ def _required_probe_failures(probes: dict) -> list[str]:
         return ["No supported Ignition Cut revision matched the program bytes."]
     if _standalone_cut(probes, revision):
         return []
-    launch = {"V9": "V7", "V10": "V7", "V11": "V7", "V21": "V20", "V22": "V20", "V23": "V20"}.get(revision, revision)
+    if revision == "V33":
+        required = _V30_FIRST if _first_v33(probes) else V30_LAUNCH_PROBES
+        if required and all(probes.get(name, {}).get("matches") for name, _, _ in required):
+            return []
+        return ["Ignition Cut V33 detected. Launch Control V30 program bytes do not match the installed or stock layout."]
+    if revision == "V28":
+        if V25_LAUNCH_PROBES and all(probes.get(name, {}).get("matches") for name, _, _ in V25_LAUNCH_PROBES):
+            return []
+        return ["Ignition Cut V28 detected. Launch Control V25 program bytes do not match the installed or stock layout."]
+    if revision == "V27":
+        for profile in (V25_LAUNCH_PROBES, V24_LAUNCH_PROBES):
+            if profile and all(probes.get(name, {}).get("matches") for name, _, _ in profile):
+                return []
+        return ["Ignition Cut V27 detected. Launch Control V25 or V24 program bytes do not match the installed or stock layout."]
+    launch = {"V32": "V29", "V31": "V28", "V30": "V27", "V29": "V26", "V9": "V7", "V10": "V7", "V11": "V7", "V21": "V20", "V22": "V20", "V23": "V20", "V24": "V20", "V25": "V22", "V26": "V23"}.get(revision, revision)
     required = [name for name, _, _ in PATCH_PROBES
                 if name.startswith(f"launch_control_{launch.lower()}_")]
     if required and all(probes.get(name, {}).get("matches", False) for name in required):
@@ -1204,8 +1352,20 @@ def _v21_build(probes):
     return None
 
 
+def _first_v33(probes):
+    return bool(_V33_FIRST) and all(probes.get(name, {}).get("matches") for name, _, _ in _V33_FIRST)
+
+
+def _ignition_fingerprint(probes, revision, build):
+    if revision == "V33" and _first_v33(probes):
+        return _V33_FIRST_HASH
+    return _EDITS_SHA256_BY_REVISION.get(revision, _V21_EDITS_SHA256.get(build))
+
+
 def _runtime_revision(probes: dict) -> str | None:
-    for revision, profile in (("V23", V23_PATCH_PROBES), ("V22", V22_PATCH_PROBES)):
+    if _first_v33(probes):
+        return "V33"
+    for revision, profile in (("V33", V33_PATCH_PROBES), ("V32", V32_PATCH_PROBES), ("V31", V31_PATCH_PROBES), ("V30", V30_PATCH_PROBES), ("V29", V29_PATCH_PROBES), ("V28", V28_PATCH_PROBES), ("V27", V27_PATCH_PROBES), ("V26", V26_PATCH_PROBES), ("V25", V25_PATCH_PROBES), ("V24", V24_PATCH_PROBES), ("V23", V23_PATCH_PROBES), ("V22", V22_PATCH_PROBES)):
         if profile and all(probes.get(name, {}).get("matches") for name, _, _ in profile):
             return revision
     if _v21_build(probes):
@@ -1292,7 +1452,10 @@ def _decode_knock_guard(raw, revision="V17"):
     }
 
 
-def _decode_fixed_ipw_state(value):
+def _decode_fixed_ipw_state(value, revision=None):
+    if revision in _PERCENT_REVISIONS:
+        return {"fuel_correction_state_raw": f"0x{value:02X}",
+                "fuel_correction_state": {0xA0: "native", 0xA1: "correction published"}.get(value, "unknown")}
     return {
         "fixed_ipw_state_raw": f"0x{value:02X}",
         "fixed_ipw_state": {0xA0: "native", 0xA1: "fixed base override",
@@ -1346,7 +1509,7 @@ def _identity_snapshot(ds2) -> tuple[bytes, dict]:
         "ignition_hook_revision": revision,
         "ignition_v21_build": build,
         "ignition_v21_edits_sha256": _V21_EDITS_SHA256.get(build),
-        "ignition_edits_sha256": _EDITS_SHA256_BY_REVISION.get(revision, _V21_EDITS_SHA256.get(build)),
+        "ignition_edits_sha256": _ignition_fingerprint(probes, revision, build),
         "standalone_ignition_cut": _standalone_cut(probes, revision),
     }
 
@@ -1475,7 +1638,7 @@ def _recovery_evidence_snapshot(ds2) -> dict:
         "ignition_hook_revision": revision,
         "ignition_v21_build": build,
         "ignition_v21_edits_sha256": _V21_EDITS_SHA256.get(build),
-        "ignition_edits_sha256": _EDITS_SHA256_BY_REVISION.get(revision, _V21_EDITS_SHA256.get(build)),
+        "ignition_edits_sha256": _ignition_fingerprint(probes, revision, build),
         "standalone_ignition_cut": standalone,
         "post_reconnect_values": {
             "cut_state_raw": f"0x{cut_state[0]:02X}",
@@ -1496,10 +1659,13 @@ def _recovery_evidence_snapshot(ds2) -> dict:
     }
 
 
-def _slow_snapshot(ds2, phase: str, revision: str | None = None, report=None, standalone=False) -> dict:
+def _slow_snapshot(ds2, phase: str, revision: str | None = None, report=None, standalone=False,
+                   *, launch_v25=False) -> dict:
     raw, read_evidence = {}, {}
-    reads = tuple(row for row in _slow_reads_for_revision(revision)
-                  if not standalone or row[0] not in ("launch_cals", "launch_fuel_stage_owner", "launch_armed_latch"))
+    reads = _slow_reads_for_revision(revision, standalone=standalone, launch_v25=launch_v25)
+    if standalone:
+        reads = tuple(row for row in reads if row[0] not in (
+            "launch_cals", "launch_fuel_stage_owner", "launch_armed_latch"))
     for name, address, length in reads:
         read_evidence[name] = {}
         observation = {"type": "slow_read", "snapshot_phase": phase,
@@ -1521,6 +1687,42 @@ def _slow_snapshot(ds2, phase: str, revision: str | None = None, report=None, st
     live_reason = _le(raw["self_test_live"])
     cut = raw["cut_state_and_recovery"][0]
     cut_valid = (cut & 0xF0) == 0xA0
+
+    controls = raw.get("timing_controls")
+    ignition = _decode_ignition_cals(raw["ignition_cals"], revision, controls)
+    launch = None if standalone else _decode_launch_cals(raw["launch_cals"], revision, controls)
+    coolant = {}
+    if "coolant_limits" in raw:
+        for index, cals in enumerate((ignition, launch)):
+            if cals is not None:
+                cals["maximum_coolant_c"] = _coolant_limit(raw["coolant_limits"][index])
+        coolant = {
+            "limiter_coolant_c": raw["coolant_sample"][2] * 0.75 - 48,
+            "coolant_adc": _le(raw["coolant_sample"][:2]),
+            "coolant_pending": raw["coolant_pending"][0],
+            "coolant_held": bool(_le(raw["coolant_hold"]) & 0x1000),
+            "coolant_fault_active": bool(raw["diagnostic_flags"][0] & 64),
+            "coolant_plausibility_fault": bool(raw["coolant_plausibility"][0] & 128),
+            "ignition_coolant_status": _coolant_state(raw["coolant_states"][0], cut_valid),
+            "launch_coolant_status": None if standalone else _coolant_state(raw["coolant_states"][1], cut_valid),
+        }
+    if "launch_release" in raw:
+        value = raw["launch_release"][0]
+        launch["release_mode"] = "release_with_switch" if value == 0 else "hold_through_rollout"
+        launch["release_setting_applies"] = raw["launch_cals"][0] in (1, 2, 4)
+        if value not in (0, 255):
+            launch["release_warning"] = "Nonstandard release value. Firmware treats any nonzero value as hold."
+    if "progressive_curves" in raw:
+        block = raw["progressive_curves"]
+        settings = raw["progressive_settings"] if standalone else block[33:]
+        ignition["progressive_cut"] = _progressive_calibration(block[:16], settings[:2], revision)
+        if launch is not None:
+            launch["progressive_cut"] = _progressive_calibration(block[17:33], settings[2:], revision)
+        # V29 indexed the gap when neither source qualified. V30 bypasses it.
+        if revision == "V29" and 1 <= block[16] <= 16:
+            ignition["inactive_slot_warning"] = (
+                f"V29 can omit {block[16]}/17 sparks with neither limiter requesting cut. "
+                "Upgrade to V33 or repair the ignition curve before use.")
 
     return {
         "type": phase,
@@ -1636,10 +1838,11 @@ def _slow_snapshot(ds2, phase: str, revision: str | None = None, report=None, st
             "coil_monitor_switches_1023d": raw[
                 "coil_monitor_switches"].hex(),
         },
-        **(_decode_fixed_ipw_state(raw["fixed_ipw_state"][0]) if revision in ("V18", "V19", *_V20_LAYOUT_REVISIONS) else {}),
-        "ignition_cut_cals": _decode_ignition_cals(raw["ignition_cals"], revision),
-        "launch_control_cals": None if standalone else _decode_launch_cals(raw["launch_cals"], revision),
+        **(_decode_fixed_ipw_state(raw["fixed_ipw_state"][0], revision) if revision in ("V18", "V19", *_V20_LAYOUT_REVISIONS) else {}),
+        "ignition_cut_cals": ignition,
+        "launch_control_cals": launch,
         "limiter_context": {
+            **coolant,
             "native_fuel_limiter_active": bool(raw["native_fuel_limiter"][0] & 0x80),
             "effective_soft_threshold_rpm": raw["effective_soft_rpm"][0] * 32,
             "launch_armed": None if standalone else bool(raw["launch_armed_latch"][0] & 0x40),
@@ -1725,6 +1928,13 @@ def decode_batch_payload(raw: bytes, layout=BATCH_LAYOUT, revision=None, standal
             "front_o2_b2_v": (round((values["front_o2_b2"] & 0x03FF) * 5 / 1023, 4)
                               if "front_o2_b2" in values else None),
     }
+    if "cut_ect" in values:
+        decoded.update(
+            limiter_coolant_c=values["cut_ect"] * 0.75 - 48,
+            coolant_adc=values["cut_ect_adc"],
+            coolant_pending=values["cut_ect_pending"],
+            ignition_coolant_status=_coolant_state(values["cut_ect_status"], cut_valid),
+            launch_coolant_status=None if standalone else _coolant_state(values["launch_ect_status"], cut_valid))
     if "input_82" in values:
         decoded["input_82"] = bool(values["input_82"] & 0x80)
     if "wbo_telemetry" in values:
@@ -1745,7 +1955,7 @@ def decode_batch_payload(raw: bytes, layout=BATCH_LAYOUT, revision=None, standal
         decoded.update(_decode_knock_guard(
             [values[name] for name, _address, _length in guard_layout], revision))
     if "fixed_ipw_state" in values:
-        decoded.update(_decode_fixed_ipw_state(values["fixed_ipw_state"]))
+        decoded.update(_decode_fixed_ipw_state(values.pop("fixed_ipw_state") if revision in _PERCENT_REVISIONS else values["fixed_ipw_state"], revision))
     if standalone:
         for key in ("launch_armed", "launch_ignition_cut", "launch_fuel_cut",
                     "launch_tps_threshold_pct"):
@@ -1762,7 +1972,13 @@ def _status_line(sample: dict) -> str:
     )
     recovery = (f"  recovery={value['cut_recovery_pending_raw']}"
                 if "cut_recovery_pending_raw" in value else "")
-    fuel_state = (f"  fuel={value['fixed_ipw_state']}" if "fixed_ipw_state" in value else "")
+    state = value.get("fuel_correction_state", value.get("fixed_ipw_state"))
+    fuel_state = f"  fuel={state}" if state else ""
+    coolant = ""
+    if "limiter_coolant_c" in value:
+        coolant = f"  ECT={value['limiter_coolant_c']:.2f}C  IC={value['ignition_coolant_status']}"
+        if value["launch_coolant_status"] is not None:
+            coolant += f"  LC={value['launch_coolant_status']}"
     return (
         f"{sample['elapsed_s']:6.2f}s  rpm={value['rpm']:4d}  "
         f"cut={value['cut_state_raw']}  fuel limiter={int(value['native_limiter_active'])}  "
@@ -1772,7 +1988,7 @@ def _status_line(sample: dict) -> str:
         f"stage={value['fuel_cut_stage']}  "
         f"bank base IPW={value['final_ipw_b1_ms']:.2f}/{value['final_ipw_b2_ms']:.2f}ms  "
         f"STFT={value['stft_b1_pct']:+.1f}/{value['stft_b2_pct']:+.1f}%"
-        f"{wideband}{recovery}{fuel_state}"
+        f"{wideband}{recovery}{fuel_state}{coolant}"
     )
 
 
@@ -1823,15 +2039,24 @@ def run_capture(args) -> int:
         _write_record(report, {
             "type": "start",
             "schema": "bimmerstein-ms413-diagnostic-v5",
-            "recorder_version": "19",
+            "recorder_version": "31",
             "supported_family": "MS41.3 / exact SS1v2 program signature",
             "measurement_notes": {
                 "native_fuel_limiter": "Native fuel-limiter episode, including fuel-mode launch. "
                                        "The active flag alone does not identify its threshold source.",
-                "timing_state": "V17–V23 C3 means the limiter timing constraint is active. "
+                "coolant_protection": "V33 and Launch V30 use processed ECT on the calibration scale. "
+                                      "Held or substituted readings can appear plausible. Check each status. "
+                                      "Fuel Launch is independent of coolant protection.",
+                "timing_state": "V17–V33 C3 means the limiter timing constraint is active. "
                                 "The native protected angle may win or tie; no physical spark timing is measured.",
                 "launch_latch": "Throttle below minimum or speed at/above maximum releases launch. "
-                                "Arming requires speed below arm speed; switch release alone retains the latch.",
+                                "Arming requires speed below arm speed. For physical switches, "
+                                "release_with_switch disarms on the next input check. "
+                                "hold_through_rollout keeps launch armed after switch release. "
+                                "See launch_control_cals.release_mode when supported.",
+                "progressive_cut": "V29 and V30 can use stale entries at zero range. V31 through V33 enforce "
+                                   "range and maximum, but in-range entries can change the ramp. Erased "
+                                   "settings show editor defaults. Samples cannot measure the omission rate.",
                 "sampling": "Telegram values are acquired together but are not an atomic engine-event trace. "
                             "Calibration and slow context snapshots are read sequentially.",
             },
@@ -1872,14 +2097,15 @@ def run_capture(args) -> int:
 
             revision = identity["ignition_hook_revision"]
             standalone = identity.get("standalone_ignition_cut", False)
+            launch_v25 = _v27_uses_launch_v25(revision, identity["patch_probes"])
             if recovery_tracking and revision not in ("V10", "V11", "V14", "V16", "V17", "V18", "V19", *_V20_LAYOUT_REVISIONS):
-                raise RuntimeError("Recovery tracking requires a supported V10/V11/V14/V16/V17/V18/V19/V20/V21/V22/V23 layout")
+                raise RuntimeError("Recovery tracking requires a supported V10/V11/V14/V16/V17/V18/V19/V20/V21/V22/V23/V24/V25/V26/V27/V28/V29/V30/V31/V32/V33 layout")
             if recovery_tracking and revision in ("V14", "V16", "V17", "V18", "V19", *_V20_LAYOUT_REVISIONS):
                 batch_layout = _batch_layout_for_revision(
                     V20_RECOVERY_BATCH_LAYOUT if revision in _V20_LAYOUT_REVISIONS else
                     V18_RECOVERY_BATCH_LAYOUT if revision in ("V18", "V19") else
                     V17_RECOVERY_BATCH_LAYOUT if revision == "V17" else V14_RECOVERY_BATCH_LAYOUT,
-                    revision)
+                    revision, standalone)
                 _write_record(report, {
                     "type": "batch_layout", "ignition_hook_revision": revision,
                     "note": f"{revision} timing state/source replaces fast bank-2 O2 voltage; "
@@ -1888,7 +2114,7 @@ def run_capture(args) -> int:
                     "batch_layout": [{"name": name, "address": f"0x{address:04X}", "length": length}
                                      for name, address, length in batch_layout],
                 })
-            batch_layout = _batch_layout_for_revision(batch_layout, revision)
+            batch_layout = _batch_layout_for_revision(batch_layout, revision, standalone)
             if revision in ("V16", "V17", "V18", "V19", *_V20_LAYOUT_REVISIONS) and not recovery_tracking:
                 _write_record(report, {
                     "type": "batch_layout", "ignition_hook_revision": revision,
@@ -1896,7 +2122,8 @@ def run_capture(args) -> int:
                                      for name, address, length in batch_layout],
                 })
             progress("Reading baseline measurements and faults", 0, 0)
-            _write_record(report, _slow_snapshot(ds2, "preflight", revision, report, standalone))
+            _write_record(report, _slow_snapshot(
+                ds2, "preflight", revision, report, standalone, launch_v25=launch_v25))
             coil_before = _coil_shadow_snapshot(ds2, "preflight")
             _write_record(report, coil_before)
             ready = True
@@ -1992,6 +2219,7 @@ def run_capture(args) -> int:
                     if (revision != prior_revision
                             or recovery.get("ignition_v21_build") != identity.get("ignition_v21_build")
                             or recovery.get("standalone_ignition_cut", False) != standalone
+                            or _v27_uses_launch_v25(revision, recovery["patch_probes"]) != launch_v25
                             or _required_probe_failures(recovery["patch_probes"])):
                         raise RuntimeError(
                             "ignition/launch hook profile changed after reconnect; "
@@ -1999,7 +2227,8 @@ def run_capture(args) -> int:
                     ready = True
                     _write_record(
                         report,
-                        _slow_snapshot(ds2, "transport_recovery", revision, report, standalone),
+                        _slow_snapshot(ds2, "transport_recovery", revision, report, standalone,
+                                       launch_v25=launch_v25),
                     )
                     if args.seconds > 0 and time.monotonic() >= deadline:
                         break
@@ -2072,7 +2301,8 @@ def run_capture(args) -> int:
                 try:
                     coil_after = _coil_shadow_snapshot(ds2, "postflight")
                     _write_record(report, coil_after)
-                    _write_record(report, _slow_snapshot(ds2, "postflight", revision, report, standalone))
+                    _write_record(report, _slow_snapshot(
+                        ds2, "postflight", revision, report, standalone, launch_v25=launch_v25))
                 except Exception as post_error:
                     post_text = f"{type(post_error).__name__}: {post_error}"
                     _write_record(report, {

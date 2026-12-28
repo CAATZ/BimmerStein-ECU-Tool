@@ -38,6 +38,7 @@ def window(qapp, tmp_path, monkeypatch):
     window = gui.MS41FlashGUI()
     yield window
     window._ds2 = None
+    monkeypatch.setattr(window, "_confirm_close_drafts", lambda: True)
     window.close()
     window.deleteLater()
     QApplication.sendPostedEvents(window, QEvent.DeferredDelete)
@@ -523,6 +524,27 @@ def test_retry_worker_uses_retained_backend_and_reports_completion(window, monke
     assert completed[0][0] == "Recovery Complete"
     window._set_all_buttons_enabled(True)
     assert window.btn_write_tune.isEnabled() and window.btn_native_recovery.isHidden()
+
+
+@pytest.mark.parametrize("family", ["MS42", "MS43"])
+def test_unconfirmed_reset_removes_stale_adaptations(window, monkeypatch, worker_runner, family):
+    ecu = connect(window, family)
+    ecu.adaptation_groups = {"Idle": 1}
+
+    def fail(groups):
+        raise OSError("reset timeout")
+
+    ecu.clear_adaptations = fail
+    window._show_adaptations({"values": [("Idle", 12, "%")]})
+    monkeypatch.setattr(QInputDialog, "getItem", lambda *a: ("Idle", True))
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.Yes)
+    errors = []
+    monkeypatch.setattr(QMessageBox, "critical", lambda *a: errors.append(a[2]))
+    window._ms42_ms43_adaptations()
+    assert errors == ["reset timeout"]
+    assert window.lbl_adapt_status.text() == "Adaptation reset not confirmed"
+    assert not window._ms42_ms43_adapt_values.rowCount()
+    assert all(group.isHidden() for group in window._ms41_adaptation_groups)
 
 
 @pytest.mark.parametrize("family", ["MS42", "MS43"])

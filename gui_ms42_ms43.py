@@ -3,15 +3,17 @@
 from operator_text import OperatorText
 import gui_language as ui_language
 from pathlib import Path
+from hashlib import sha256
 from html import escape
 
 from PyQt5.QtWidgets import (
-    QCheckBox, QFileDialog, QInputDialog, QMessageBox, QHBoxLayout, QLabel, QPlainTextEdit,
+    QCheckBox, QFileDialog, QInputDialog, QMessageBox, QLabel, QPlainTextEdit,
     QScrollArea, QVBoxLayout, QWidget,
 )
 
 import ms42_ms43_image as images
 from gui_image_output import timestamped_bin_name, write_bin
+from gui_controls import ResponsiveRow, typed_confirmation
 from ms42_ms43_resident import SUPPORTED_SOFTWARE
 from gui_ms42_ms43_config import MS42MS43ConfigDesktop
 from gui_ms42_ms43_storage import MS42MS43StorageDesktop
@@ -82,10 +84,6 @@ class MS42MS43Desktop(MS42MS43StorageDesktop, MS42MS43ConfigDesktop):
             "on 29F400 TOP, with automatic baud fallback. A full 256 KB backup can be created "
             "first and reused without a second ECU read.")
         ui_language.bind(self.id_vin_current, "placeholderText", "Read BOOT Identity first")
-        if hasattr(self, "_ms41_adaptation_groups"):
-            for group in self._ms41_adaptation_groups:
-                group.show()
-            self._ms42_ms43_adapt_values.hide()
         if hasattr(self, "_ms41_boot_identity_choice"):
             self.chk_boot_preserve_identity.setChecked(self._ms41_boot_identity_choice)
             del self._ms41_boot_identity_choice
@@ -146,10 +144,7 @@ class MS42MS43Desktop(MS42MS43StorageDesktop, MS42MS43ConfigDesktop):
         self._ecu_softbsl_hook_present = False
         self._ecu_calguard_recovery_ready = False
         self._ecu_chip_sig = b""
-        for group in self._ms41_adaptation_groups:
-            group.hide()
-        self._ms42_ms43_adapt_values.setRowCount(0)
-        self._ms42_ms43_adapt_values.show()
+        self._clear_adaptation_measurements()
         self._last_ident_raw = info.get("raw_ident", b"")
         self.chk_bootloader_write.setChecked(False)
         self.id_ews_frames.setPlainText("Choose Synchronize EWS or Reset Start Value.")
@@ -179,9 +174,7 @@ class MS42MS43Desktop(MS42MS43StorageDesktop, MS42MS43ConfigDesktop):
         for field in ("ECU Number", "ISN Data", "Reported BMW Part Number"):
             self._info_field_names[field].show()
             self._info_labels[field].show()
-        for label in self._info_labels.values():
-            label.setText("—")
-            label.setToolTip("")
+        self._clear_info_labels()
         for key, value in {
             "ECU Family": info["family"],
             "Reported ECU Identifier": info.get("hardware_id") or self._ecu_id or "Unavailable",
@@ -398,6 +391,8 @@ class MS42MS43Desktop(MS42MS43StorageDesktop, MS42MS43ConfigDesktop):
         ecu = self._ds2
         target_identity = (images.image_identity(ecu._pending_image, ecu.family)
                            if operation == "full" else None)
+        identity_replaced = (getattr(ecu, "_pending_write_boot", False)
+                             and not getattr(ecu, "_pending_preserve_identity", True))
 
         def task(log_fn, progress_fn):
             with ecu.transfer():
@@ -405,7 +400,7 @@ class MS42MS43Desktop(MS42MS43StorageDesktop, MS42MS43ConfigDesktop):
 
         def flash_done(_result):
             if target_identity is not None:
-                self._ms42_ms43_written_revision(ecu, target_identity)
+                self._ms42_ms43_written_revision(ecu, target_identity, identity_replaced)
             self._show_flash_complete("Recovery Complete", "Programming completed.")
 
         self._run_task(task, on_success=(self._ms42_ms43_storage_restored if storage_write else
@@ -415,7 +410,7 @@ class MS42MS43Desktop(MS42MS43StorageDesktop, MS42MS43ConfigDesktop):
             on_failure=self._ms42_ms43_storage_failed if storage_write else
             (lambda error: self._ms42_ms43_vin_failed(
                 error, virginizing=operation == "virginize")) if identity_write else
-            (lambda error: self._ms42_ms43_flash_failed(error, ecu, target_identity)))
+            (lambda error: self._ms42_ms43_flash_failed(error, ecu, target_identity, identity_replaced)))
 
     def _ms42_ms43_update_vin(self):
         from ms42_ms43_vin import encode_vin, VIN_WRITE_SOFTWARE, PAIRING_STATUS
@@ -624,17 +619,21 @@ class MS42MS43Desktop(MS42MS43StorageDesktop, MS42MS43ConfigDesktop):
         self._log(OperatorText('VIN written and verified: {0}', info['vin']), "ok")
         QMessageBox.information(self, ui_language.tr("VIN Write Complete"), ui_language.tr('VIN written and verified:\n\n{0}', info['vin']))
 
+    def _confirm_family_ram_read(self, force_slow):
+        ecu = self._ds2
+        link = getattr(ecu, "transport", None)
+        ram_candidate = (not force_slow
+                         and hasattr(getattr(link, "_ser", None), "parity")
+                         and self._ecu_cal_id in SUPPORTED_SOFTWARE[ecu.family])
+        return not ram_candidate or self._confirm_ram_read()
+
     def _ms42_ms43_read(self, mode, *, on_archived=None):
         ecu = self._ds2
         software = self._ecu_cal_id
         size = images.FULL_SIZE if mode == "full" else ecu.profile.partial_size
         label = f"{'Full ROM image' if mode == 'full' else 'Calibration'} ({size // 1024} KB)"
         force_slow = self.chk_force_slow_ds2.isChecked()
-        link = getattr(ecu, "transport", None)
-        ram_candidate = (not force_slow
-                         and hasattr(getattr(link, "_ser", None), "parity")
-                         and software in SUPPORTED_SOFTWARE[ecu.family])
-        if ram_candidate and not self._confirm_ram_read():
+        if not self._confirm_family_ram_read(force_slow):
             return
         entry = None
         archive_error = None
@@ -713,6 +712,8 @@ class MS42MS43Desktop(MS42MS43StorageDesktop, MS42MS43ConfigDesktop):
         ranges.append((profile.calibration_offset,
                        profile.calibration_offset + profile.calibration_write_length))
         include_boot = self.chk_bootloader_write.isChecked() and self.chk_bootloader_write.isEnabled()
+        if include_boot and self._family_boot_incomplete(original):
+            return self._incomplete_boot_message()
         for sector in BOOT_WRITE_SECTORS:
             start, end = SECTORS[sector:sector + 2]
             if not include_boot and original[start:end] != image[start:end]:
@@ -730,8 +731,36 @@ class MS42MS43Desktop(MS42MS43StorageDesktop, MS42MS43ConfigDesktop):
             previous = end
         return None
 
+    def _family_boot_incomplete(self, data, source=None):
+        """Recognize known incomplete captures, including exact copies reopened outside Bins."""
+        if data is None or len(data) != images.FULL_SIZE:
+            return False
+
+        def masked(label):
+            return label == "ECU diagnostic read" or label.endswith("(diagnostic DS2 read, protected bytes masked)")
+
+        if source and masked(source):
+            return True
+        digest = sha256(data).hexdigest()
+        labels = {entry.source for entry in self._backup_mgr.entries if entry.sha256 == digest}
+        labels.add(source or "")
+        if labels.intersection({"ECU RAM loader read", "ECU RAM agent read", "BSL-Unbricker read",
+                                "Hardware BSL raw flash read"}) or any(s.endswith("(raw RAM read)") for s in labels):
+            return False
+        return any(masked(s) for s in labels)
+
+    def _edited_image_source(self, label, original, *, diagnostic=False):
+        if diagnostic or self._family_boot_incomplete(original):
+            return label + " (diagnostic DS2 read, protected bytes masked)"
+        return label
+
+    @staticmethod
+    def _incomplete_boot_message():
+        return ui_language.tr(
+            "This diagnostic backup contains unread boot bytes. Use a raw RAM or hardware BSL read for boot replacement. Program and calibration writes remain available.")
+
     def _ms42_ms43_write(self, data, filename, mode, *, checksum_context=None, live_config_checksum=None,
-                         config_backup=None, config_changes=None, config_keep_copy=False):
+                         config_backup=None, config_changes=None, config_keep_copy=False, source=None):
         if config_backup is not None and not config_backup.is_current(self._ds2):
             self._log("The ECU connection or flash image changed. Read the configuration again.", "warn")
             return
@@ -753,11 +782,15 @@ class MS42MS43Desktop(MS42MS43StorageDesktop, MS42MS43ConfigDesktop):
         if write_boot and force_slow:
             QMessageBox.warning(self, ui_language.tr("Boot Update Unavailable"), ui_language.tr("Boot updates require the custom RAM agent."))
             return
+        if write_boot and self._family_boot_incomplete(data, source):
+            QMessageBox.warning(self, ui_language.tr("Boot Update Unavailable"), self._incomplete_boot_message())
+            return
         if write_boot:
-            text, accepted = QInputDialog.getText(
+            accepted = typed_confirmation(
                 self, ui_language.tr("BRICK-CLASS — Boot-Region Write"),
-                ui_language.tr('This will overwrite the {0} boot code via the RAM agent. An interrupted boot write can require hardware recovery.\n\nType  WRITE BOOT  to proceed:', ecu.family))
-            if not accepted or text.strip() != "WRITE BOOT":
+                ui_language.tr('This will overwrite the {0} boot code via the RAM agent. An interrupted boot write can require hardware recovery.\n\nType  WRITE BOOT  to proceed:', ecu.family),
+                "WRITE BOOT")
+            if not accepted:
                 self._log("Full ROM write cancelled — boot-region confirmation declined.", "warn")
                 return
         voltage = self._prewrite_battery_notice()
@@ -831,7 +864,7 @@ class MS42MS43Desktop(MS42MS43StorageDesktop, MS42MS43ConfigDesktop):
                 self._ms42_ms43_config_key = None
                 self._update_config_buttons()
             if mode == "full":
-                self._ms42_ms43_written_revision(ecu, target_identity)
+                self._ms42_ms43_written_revision(ecu, target_identity, write_boot and not preserve_identity)
             self._refresh_backup_table()
             message = ("Programming completed. Turn ignition OFF, wait 10 seconds, "
                        "then turn ignition ON and reconnect.")
@@ -839,13 +872,13 @@ class MS42MS43Desktop(MS42MS43StorageDesktop, MS42MS43ConfigDesktop):
             self._show_flash_complete("Write Complete", "Programming completed.")
         self._run_state_changing_task(task, on_success=done,
             on_failure=lambda error: self._ms42_ms43_flash_failed(
-                error, ecu, target_identity if mode == "full" else None))
+                error, ecu, target_identity if mode == "full" else None, write_boot and not preserve_identity))
 
-    def _ms42_ms43_written_revision(self, ecu, info):
+    def _ms42_ms43_written_revision(self, ecu, info, identity_replaced=False):
         """Refresh revision-bound views from a completed full write, without rereading the ECU."""
-        if self._ds2 is not ecu or self._ecu_cal_id == info["software_id"]:
+        if self._ds2 is not ecu or (self._ecu_cal_id == info["software_id"] and not identity_replaced):
             return
-        self._invalidate_current_full_read("ECU software changed")
+        self._invalidate_current_full_read("ECU software or identity changed")
         self._identity_isn = self._identity_isn_key = None
         self._session_backup_read = False
         self._reset_live_config_state()
@@ -854,16 +887,16 @@ class MS42MS43Desktop(MS42MS43StorageDesktop, MS42MS43ConfigDesktop):
         self._ecu_cal_id = info["software_id"]
         self._ecu_vin = ""
         self._ecu_identity_source = None
-        self._ms42_ms43_adapt_values.setRowCount(0)
+        self._clear_adaptation_measurements()
         self._ms42_ms43_show_info(info)
         self._reset_diag_scan(True)
         self._ms42_ms43_controls()
 
-    def _ms42_ms43_flash_failed(self, error, ecu, target_identity):
+    def _ms42_ms43_flash_failed(self, error, ecu, target_identity, identity_replaced=False):
         if getattr(error, "programming_completed", False):
             state = getattr(error, "state", None) or getattr(ecu, "write_state", None)
             if target_identity is not None and (state is None or state.completed):
-                self._ms42_ms43_written_revision(ecu, target_identity)
+                self._ms42_ms43_written_revision(ecu, target_identity, identity_replaced)
             QMessageBox.warning(self, ui_language.tr("Programming Completed — Follow-up Failed"), ui_language.operator_message(error))
         else:
             QMessageBox.critical(self, ui_language.tr("Operation Failed"), ui_language.operator_message(error))
@@ -872,14 +905,17 @@ class MS42MS43Desktop(MS42MS43StorageDesktop, MS42MS43ConfigDesktop):
         from ms42_ms43_live import read_adaptations
 
         groups = self._ds2.adaptation_groups
+        choices = ["All listed adaptations", *groups]
+        display_choices = [ui_language.tr(choice) for choice in choices]
         choice, accepted = QInputDialog.getItem(
             self, ui_language.tr("Clear Adaptations"), ui_language.tr("Select learned values to reset:"),
-            ["All listed adaptations", *groups], 0, False)
+            display_choices, 0, False)
         if not accepted:
             return
+        choice = choices[display_choices.index(choice)]
         selected = list(groups) if choice == "All listed adaptations" else [choice]
         if QMessageBox.question(
-                self, ui_language.tr("Clear Adaptations"), ui_language.tr('Clear {0}?\nThe ECU will relearn these values during operation.', choice.lower()),
+                self, ui_language.tr("Clear Adaptations"), ui_language.tr('Clear {0}?\nThe ECU will relearn these values during operation.', ui_language.tr(choice).lower()),
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         def task(log_fn, progress_fn):
@@ -893,19 +929,19 @@ class MS42MS43Desktop(MS42MS43StorageDesktop, MS42MS43ConfigDesktop):
             values, error = result
             warnings = values.get("errors", ()) if values is not None else ()
             if values is None:
-                self._show_adaptations({"values": []})
-                message = f"{choice} reset accepted. Readback failed: {error}"
+                self._clear_adaptation_measurements()
+                message = OperatorText("{0} reset accepted. Readback failed: {1}", OperatorText(choice), error)
             else:
                 self._show_adaptations(values)
-                message = f"{choice} reset accepted. Displayed values refreshed."
+                message = OperatorText("{0} reset accepted. Displayed values refreshed.", OperatorText(choice))
                 if warnings:
-                    message += " Some values are unavailable."
+                    message = OperatorText("{0}{1}", message, OperatorText(" Some values are unavailable."))
                     for warning in warnings:
                         self._log(str(warning), "warn")
-            self.lbl_adapt_status.setText(message)
+            self.lbl_adapt_status.setText(ui_language.operator_message(message))
             self._log(message, "warn" if error or warnings else "ok")
 
-        self._run_state_changing_task(task, on_success=done)
+        self._run_state_changing_task(task, on_success=done, on_failure=self._adaptation_reset_failed)
 
     def _ms42_ms43_ews(self, reset=False):
         label = "Reset EWS Start Value" if reset else "Synchronize EWS"
@@ -947,12 +983,12 @@ class MS42MS43Desktop(MS42MS43StorageDesktop, MS42MS43ConfigDesktop):
             if clear:
                 message = (f"Clear accepted — confirmation read failed: {error}" if error else
                            f"Clear accepted — {len(memory.stored)} stored, {len(memory.shadow)} shadow fault(s) remain.")
-                self.lbl_dtc_count.setText(message)
+                self.lbl_dtc_count.setText(ui_language.operator_message(message))
                 self.lbl_dtc_count.setStyleSheet("color:#e8c46a; padding:4px;" if error
                                                 else "color:#5f5; padding:4px;")
                 self._log(message, "warn" if error else "ok")
         def failed(error):
-            self.lbl_dtc_count.setText("Clear not confirmed" if clear else "Read failed — no current results")
+            ui_language.bind(self.lbl_dtc_count, "text", "Clear not confirmed" if clear else "Read failed — no current results")
             self.lbl_dtc_count.setStyleSheet("color:#e8c46a; padding:4px;")
             QMessageBox.critical(self, ui_language.tr("Fault Clear Failed" if clear else "Fault Read Failed"), ui_language.operator_message(error))
 
@@ -960,7 +996,7 @@ class MS42MS43Desktop(MS42MS43StorageDesktop, MS42MS43ConfigDesktop):
         self.cb_dtc_memory.setEnabled(False)
         self.cb_dtc_memory.setCurrentIndex(0)
         self._show_dtc_memory()
-        self.lbl_dtc_count.setText("Clearing faults…" if clear else "Reading faults…")
+        ui_language.bind(self.lbl_dtc_count, "text", "Clearing faults…" if clear else "Reading faults…")
         self.lbl_dtc_count.setStyleSheet("color:#aaa; padding:4px;")
         runner = self._run_state_changing_task if clear else self._run_task
         if runner(task, on_success=done, on_failure=failed) is False:
@@ -1000,10 +1036,12 @@ class MS42MS43Desktop(MS42MS43StorageDesktop, MS42MS43ConfigDesktop):
         body.setContentsMargins(0, 0, 0, 0)
         controls = QWidget()
         controls_layout = QVBoxLayout(controls)
+        controls_layout.setContentsMargins(12, 12, 12, 12)
+        controls_layout.setSpacing(12)
         note = ui_language.caption(QLabel("Read identity and programming history, or back up the memory selected below."))
         note.setWordWrap(True)
         controls_layout.addWidget(note)
-        row = QHBoxLayout()
+        row = ResponsiveRow()
         self._ms42_ms43_data_read = self._op_btn("Read Identity / History", "#1e5080", self._ms42_ms43_read_data)
         self._ms42_ms43_data_load = self._op_btn("Load Report…", "#3d3d3d", self._ms42_ms43_load_data)
         self._ms42_ms43_data_save = self._op_btn("Save Report…", "#3d3d3d", self._ms42_ms43_save_data)

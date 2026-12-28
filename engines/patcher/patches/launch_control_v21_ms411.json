@@ -9,14 +9,14 @@
   "verification": "Focused emulator checks cover ignition and fuel intervention, release and speed faults. The V21 marker follows the return in hysteresis A. Bench and on-car validation remain required.",
   "title": "Launch Control / 2-step",
   "user_description": "Launch control with independent fuel thresholds and hysteresis, or shared ignition cut. Optional fixed fuel-cut ignition angle and independent ignition-cut RPM-region timing; native protection takes priority.",
-  "description": "MS41.1 Launch Control V21 uses the shared Ignition Cut engine (V23). The ECU evaluates spark cutoff at charge time and releases Launch on a diagnosed vehicle-speed fault. The revision marker leaves the final flash word erased for stock DS2.",
+  "description": "MS41.1 Launch Control V21 uses the shared Ignition Cut engine (V24). The ECU evaluates spark cutoff at charge time and releases Launch on a diagnosed vehicle-speed fault. The revision marker leaves the final flash word erased for stock DS2.",
   "target": "MS41.1",
   "recompute": [
     "program",
     "cal"
   ],
   "requires": [
-    "ignition_cut_v23_ms411"
+    "ignition_cut_v24_ms411"
   ],
   "conflicts": [
     "launch_control_v4_ms411",
@@ -227,5 +227,12 @@
     "launch_control_v18_ms411",
     "launch_control_v19_ms411",
     "launch_control_v20_ms411"
-  ]
+  ],
+  "compatible_requires": {
+    "ignition_cut_v24_ms411": [
+      "ignition_cut_v23_ms411"
+    ]
+  },
+  "deprecated": true,
+  "superseded_by": "launch_control_v22_ms411"
 }

@@ -67,7 +67,8 @@ def test_admission_list_needs_no_private_inputs():
         "cal-guard", "loader-doors", "intel-flash", "amd-flash", "top-ds2",
         "st9030-proxy",
         "features-ms410", "features-ms411", "features-ms412", "features-ms413",
-        "launch-retard", "limiter-v20", "limiter-v21", "limiter-v22", "limiter-v23",
+        "launch-retard", "limiter-v20", "limiter-v21", "limiter-v22", "limiter-v23", "limiter-v25", "limiter-v26",
+        "limiter-v27", "limiter-v30", "limiter-v31", "limiter-v32", "limiter-v33",
     ]
 
 

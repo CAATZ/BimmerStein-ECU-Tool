@@ -1,0 +1,62 @@
+{
+  "id": "door_magic_v2",
+  "version": "V2",
+  "status": "DEPRECATED - exact prior revision",
+  "tested": true,
+  "verification": "Testing confirmed by the project owner on 2026-10-03.",
+  "title": "DS2 0x2A Soft-BSL entry",
+  "user_description": "Adds DS2 command 0x2A as a normal-mode entry into the persistent Soft-BSL loader while leaving the standard 0x43 adaptation-clear command intact.",
+  "description": "V2 enforces the resident Soft-BSL loader dependency. Adds DS2 command 0x2A to the stock dispatcher's unknown-command path -> enter flash mode (E740=1 + commit + reset) -> reboot to the SA1 0x5A loader. Native-looking; leaves 0x43 clear-adapts fully intact. Program-high (re-apply after a program reflash).",
+  "target": "MS41.3",
+  "targets": [
+    "MS41.2",
+    "MS41.3"
+  ],
+  "recompute": [
+    "program"
+  ],
+  "requires": [
+    "softbsl_loader"
+  ],
+  "conflicts": [
+    "door_magic"
+  ],
+  "cave": {
+    "region": "proghigh",
+    "base": 236624,
+    "splice_off": 160646,
+    "splice_op": "jmps",
+    "relocatable": true
+  },
+  "edits": [
+    {
+      "off": 160646,
+      "expect": "da025e38",
+      "data": "fa0350dc"
+    },
+    {
+      "off": 236624,
+      "expect": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "data": "f3f853e647f82a003d06e118f7f840e7da00621a0dffda025e38fa020635"
+    }
+  ],
+  "label": "V2 original entry",
+  "deprecated": true,
+  "match_anchors": [
+    {
+      "off": 142526,
+      "expect": "e6fca8f2",
+      "data": "e6fca8f2"
+    },
+    {
+      "off": 160544,
+      "expect": "ea000635",
+      "data": "ea000635"
+    },
+    {
+      "off": 160600,
+      "expect": "ea000635",
+      "data": "ea000635"
+    }
+  ]
+}

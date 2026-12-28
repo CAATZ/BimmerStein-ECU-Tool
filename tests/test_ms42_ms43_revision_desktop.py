@@ -45,6 +45,16 @@ def prepare(window, software="430069", family="MS43"):
     return ecu
 
 
+def test_same_revision_boot_identity_replacement_invalidates_vin(window, worker_runner, prompts):
+    ecu = prepare(window)
+    window.chk_bootloader_write.setChecked(True)
+    window.chk_boot_preserve_identity.setChecked(False)
+    ecu.write_full = lambda *args, **kwargs: None
+    window._ms42_ms43_write(revision_image("MS43", "430069"), "same.bin", "full")
+    assert worker_runner.results == [(True, None)]
+    assert_refreshed(window, ecu, "430069")
+
+
 def assert_refreshed(window, ecu, software):
     assert window._ds2 is ecu and window._ecu_cal_id == software
     assert window._info_labels["Calibration ID"].text() == software

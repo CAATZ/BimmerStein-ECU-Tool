@@ -35,7 +35,7 @@ from logger_definition import (
     capture_parameters,
     load_logger_definition,
 )
-from cut_runtime import (cut_state_address, detect_cut_runtime, detect_launch_runtime,
+from cut_runtime import (PERCENT_CUT_REVISIONS, cut_state_address, detect_cut_runtime, detect_launch_runtime,
                          detect_alphan_failsafe_runtime)
 from ds2 import (DS2Commands, DS2Error, DS2NegativeResponse,
                  MAX_TELEGRAM_ENTRIES, MAX_TELEGRAM_ADDRESS)
@@ -145,11 +145,17 @@ _LIVE_STATUS_CHANNELS = frozenset({
     ("Launch Legacy FD5A.7", ""), ("Native Fuel Limiter Active", ""),
     ("Native Fuel Recovery Priority", ""),
     ("Lambda Regulation B1", ""), ("Lambda Regulation B2", ""),
-    ("Cut Timing State", ""), ("Cut Timing Source", ""),
+    ("Cut Timing Mode", ""), ("Cut Transition", ""),
+    ("Launch Spark Timing Mode", ""), ("Launch Spark Transition", ""), ("Launch Fuel Timing Mode", ""),
+    ("Spark Fuel Publication", ""), ("Cut Timing State", ""), ("Cut Timing Source", ""),
     ("Active MAF Fault", ""), ("Manual AlphaN Mode", ""), ("Speed Density Mode", ""),
 })
 
 _LIVE_VALUE_CHANNELS = frozenset({
+    ("Cut Fuel Correction", "%"), ("Launch Spark Fuel Correction", "%"),
+    ("Cut Absolute Setting", "°BTDC"), ("Cut Relative Setting", "°"),
+    ("Launch Spark Absolute Setting", "°BTDC"), ("Launch Spark Relative Setting", "°"),
+    ("Launch Fuel Absolute Setting", "°BTDC"), ("Launch Fuel Relative Setting", "°"),
     ("Injector PW", "ms"), ("Wideband Input Source", ""),
     ("Ignition Cut Switch", ""), ("Ignition Cut RPM", "RPM"),
     ("Cut Hysteresis", "RPM"), ("Cut Fixed IPW", "ms"),
@@ -217,6 +223,28 @@ _NATIVE_LIVE_IDS = frozenset({
     "BS_MODE_MAF_FAULT", "BS_MODE_MANUAL_ALPHA", "BS_MODE_SPEED_DENSITY",
 })
 _ALPHAN_EXTENDED_IDS = frozenset({"BS_ALPHA_EXTENDED_LOAD", "BS_ALPHA_EXTENDED_MAF"})
+_PRE_V25_CAL_IDS = frozenset({
+    "BS_CUT_FIXED_IPW", "BS_CUT_LAUNCH_FIXED_IPW", "BS_CUT_IGN_ANGLE",
+    "BS_CUT_LAUNCH_IGN_ANGLE", "BS_CUT_LAUNCH_CUT_IGN_ANGLE",
+})
+
+
+_COOLANT_IDS = frozenset({"BS_CUT_ECT", "BS_CUT_ECT_STATUS", "BS_CUT_LAUNCH_ECT_STATUS"})
+
+LIMITER_CHANNEL_IDS = frozenset({
+    *_COOLANT_IDS,
+    "P8", "BS_CUT_LAUNCH_SPEED", "BS_CUT_LAUNCH_TPS", "BS_CUT_LAUNCH_ARMED",
+    "BS_CUT_IGNITION_REQUEST", "BS_CUT_LAUNCH_IGN_REQUEST", "BS_CUT_LAUNCH_FUEL_ACTIVE",
+    "BS_CUT_TIMING_STATE", "BS_CUT_TIMING_SOURCE", "BS_CUT_STOCK_LIMITER",
+    "BS_CUT_STAGE_COUNT", "BS_CUT_EFFECTIVE_SOFT_RPM", "BS_CUT_FUEL_PCT",
+    "BS_CUT_LAUNCH_FUEL_PCT", "BS_CUT_V25_PUBLICATION",
+})
+
+
+def _v25_calibration(param_id):
+    return "_V25_" in param_id or param_id in {"BS_CUT_FUEL_PCT", "BS_CUT_LAUNCH_FUEL_PCT"}
+
+
 _V16_LIVE_IDS = frozenset({
     "BS_CUT_RETARD_RANGE", "BS_CUT_IGN_ANGLE",
     "BS_CUT_LAUNCH_FUEL_HYST_B", "BS_CUT_LAUNCH_FUEL_HYST_A",
@@ -299,12 +327,18 @@ def telegram_params_for(ecu_id, profile: str = PROFILE_STANDARD,
         if param.id.startswith("BS_CUT_") and param.id not in _NATIVE_LIVE_IDS:
             if not include_cut:
                 continue
-            if param.id in _V16_LIVE_IDS and cut_revision != "V16":
+            if param.id in _COOLANT_IDS and cut_revision != "V33":
+                continue
+            if cut_revision in PERCENT_CUT_REVISIONS and param.id in _PRE_V25_CAL_IDS:
+                continue
+            if cut_revision not in PERCENT_CUT_REVISIONS and _v25_calibration(param.id):
+                continue
+            if param.id in _V16_LIVE_IDS and cut_revision not in ("V16", *PERCENT_CUT_REVISIONS):
                 continue
             if (param.id.startswith("BS_CUT_LAUNCH_")
                     or param.id == "BS_CUT_CLUTCH_POLARITY") and not include_launch:
                 continue
-            if param.id == "BS_CUT_LEGACY_FD5A7" and (not include_launch or cut_revision == "V16"):
+            if param.id == "BS_CUT_LEGACY_FD5A7" and (not include_launch or cut_revision in ("V16", *PERCENT_CUT_REVISIONS)):
                 continue
         if param.id == "BS_WB_INPUT":
             if wideband_input_addr is None:
@@ -964,7 +998,13 @@ class LiveDataPoller:
             elif param_id.startswith("BS_CUT_"):
                 if not self._cut_patch_active:
                     reason = cut_reason
-                elif param_id in _V16_LIVE_IDS and cut_revision != "V16":
+                elif param_id in _COOLANT_IDS and cut_revision != "V33":
+                    reason = "Requires Ignition Cut V33"
+                elif cut_revision in PERCENT_CUT_REVISIONS and param_id in _PRE_V25_CAL_IDS:
+                    reason = f"Legacy calibration replaced by {cut_revision}"
+                elif cut_revision not in PERCENT_CUT_REVISIONS and _v25_calibration(param_id):
+                    reason = "Requires Ignition Cut V25–V33"
+                elif param_id in _V16_LIVE_IDS and cut_revision not in ("V16", *PERCENT_CUT_REVISIONS):
                     reason = "Requires V16-compatible ignition-cut patch"
                 elif launch_revision is None or launch_revision != cut_revision:
                     reason = launch_reason

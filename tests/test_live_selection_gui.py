@@ -462,3 +462,20 @@ def test_instrument_size_is_global_persistent_and_clamped(desktop, stored, expec
     window.live_view.gauges.set_size(1)
     assert settings.value("live/instrument_size", type=int) == 1
     assert create("1437806", "MS41.1").live_view.gauges.size_level == 1
+
+
+@pytest.mark.parametrize("points", [10, 14])
+def test_limiter_shortcut(desktop, tmp_path, points):
+    create, _, _ = desktop
+    font = QApplication.font()
+    font.setPointSize(points)
+    QApplication.setFont(font)
+    window = create()
+    view = window.live_view
+    view.resize(960, 620)
+    view.limiter_button.click()
+    assert set(window._live_selected_ids) == gui.LIMITER_CHANNEL_IDS
+    view.set_selection_enabled(False)
+    assert not view.limiter_button.isEnabled()
+    view.set_selection_enabled(True)
+    view.grab().save(str(tmp_path / f"limiter-{points}.png"))

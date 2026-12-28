@@ -17,32 +17,44 @@ FRAGMENT = (
     / "engines"
     / "patcher"
     / "definitions"
-    / "ms412_ignition_cut_v23_launch_control_v20.xml"
+    / "ms412_ignition_cut_v33_launch_control_v30.xml"
 )
 STANDALONE = FRAGMENT.parent / "BimmerStein MS41 Patch Definitions.xml"
 
 TABLE_TO_CAL = {
+    "Ignition Cut - Timing Mode": "CUT_MODE",
+    "Ignition Cut - Relative Retard": "CUT_REL",
+    "Ignition Cut - Transition": "CUT_TRANSITION",
+    "LC - Spark Timing Mode": "LC_MODE",
+    "LC - Spark Relative Retard": "LC_REL",
+    "LC - Spark Transition": "LC_TRANSITION",
+    "LC - Fuel Timing Mode": "LC_FUEL_MODE",
+    "LC - Fuel Relative Retard": "LC_FUEL_REL",
+
     "Ignition Cut - Switch Input": "CUTSW",
     "Ignition Cut - RPM Limit": "CUTRPM",
     "Ignition Cut - RPM Hysteresis": "CUT_HYST",
-    "Ignition Cut - Fixed Injector Pulse Width": "CUT_IPW",
+    "Ignition Cut - Fuel Correction": "CUT_FUEL_PCT",
+    "Ignition Cut - Maximum Coolant Temperature": "CUT_MAX_ECT",
     "Ignition Cut - Retard Range": "CUT_RETARD_RANGE",
-    "Ignition Cut - Fixed Ignition Angle": "CUT_IGN_ANGLE",
+    "Ignition Cut - Absolute Cap": "CUT_IGN_ANGLE",
     "LC - Switch / Mode": "LC_SW",
     "LC - Cut Type": "LC_CUTTYPE",
+    "LC - Launch Release": "LC_RELEASE",
     "LC - Clutch Polarity": "LC_CLUTCHPOL",
     "LC - Soft Cut RPM": "LC_MAXRPM",
     "LC - Hard Cut RPM": "LC_HARDRPM",
     "LC - Ignition RPM Hysteresis": "LC_HYST",
     "LC - Fuel Hysteresis B (Gradual Recovery)": "LC_FUEL_HYST_B",
     "LC - Fuel Hysteresis A (Immediate Clear)": "LC_FUEL_HYST_A",
-    "LC - Ignition Fixed Injector Pulse Width": "LC_IPW",
+    "LC - Spark Fuel Correction": "LC_FUEL_PCT",
+    "LC - Maximum Coolant Temperature": "LC_MAX_ECT",
     "LC - Arm Speed": "LC_ARMSPEED",
     "LC - Max Speed": "LC_MAXSPEED",
     "LC - Min TPS": "LC_MINTPS",
-    "LC - Fuel-Cut Ignition Angle": "LC_IGN_ANGLE",
+    "LC - Fuel Absolute Cap": "LC_IGN_ANGLE",
     "LC - Ignition Retard Range": "LC_RETARD_RANGE",
-    "LC - Ignition Fixed Angle": "LC_CUT_IGN_ANGLE",
+    "LC - Spark Absolute Cap": "LC_CUT_IGN_ANGLE",
 }
 
 
@@ -61,9 +73,9 @@ def _tables():
 
 
 def test_source_fragment_matches_ms412_patch_calibration_addresses():
-    ignition = _patch("ignition_cut_v23_ms412")["cave"]["cals"]
-    launch_413 = _patch("launch_control_v20")["cave"]["cals"]
-    launch_412 = _patch("launch_control_v20_ms412")["cave"]["cals"]
+    ignition = _patch("ignition_cut_v33_ms412")["cave"]["cals"]
+    launch_413 = _patch("launch_control_v30")["cave"]["cals"]
+    launch_412 = _patch("launch_control_v30_ms412")["cave"]["cals"]
     assert launch_412 != launch_413
 
     expected = {**ignition, **launch_412}
@@ -114,33 +126,23 @@ def test_rpm_scalings_use_representable_increments():
         ] == [0, 32, 8128, 0]
 
 
-def test_fixed_ipw_definitions_match_the_c166_word_and_scaling():
+def test_percentage_fuel_definitions_match_the_c166_word_and_scaling():
     tables = _tables()
     for name in (
-        "Ignition Cut - Fixed Injector Pulse Width",
-        "LC - Ignition Fixed Injector Pulse Width",
+        "Ignition Cut - Fuel Correction",
+        "LC - Spark Fuel Correction",
     ):
         table = tables[name]
         scaling = table.find("scaling")
+        assert "before injector latency" in table.findtext("description")
+        assert "Verify duty cycle and injector sizing" in table.findtext("description")
         assert table.attrib["storagetype"] == "uint16"
         assert table.attrib["endian"] == "little"
-        assert scaling.attrib["units"] == "ms (-0.00534 = stock)"
-        assert scaling.attrib["expression"] == "((x+1)%65536)*.00534-.00534"
-        assert scaling.attrib["to_byte"] == "if(x==-0.00534,65535,x/.00534)"
-        assert scaling.attrib["format"] == "0.00000"
-
-        displayed = {
-            raw: calibration_defs._eval(scaling.attrib["expression"], raw)
-            for raw in (0x0000, 0x0001, 0x1234, 0xFFFE, 0xFFFF)
-        }
-        assert displayed[0x0000] == 0
-        assert displayed[0x0001] == 0.00534
-        assert displayed[0x1234] == 24.8844
-        assert displayed[0xFFFF] == -0.00534
-
-        for raw, value in displayed.items():
-            restored = 0xFFFF if value == -0.00534 else round(value / 0.00534)
-            assert restored == raw
+        assert scaling.attrib["units"] == "%"
+        for pct in range(-80, 81):
+            raw = round(calibration_defs._eval(scaling.attrib["to_byte"], pct))
+            assert raw == round(4096 * (100 + pct) / 100)
+            assert round(calibration_defs._eval(scaling.attrib["expression"], raw)) == pct
 
 
 def test_fuel_hysteresis_definitions_keep_stock_distinct_from_zero():
@@ -156,14 +158,30 @@ def test_fuel_hysteresis_definitions_keep_stock_distinct_from_zero():
             assert calibration_defs._eval(scaling.attrib["to_byte"], displayed) == raw
 
 
-def test_absolute_angle_definition_round_trips_each_native_step_and_off():
-    for name in ("LC - Fuel-Cut Ignition Angle", "Ignition Cut - Fixed Ignition Angle",
-                 "LC - Ignition Fixed Angle"):
+def test_absolute_angle_definition_round_trips_each_native_step():
+    for name in ("LC - Fuel Absolute Cap", "Ignition Cut - Absolute Cap",
+                 "LC - Spark Absolute Cap"):
         scaling = _tables()[name].find("scaling")
-        for raw in (*range(64), 255):
+        for raw in range(128):
             angle = calibration_defs._eval(scaling.attrib["expression"], raw)
-            assert angle == (72 if raw == 255 else raw * 0.375 - 23.625)
+            assert angle == raw * 0.375 - 23.625
             assert calibration_defs._eval(scaling.attrib["to_byte"], angle) == raw
+
+
+def test_coolant_definition_round_trips_every_limit_and_off():
+    tables = _tables()
+    for prefix, addr in (("Ignition Cut", "0x5A75"), ("LC", "0x5A76")):
+        table = tables[prefix + " - Maximum Coolant Temperature"]
+        assert table.attrib["storageaddress"] == addr
+        assert table.attrib["storagetype"] == "uint8"
+        scaling = table.find("scaling")
+        assert scaling.attrib["units"] == "°C (143.25 = Off)"
+        assert scaling.attrib["fineincrement"] == "0.75"
+        assert "stock limiter" in table.findtext("description")
+        for raw in (*range(64, 245), 255):
+            displayed = calibration_defs._eval(scaling.attrib["expression"], raw)
+            assert displayed == raw * 0.75 - 48
+            assert calibration_defs._eval(scaling.attrib["to_byte"], displayed) == raw
 
 
 def _synthetic_definition(marker=""):
@@ -192,6 +210,16 @@ def test_builder_upgrades_previous_marker_blocks():
         assert rebuilt.count('name="LC - Hard Cut RPM"') == 3
 
 
+def test_combined_header_uses_the_requested_fragment_revisions():
+    for cut, launch in ((9, 7), (20, 20), (25, 22), (27, 25), (29, 26), (30, 27), (31, 28), (32, 29), (33, 30)):
+        fragment = (FRAGMENT.parent / f"ms412_ignition_cut_v{cut}_launch_control_v{launch}.xml").read_text(
+            encoding="utf-8")
+        for mapping in (None, build_patch_definitions.MS413_ADDRESS_MAP):
+            expected_cut = 28 if cut == 27 and mapping else cut
+            text = build_patch_definitions._payload(fragment, full_read=False, address_map=mapping)
+            assert f"<!-- Ignition Cut V{expected_cut} + Launch Control V{launch} controls." in text
+
+
 def test_combined_builder_remaps_only_ms413_launch_controls():
     rebuilt = build_patch_definitions.inject_definition(
         _synthetic_definition(),
@@ -210,12 +238,12 @@ def test_combined_builder_remaps_only_ms413_launch_controls():
         )
         addresses[key] = int(launch.attrib["storageaddress"], 16)
         text = ET.tostring(rom, encoding="unicode")
-        revision = "V23"
+        revision = "V33"
         assert f"Ignition Cut {revision}" in text
         assert f"shared {revision} engine" in text
         assert "Ignition Cut V21" not in text and "shared V21 engine" not in text
         assert "Ignition Cut V13" not in text and "shared V13 engine" not in text
-        assert "Launch Control V20" in text
+        assert "Launch Control V30" in text
 
     assert addresses[("SS1v2", "24kb")] == 0x47E0
     assert addresses[("12", "24kb")] == 0x352C
@@ -241,12 +269,12 @@ def test_standalone_artifact_is_reproducible_and_patch_only():
         tables = {table.attrib["name"] for table in rom.findall("table")}
         xmlid = rom.findtext("romid/xmlid")
         text = ET.tostring(rom, encoding="unicode")
-        revision = "V23"
+        revision = "V33"
         assert f"Ignition Cut {revision}" in text
         assert f"shared {revision} engine" in text
         assert "Ignition Cut V21" not in text and "shared V21 engine" not in text
         assert "Ignition Cut V13" not in text and "shared V13 engine" not in text
-        assert ("Launch Control V21" if "MS411" in xmlid else "Launch Control V20") in text
+        assert "Launch Control V30" in text
         if "VANOSRT" in xmlid:
             assert tables == patch_tables | {
                 "VANOS Retrofit - Minimum RPM (Closed Throttle)"
@@ -262,18 +290,22 @@ def test_standalone_addresses_match_patch_descriptors_for_each_framing():
         full_read = rid.findtext("filesize") == "256kb"
         xmlid = rid.findtext("xmlid")
         tables = {table.attrib["name"]: table for table in rom.findall("table")}
+        for name in ("Ignition Cut - Fuel Correction", "LC - Spark Fuel Correction"):
+            description = tables[name].findtext("description")
+            assert "Excess demand can keep injectors open across cycles" in description
+            assert not any(limit in description for limit in ("21.33 ms", "81.25%", "91.67%"))
         if "MS410" in xmlid:
-            ignition_id = "ignition_cut_v23_ms410"
-            launch_id = "launch_control_v20_ms410"
+            ignition_id = "ignition_cut_v33_ms410"
+            launch_id = "launch_control_v30_ms410"
         elif "MS411" in xmlid:
-            ignition_id = "ignition_cut_v23_ms411"
-            launch_id = "launch_control_v21_ms411"
+            ignition_id = "ignition_cut_v33_ms411"
+            launch_id = "launch_control_v30_ms411"
         elif "MS412" in xmlid:
-            ignition_id = "ignition_cut_v23_ms412"
-            launch_id = "launch_control_v20_ms412"
+            ignition_id = "ignition_cut_v33_ms412"
+            launch_id = "launch_control_v30_ms412"
         else:
-            ignition_id = "ignition_cut_v23"
-            launch_id = "launch_control_v20"
+            ignition_id = "ignition_cut_v33"
+            launch_id = "launch_control_v30"
         expected_full = {
             **_patch(ignition_id)["cave"]["cals"],
             **_patch(launch_id)["cave"]["cals"],
@@ -326,7 +358,7 @@ def test_standalone_ms410_uses_grounded_input_latch_labels():
 
 def test_standalone_ms410_throttle_angle_scale_preserves_raw_bytes_and_other_families():
     spec = next(spec for spec in patch_service._parameter_specs(
-        patch_service.definitions()["launch_control_v20_ms410"]) if spec["id"] == "LC_MINTPS")
+        patch_service.definitions()["launch_control_v30_ms410"]) if spec["id"] == "LC_MINTPS")
     for rom in ET.parse(STANDALONE).getroot().findall("rom"):
         table = next(table for table in rom.findall("table") if table.get("name") == "LC - Min TPS")
         scale = table.find("scaling")
@@ -368,49 +400,49 @@ def test_standalone_matches_real_images_after_each_tunable_patch_set():
     definitions = calibration_defs.load_definitions(STANDALONE)
     cases = (
         (
-            "MS41.3", ["ignition_cut_v23", "launch_control_v20"],
+            "MS41.3", ["ignition_cut_v33", "launch_control_v30"],
             "BIMMERSTEIN_MS413_SS1V2_24K", "BIMMERSTEIN_MS413_SS1V2_256K",
         ),
         (
-            "MS41.2", ["ignition_cut_v23_ms412", "launch_control_v20_ms412"],
+            "MS41.2", ["ignition_cut_v33_ms412", "launch_control_v30_ms412"],
             "BIMMERSTEIN_MS412_ID12_24K", "BIMMERSTEIN_MS412_ID12_256K",
         ),
         (
             "MS41.0",
-            ["ignition_cut_v23_ms410", "launch_control_v20_ms410"],
+            ["ignition_cut_v33_ms410", "launch_control_v30_ms410"],
             "BIMMERSTEIN_MS410_ID41_24K", "BIMMERSTEIN_MS410_ID41_256K",
         ),
         (
             "MS41.0",
             [
-                "ignition_cut_v23_ms410",
-                "launch_control_v20_ms410",
+                "ignition_cut_v33_ms410",
+                "launch_control_v30_ms410",
                 "vanos_minrpm_v2_ms410",
             ],
             "BIMMERSTEIN_MS410_VANOSRT3_24K", "BIMMERSTEIN_MS410_VANOSRT3_256K",
         ),
         (
             "MS41.0",
-            ["ignition_cut_v23_ms410", "launch_control_v20_ms410", "vanos_minrpm_v3_ms410"],
+            ["ignition_cut_v33_ms410", "launch_control_v30_ms410", "vanos_minrpm_v3_ms410"],
             "BIMMERSTEIN_MS410_VANOSRT5_24K", "BIMMERSTEIN_MS410_VANOSRT5_256K",
         ),
         (
             "MS41.1",
-            ["ignition_cut_v23_ms411", "launch_control_v21_ms411"],
+            ["ignition_cut_v33_ms411", "launch_control_v30_ms411"],
             "BIMMERSTEIN_MS411_ID60_24K", "BIMMERSTEIN_MS411_ID60_256K",
         ),
         (
             "MS41.1",
             [
-                "ignition_cut_v23_ms411",
-                "launch_control_v21_ms411",
+                "ignition_cut_v33_ms411",
+                "launch_control_v30_ms411",
                 "vanos_minrpm_ms411",
             ],
             "BIMMERSTEIN_MS411_VANOSRT2_24K", "BIMMERSTEIN_MS411_VANOSRT2_256K",
         ),
         (
             "MS41.1",
-            ["ignition_cut_v23_ms411", "launch_control_v21_ms411", "vanos_minrpm_v2_ms411"],
+            ["ignition_cut_v33_ms411", "launch_control_v30_ms411", "vanos_minrpm_v2_ms411"],
             "BIMMERSTEIN_MS411_VANOSRT4_24K", "BIMMERSTEIN_MS411_VANOSRT4_256K",
         ),
     )
@@ -436,3 +468,7 @@ def test_standalone_matches_real_images_after_each_tunable_patch_set():
             assert calibration_defs.switch_state(
                 image, tables["LC - Switch / Mode"]
             ) == "Off"
+            for prefix in ("Ignition Cut", "LC"):
+                value, units, _format = calibration_defs.read_scalar(
+                    image, tables[prefix + " - Maximum Coolant Temperature"])
+                assert value == 143.25 and units == "°C (143.25 = Off)"

@@ -58,7 +58,7 @@ def test_patch_dialog_wheel_scrolls_over_integer_decimal_and_choice_fields(windo
     from PyQt5.QtWidgets import QDialog
     import patch_service
 
-    patch_id = "ignition_cut_v23"
+    patch_id = "ignition_cut_v33"
     patch = patch_service.patch_ms41.load_patches()[patch_id]
     image = bytes(0x40000)
     group = dict(patch_id=patch_id, title=patch["title"], version=patch["version"], editable=True,
@@ -78,17 +78,22 @@ def test_patch_dialog_wheel_scrolls_over_integer_decimal_and_choice_fields(windo
         scroll = dialog.findChild(QScrollArea)
         rpm = dialog.findChild(gui._PatchNumberEditor, "CUTRPM_editor").spin
         angle = dialog.findChild(gui._PatchNumberEditor, "CUT_IGN_ANGLE_editor").spin
+        ect = dialog.findChild(gui._PatchNumberEditor, "CUT_MAX_ECT_editor")
+        for _option, button in ect.modes:
+            button.setChecked(False)
+        ect.spin.setValue(105.75)
         choice = dialog.findChild(QComboBox, "CUTSW")
         rpm.setValue(4000)
         expected = rpm.value(), angle.value(), choice.currentData()
         assert expected[0] == 4000
-        for control in (rpm, angle, choice):
+        for control in (rpm, angle, choice, ect.spin):
             assert control.isEnabled()
             scroll.verticalScrollBar().setValue(0)
             control.clearFocus()
             wheel(control)
             assert scroll.verticalScrollBar().value() > 0
             assert (rpm.value(), angle.value(), choice.currentData()) == expected
+            assert ect.spin.value() == 105.75
         rpm.setFocus()
         QTest.keyClick(rpm, Qt.Key_Up)
         assert rpm.value() == 4032
@@ -154,6 +159,17 @@ def test_closed_config_wheel_scrolls_page_without_changing_value(window, family,
     wheel(combo)
     assert combo.currentIndex() == before and len(changed) == 0
     assert bar.value() > 0
+
+
+@pytest.mark.parametrize("control", ["cb_port", "cb_analyzer_definition", "cb_backup_folder"])
+def test_closed_target_selectors_ignore_wheel(window, control):
+    box = getattr(window, control)
+    box.blockSignals(True)
+    box.addItems(["First", "Second"])
+    box.setCurrentIndex(0)
+    box.blockSignals(False)
+    wheel(box)
+    assert box.currentIndex() == 0
 
 
 def test_no_scroll_parent_and_keyboard_selection_remain_usable(window):

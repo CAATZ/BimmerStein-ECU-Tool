@@ -26,16 +26,21 @@ BimmerStein ECU Tool integra la programación, el diagnóstico, la calibración 
 - **Identificación y almacenamiento de la ECU:** VIN e historial de programación, información de emparejamiento, copias de seguridad de la memoria, comparaciones y edición de campos almacenados compatibles.
 - **Configuración y codificación de la ECU:** controles específicos de la familia y conversión guiada de transmisión para perfiles de vehículos compatibles, con revisión antes de la escritura. La codificación sigue siendo altamente experimental.
 - **Herramientas de calibración sin conexión:** Análisis de ROM con definiciones gestionadas por el usuario, comparaciones de archivos, extracción de calibración y una biblioteca de Bins para organizar lecturas, importaciones e imágenes preparadas.
-- **MS41 Parches de firmware:** inspeccione las revisiones instaladas, configure las funciones admitidas y cree imágenes con comprobaciones de dependencia, colisión y suma de verificación.
-- **MS41 Herramientas de recuperación:** instalación guiada de Soft-BSL y un flujo de trabajo de arranque de hardware separado para dispositivos de memoria flash Intel y AMD/JEDEC compatibles.
+- **Parches de firmware para MS41.** Detecte las revisiones instaladas, configure las funciones disponibles y prepare imágenes con controles de dependencias, solapamientos y sumas de verificación.
+- **Listas XDF de la comunidad.** Importe su propia lista para MS42/MS43, configure sus parches y conserve el registro para revertir cambios. Estas listas se distribuyen por separado.
+- **Recuperación de MS41.** Instalación guiada de Soft-BSL y arranque por hardware para memorias flash Intel y AMD/JEDEC compatibles.
 
 Las funciones disponibles dependen de la familia de la ECU, el firmware, el dispositivo flash y el módulo del vehículo. El [manual del usuario](../../manual/es-MX/USER_MANUAL.md) explica los flujos de trabajo individuales; la [guía MS42/MS43](MS42_MS43.md) enumera la cobertura de revisiones y los límites actuales.
 
-### Beta 22
+### Beta 23
 
-**Versión 0.1.0b22**
+**Versión 0.1.0b23** · 28 de diciembre de 2026
 
-La Beta 22 corrige la escritura del programa en MS41.1, incorpora Launch Control V21 para MS41.1 y mejora las lecturas rápidas consecutivas. Instala esta versión manualmente para consultar futuras actualizaciones de Windows. [Cambios desde la Beta 21](RELEASE_NOTES.md)
+El diagnóstico de MS41 distingue las dos memorias de fallas y comprueba las correcciones de combustible después de un restablecimiento. En las ECU de doble banco compatibles, puede recuperar el banco de trabajo desde Golden TOP.
+
+La [guía rápida de Corte de encendido V33 y Launch Control V30](MS41_LIMITERS.md) explica el corte progresivo, el avance, la corrección de combustible y los límites de temperatura. Use **Limitador** en Datos en tiempo real para comprobar cuándo interviene cada limitador. Ambos parches siguen siendo **ALTAMENTE EXPERIMENTALES**.
+
+Lea las [notas de actualización](RELEASE_NOTES.md) antes de modificar una instalación de Soft-BSL o un BIN con parches.
 
 ## Agradecimientos
 
@@ -83,23 +88,27 @@ Después de una actualización de memoria flash exitosa, siga las instrucciones 
 | MS41 recuperación | Soft-BSL y hardware BSL, incluyendo dispositivos flash Intel y AMD/JEDEC soportados. |
 | MS42/MS43 Recuperación de hardware | BSL-Unbricker integrado a través de una entrada de arranque manual; candidato sin conexión pendiente de calificación física. |
 
-Las funciones disponibles dependen del firmware detectado y el hardware instalado. La aplicación no considera una revisión de firmware desconocida o un diseño de módulo como compatibles. Soft-BSL y el catálogo de parches permanecen MS41-specific.. El BSL-Unbricker integrado también proporciona una ruta de entrada de hardware separada MS42/MS43.
+Las funciones disponibles dependen del firmware y del hardware detectados. Soft-BSL y el catálogo de parches integrado son exclusivos de MS41. Para MS42/MS43, importe su propia lista XDF. La recuperación por hardware de MS42/MS43 usa una ruta independiente en BSL-Unbricker.
 
 ## Programación y recuperación
 
 La transferencia automática utiliza la ruta rápida compatible y puede volver a la ruta estándar DS2 cuando la ECU está confirmada como lista para ello. MS41 y MS43 utilizan hasta **187,500 baudios**; MS42 utiliza hasta **166,667 baudios**. **Configuración → Compatibilidad — 125,000 bps** se aplica a las lecturas y escrituras de alta velocidad compatibles. El diagnóstico normal utiliza 9,600 baudios.
 
-MS42/MS43 Los agentes RAM son temporales: se cargan en la RAM para la operación y reinician la ECU al finalizar. No requieren la instalación de un cargador persistente. Las lecturas realizadas a través de esta ruta requieren que el motor esté detenido.
+Los agentes RAM de MS42/MS43 son temporales. Se cargan en la RAM para la operación y reinician la ECU al finalizar. No requieren la instalación de un cargador persistente. Las lecturas realizadas a través de esta ruta requieren que el motor esté detenido.
 
-La función de recuperación está limitada a un estado recuperable antes del borrado. Después de que el proceso de programación ha comenzado, la recuperación mantiene la sesión activa y la imagen preparada. No se reconecta ni se cambia de protocolo de forma silenciosa.
+La aplicación solo puede cambiar al protocolo DS2 antes del borrado y tras confirmar que la ECU está lista. Una vez iniciada la programación, conserva la sesión activa y la imagen preparada para la recuperación. No se vuelve a conectar ni cambia de protocolo por su cuenta.
 
-**Realice una copia de seguridad antes de escribir** y **Verifique después de escribir** según sus selecciones. La finalización requerida en el lado de la ECU es independiente de la lectura opcional del host. Incluir el código de arranque requiere una confirmación **WRITE BOOT** explícita. Las escrituras de arranque MS42/MS43 requieren el agente RAM; las escrituras estándar DS2 conservan el código de arranque. La opción de preservación de la identidad mantiene el VIN/historial activo, los registros de emparejamiento y los identificadores de la ECU cuando se reemplaza el código de arranque. No clona ni sobrescribe el almacenamiento EEPROM separado.
+Durante la recuperación de MS41, **Programación → Finalizar recuperación** libera el adaptador y cancela el reintento de la sesión. Se conservan los respaldos y registros. Finalizar la sesión no confirma que la escritura esté completa. Antes de reiniciar, siga las instrucciones en pantalla sobre el selector de banco.
+
+La aplicación respeta sus opciones de respaldo y verificación. La ECU debe finalizar la escritura aunque no solicite una lectura de verificación. Para reemplazar el código de arranque de MS42/MS43, use una lectura sin procesar mediante RAM o BSL por hardware. DS2 puede dejar bytes protegidos sin leer. La escritura del arranque requiere el agente RAM y la confirmación **WRITE BOOT**. La opción de conservar la identidad mantiene el VIN, el historial, los registros de emparejamiento y los identificadores. La EEPROM independiente se conserva.
 
 ### MS41 Soft-BSL
 
 Soft-BSL instala un pequeño cargador persistente en la memoria flash de la ECU a través de un flujo de trabajo guiado. El cargador luego acepta el agente Intel o AMD/JEDEC correspondiente a través de la conexión K-Line existente y lo ejecuta desde la RAM para lecturas y escrituras rápidas. La operación normal de Soft-BSL no requiere una conexión de banco separada después de la instalación.
 
-El instalador identifica la ECU y la familia de memoria flash, prepara y verifica el cargador, y verifica la comunicación normal DS2 después de la secuencia de encendido guiada. La entrada de instalación temporal se elimina después de una instalación exitosa. Una vez detectada, un cargador Soft-BSL compatible se selecciona automáticamente en la pestaña Flash. Las escrituras interrumpidas conservan el agente activo y la imagen preparada para su recuperación.
+El instalador identifica la ECU y la memoria flash, prepara y verifica el cargador, y comprueba la comunicación DS2 tras la secuencia de encendido. La entrada temporal se elimina al terminar la instalación. En MS41.2 y MS41.3 compatibles, la entrada permanente 0x2A (Door Magic V4) guarda y verifica los borrados pendientes de fallas y ajustes de combustible antes de un reinicio normal por Soft-BSL. Actualizar la aplicación de Windows no modifica esta entrada.
+
+Si detecta un cargador compatible, la pestaña Flash lo selecciona automáticamente. Si se interrumpe la escritura, conserve la sesión activa y siga las instrucciones de recuperación.
 
 La instalación de Soft-BSL modifica el firmware de la ECU y es sensible a la recuperación. Siga cada instrucción de encendido y mantenga un método de recuperación adecuado disponible. Los flujos de trabajo de doble banco compatibles con 29F400BB pueden administrar ambas mitades; las operaciones de arranque, banco dorado y banco cruzado requieren el banco físico correcto y el cableado.
 
@@ -109,25 +118,27 @@ Este cargador MS41 persistente es independiente de la ruta temporal de agente RA
 
 El flujo de trabajo de hardware-BSL puede recuperar una ECU que no se inicia correctamente MS41 a través de una conexión ASC0 directa y separada. Admite las configuraciones documentadas de Intel 28F200 y AMD/JEDEC 29F200/29F400. La programación de la memoria flash de Intel requiere el suministro externo correcto de VPP/RP#; los dispositivos AMD/JEDEC utilizan un método de programación diferente.
 
-Consulte la [guía de recuperación de hardware](https://github.com/CAATZ/MS41-BSL-Unbricker) para el cableado y la configuración de MS41. Esa guía independiente permanece MS41-specific..
+Consulte la [guía de recuperación de hardware](https://github.com/CAATZ/MS41-BSL-Unbricker) para el cableado y la configuración de MS41. La guía solo cubre MS41.
 
 ### MS42/MS43 Recuperación de hardware
 
 El **Recuperación BSL** integrado puede cargar un agente RAM a través de una entrada de arranque de hardware manual C167, incluso cuando el código de arranque de la ECU instalada está dañado. Seleccione MS42 o MS43 explícitamente y utilice instrucciones de arranque verificadas para esa ECU. Cada operación requiere una nueva entrada de arranque manual. Esta implementación es una opción para uso sin conexión; la recuperación física de la ECU y el tiempo de adaptación aún no están calificados.
 
-Lee y guarda la memoria flash sin formato de 512 KiB o la calibración de 32 KiB MS42 / 64 KiB MS43. La recuperación completa conserva la identidad activa y los datos de la memoria flash retenida de forma predeterminada; **Restaurar copia de seguridad exacta** reemplaza ambos desde la imagen completa de confianza seleccionada. No restaura la EEPROM serial separada. Antes de borrar, la aplicación guarda la memoria flash completa original y el objetivo preparado, luego verifica cada sector escrito y la lectura completa de la memoria flash. Después del éxito, siga la instrucción del ciclo de encendido manual; esta ruta no restablece automáticamente a DS2..
+Lee y guarda la memoria flash sin formato de 512 KiB o la calibración de 32 KiB MS42 / 64 KiB MS43. La recuperación completa conserva la identidad activa y los datos de la memoria flash retenida de forma predeterminada; **Restaurar copia de seguridad exacta** reemplaza ambos desde la imagen completa de confianza seleccionada. No restaura la EEPROM serial separada. Antes de borrar, la aplicación guarda la memoria flash completa original y el objetivo preparado, luego verifica cada sector escrito y la lectura completa de la memoria flash. Después del éxito, siga la instrucción del ciclo de encendido manual; esta ruta no restablece automáticamente a DS2.
 
 Consulte las instrucciones de [BSL-Unbricker](../../manual/es-MX/USER_MANUAL.md) para obtener detalles sobre la preservación y recuperación de archivos.
 
 ## Diagnóstico, adaptaciones y codificación
 
-Leer la identificación de la ECU, los fallos almacenados y los detalles de fotograma congelado soportados, con descripciones en inglés y registros sin formato disponibles para su inspección. La vista de diagnóstico también proporciona pruebas de actuadores y monitoreo de irregularidad de giro de los cilindros, donde esté soportado. Los valores de adaptación se pueden leer y los grupos soportados se pueden restablecer a través de sus controles dedicados.
+El diagnóstico muestra la identificación de la ECU, las fallas y, cuando están disponibles, las condiciones en las que se registraron. También permite probar actuadores y consultar la irregularidad de giro por cilindro. En **Adaptaciones** puede leer los valores aprendidos y restablecer los grupos compatibles.
+
+En MS41, la memoria **Almacenada** contiene las fallas que alcanzaron el umbral de registro. La memoria **Secundaria** también incluye fallas sin confirmar. Un código puede figurar en ambas. Al borrar las fallas del motor, se borran y se vuelven a leer ambas memorias. Tras un borrado o restablecimiento, corte el contacto y espere a que la ECU se apague por completo. Vuelva a dar contacto y repita la lectura antes de arrancar o programar.
 
 El escaneo del vehículo extiende el diagnóstico a los módulos de transmisión, ABS y otros compatibles. La codificación y la conversión guiada de transmisiones manuales/automáticas utilizan perfiles exactos del vehículo y del módulo, con registros de revisión, recuperación y verificación. Un módulo no compatible o una combinación de donantes no se consideran intercambiables. **La codificación y la conversión de transmisiones siguen siendo ALTAMENTE EXPERIMENTALES y no se recomiendan hasta que se realicen más pruebas.**
 
 ## Datos e identidad de la ECU
 
-Para MS42/MS43, **Datos de la ECU → Leer Identidad / Historial** lee los registros de identificación y programación. **Leer Diario de Flash**, **Leer EEPROM** y **Leer Bancos de Flash** realizan una copia de seguridad del almacenamiento seleccionado. La memoria seleccionada y la copia de seguridad cargada se etiquetan por separado.
+En MS42/MS43, **Leer Identidad / Historial** consulta la identificación y los registros de programación. Para respaldar el contenido, seleccione el diario de la memoria flash, la EEPROM o los bancos de memoria flash, según la ECU. La aplicación distingue la memoria seleccionada del respaldo abierto.
 
 El editor de almacenamiento muestra las unidades establecidas y los campos con nombre, cuando estén disponibles. Los valores desconocidos permanecen sin formato o de solo lectura. Aplicar una edición actualiza la copia de seguridad cargada; restaurarla en la ECU es una acción separada y confirmada. Los campos dependientes de la calibración requieren la calibración correspondiente.
 
@@ -151,21 +162,23 @@ El Analizador de ROM examina el firmware guardado sin una conexión a la ECU. Im
 
 Seleccione dos entradas para comparar sus hashes, software identificado, checksums, parches y rangos de bytes modificados. Los filtros de carpeta y búsqueda ayudan a administrar una biblioteca más grande; las imágenes importadas y preparadas conservan sus propias entradas y metadatos. Los directorios de almacenamiento de recuperación se mantienen fuera del escaneo normal de la biblioteca.
 
-Los menús **Abrir en**, **Organizar** y **Explorar** agrupan el análisis, la administración de archivos y el acceso a los archivos de registro/recuperación. Un [BimmerStein Suite de ajuste ](https://github.com/CAATZ/bimmerstein-tuning-suite) instalado y compatible puede recibir una copia editable separada de un archivo BIN; importe el resultado guardado de nuevo en Bins cuando esté listo.
+Los menús **Abrir en**, **Organizar** y **Navega** agrupan las herramientas de análisis, administración de archivos y acceso a registros y archivos de recuperación. Si tiene una versión compatible de [BimmerStein Tuning Suite](https://github.com/CAATZ/bimmerstein-tuning-suite), puede enviarle una copia editable del BIN y volver a importar el resultado guardado en **Archivos BIN**.
 
-## MS41 Parches de firmware
+## Parches de firmware para MS41
 
-La pestaña Patches detecta las revisiones instaladas y obsoletas, verifica las dependencias y las colisiones de bytes, aplica la configuración seleccionada, corrige las sumas de verificación y guarda la imagen compuesta en Bins. La disponibilidad depende de la variante MS41 identificada y del firmware específico admitido por el parche. MS41 utiliza su catálogo de parches integrado. La pestaña Patches también acepta listas de parches proporcionadas por el usuario MS42/MS43. Consulte [importar un archivo XDF comunitario y revertir cambios ](MS42_MS43.md#community-patch-lists).
+La pestaña **Parches** identifica revisiones instaladas y obsoletas, comprueba las dependencias y los solapamientos, aplica los ajustes y corrige las sumas de verificación. En la revisión final puede guardar un BIN con nombre, exportar una copia o programar la ECU con una imagen temporal. Las opciones dependen de la variante y el firmware. MS41 usa el catálogo integrado. Para MS42/MS43, consulte [cómo importar una lista XDF y revertir los cambios](MS42_MS43.md#community-patch-lists).
 
 Cada revisión conserva su propio estado de prueba. Los parches **Sin probar** permanecen sin probar; **el corte de encendido y el control de lanzamiento son EXTREMADAMENTE EXPERIMENTALES** y no han completado la validación del vehículo. No los utilice para la protección del motor ni utilice el corte de encendido con convertidores catalíticos instalados.
 
 Cada paquete de Windows incluye `BimmerStein MS41 Patch Definitions.xml` junto al ejecutable. Expone los elementos de calibración introducidos por las actualizaciones admitidas a un editor de calibración compatible. Instale la actualización correspondiente antes de editar sus tablas, y asegúrese de que la variante de la ECU, la calibración y la revisión de la actualización coincidan. Una definición incorrecta puede apuntar a las direcciones incorrectas.
 
-## Instalación
+## Instalación y actualizaciones
 
-1. Elija x64 para Windows de 64 bits o x86 para Windows de 32 bits. Utilice el paquete **Windows 7** con la etiqueta correspondiente en Windows 7 SP1..
+1. Elija x64 para Windows de 64 bits o x86 para Windows de 32 bits. Utilice el paquete **Windows 7** con la etiqueta correspondiente en Windows 7 SP1.
 2. Ejecute el instalador, o extraiga todo el archivo ZIP portátil a una carpeta escribible.
 3. Instale el controlador para su adaptador FTDI, luego inicie **BimmerStein ECU Tool**.
+
+A partir de la Beta 22, abra **Configuración → Actualizaciones de software** para consultar la lista firmada de actualizaciones. Si usa la versión portátil, extraiga el ZIP completo en una carpeta nueva con una ruta corta. Respalde sus archivos antes de actualizar.
 
 Mantenga la carpeta completa de la aplicación unida. Se incluyen los tiempos de ejecución requeridos, los recursos, el manual y los avisos de licencia. Los instaladores utilizan una ubicación por usuario; las actualizaciones conservan una ubicación de instalación existente. Compare las descargas con las sumas de comprobación SHA-256 de la versión. Los paquetes pueden no estar firmados.
 
@@ -179,14 +192,14 @@ La aplicación almacena los archivos de lectura y recuperación en **backups/** 
 - [MS42/MS43 soporte](MS42_MS43.md) y [MS41 EEPROM](MS41_EEPROM.md)
 - [Notas de la versión](RELEASE_NOTES.md)
 - [Herramienta complementaria de recuperación Hardware-BSL](https://github.com/CAATZ/MS41-BSL-Unbricker)
-- [BimmerStein Suite de ajuste](https://github.com/CAATZ/bimmerstein-tuning-suite)
+- [BimmerStein Tuning Suite](https://github.com/CAATZ/bimmerstein-tuning-suite)
 - [Reportar un problema](https://github.com/CAATZ/BimmerStein-ECU-Tool/issues)
 
 La etiqueta de compilación abre **Acerca de**, incluyendo la exportación del paquete de soporte. Los informes deben incluir el software de la ECU, la versión de Windows, el adaptador, la operación, el mensaje exacto y el último paso completado. Elimine la información personal antes de compartir registros o capturas de pantalla. Las ROMs sin procesar no se incluyen en los paquetes de soporte.
 
 ## Licencia y exención de responsabilidad
 
-Copyright (C) 2026 CAATZ. Distribuido bajo [GNU GPL versión 3](../../LICENSE) (GPL-3.0-only). Las dependencias requeridas [notices](THIRD_PARTY_NOTICES.md) y los [textos de licencia](../../THIRD_PARTY_LICENSES/) permanecen incluidos.
+Copyright (C) 2026 CAATZ. Distribuido bajo [GNU GPL versión 3](../../LICENSE) (GPL-3.0-only). Se incluyen los [avisos de dependencias](THIRD_PARTY_NOTICES.md) y los [textos de las licencias](../../THIRD_PARTY_LICENSES/).
 
 El software se proporciona "tal cual", sin garantía. La programación, codificación, parches y recuperación de la ECU pueden causar pérdida de datos, una ECU que no se inicia, daños al motor o al vehículo, o un comportamiento inseguro. Usted asume los riesgos de uso y es responsable de las copias de seguridad, la alimentación estable y la recuperación. La verificación fuera de línea no garantiza el comportamiento físico en cada ECU o vehículo.
 

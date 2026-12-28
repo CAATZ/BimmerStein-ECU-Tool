@@ -300,7 +300,12 @@ def test_license_inventory_verifier_rejects_missing_or_changed_text(tmp_path):
     verified = module._verify_license_inventory(app_dir)
     assert set(verified) == set(module.REQUIRED_LICENSE_FILES)
 
-    target = app_dir / "THIRD_PARTY_LICENSES" / "Python-3.14.6-LICENSE.txt"
+    python_licenses = [
+        name for name in module.REQUIRED_LICENSE_FILES
+        if re.fullmatch(r"Python-\d+\.\d+\.\d+-LICENSE\.txt", name)
+    ]
+    assert len(python_licenses) == 1, python_licenses
+    target = app_dir / "THIRD_PARTY_LICENSES" / python_licenses[0]
     target.write_bytes(target.read_bytes() + b"\nmodified\n")
     with pytest.raises(RuntimeError, match="does not match tracked source"):
         module._verify_license_inventory(app_dir)
@@ -369,8 +374,17 @@ def test_release_packaging_requires_explicit_license_gates():
 
     building = (ROOT / "BUILDING.md").read_text(encoding="utf-8")
     version = _documented_beta_version()
-    assert f"-Version {version}" in building
-    assert f"v{version}" in building
+    examples = re.findall(r"\b(prepare_release|build_windows_nuitka)\.ps1\s+-Version\s+(\S+)", building)
+    assert {command for command, _ in examples} == {"prepare_release", "build_windows_nuitka"}
+    versions = {value for _, value in examples}
+    tags = set(re.findall(r"\bv\d+\.\d+\.\d+(?:b\d+)?\b", building))
+    if versions == {"0.0.0-dev"}:
+        assert '[string]$Version = "0.0.0-dev"' in build_text
+        assert not tags
+    else:
+        assert versions == {version}
+        assert tags == {f"v{version}"}
+    assert "Preparation does not create a tag" in building
     assert "Nuitka" in building and "x86" in building
 
 
@@ -738,6 +752,7 @@ def test_packaged_readme_resolves_documentation_links(tmp_path):
     packaged = (output / "README.md").read_text(encoding="utf-8")
     assert "(MS42_MS43.md)" in packaged
     assert "(MS41_EEPROM.md)" in packaged
+    assert "(MS41_LIMITERS.md)" in packaged
     assert "manual/USER_MANUAL.md" not in packaged
     assert "BUILDING.md" not in packaged
     assert "(BimmerStein-ECU-Tool-User-Manual.pdf)" in packaged

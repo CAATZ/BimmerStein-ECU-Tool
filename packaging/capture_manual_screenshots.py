@@ -72,14 +72,14 @@ def _synthetic_patch_records() -> list[dict]:
         {
             "id": "door_magic",
             "title": "DS2 0x2A Soft-BSL entry",
-            "version": "V2",
+            "version": "V4",
             "description": "Adds normal-mode DS2 entry into the persistent Soft-BSL loader.",
             "user_description": "Adds normal-mode DS2 entry into the persistent Soft-BSL loader.",
             "target": "MS41.3",
-            "status": "TESTED",
-            "tested": True,
-            "maturity": "—",
-            "validation": "Tested",
+            "status": "EXPERIMENTAL - VEHICLE VALIDATION PENDING",
+            "tested": False,
+            "maturity": "Experimental",
+            "validation": "Needs testing",
             "requires": ["softbsl_loader"],
             "conflicts": [],
             "ok": True,
@@ -91,10 +91,10 @@ def _synthetic_patch_records() -> list[dict]:
             "removable": True,
         },
         {
-            "id": "ignition_cut_v23",
+            "id": "ignition_cut_v33",
             "title": "Ignition Cut",
-            "version": "V23",
-            "description": "Independent ignition-cut limiter with hysteresis and fixed-IPW control.",
+            "version": "V33",
+            "description": "Independent ignition-cut limiter with hysteresis and optional coolant protection.",
             "user_description": "Adds an independent ignition-cut limiter.",
             "target": "MS41.3",
             "status": "OFFLINE EXACT-BYTE VERIFIED - ON-CAR TEST REQUIRED",
@@ -112,17 +112,17 @@ def _synthetic_patch_records() -> list[dict]:
             "removable": False,
         },
         {
-            "id": "launch_control_v20",
+            "id": "launch_control_v30",
             "title": "Launch Control / 2-step",
-            "version": "V20",
-            "description": "Independent launch requester using fuel cut or the shared V23 ignition engine.",
+            "version": "V30",
+            "description": "Independent launch requester using fuel cut or the shared V33 ignition engine.",
             "user_description": "Adds independently armed staged launch control.",
             "target": "MS41.3",
             "status": "OFFLINE EXACT-BYTE VERIFIED - ON-CAR TEST REQUIRED",
             "tested": False,
             "maturity": "HIGHLY EXPERIMENTAL",
             "validation": "Needs testing",
-            "requires": ["ignition_cut_v23"],
+            "requires": ["ignition_cut_v33"],
             "conflicts": [],
             "ok": True,
             "badge": "",
@@ -171,12 +171,20 @@ def main() -> int:
         prefix="manual-appdata-", dir=scratch_root
     )
     os.environ["LOCALAPPDATA"] = temporary_data.name
+    os.environ["BIMMERSTEIN_DATA_DIR"] = temporary_data.name
 
     from PyQt5.QtGui import QFont, QFontDatabase
     from PyQt5.QtWidgets import QApplication
 
     import gui
     import patch_service
+    from PyQt5.QtCore import QSettings
+
+    # Keep documentation captures independent of the operator's real preferences.
+    settings_path = str(Path(temporary_data.name) / "demo.ini")
+    def demo_settings(*args):
+        return QSettings(settings_path, QSettings.IniFormat)
+    gui.QSettings = gui.ui_language.QSettings = demo_settings
 
     app = QApplication.instance() or QApplication([])
     # Qt's Windows offscreen platform does not enumerate system fonts. Register
@@ -319,7 +327,7 @@ def main() -> int:
         patch_service.available_patches = lambda _data: _synthetic_patch_records()
         patch_service.editable_parameters = lambda _data: [
             {"patch_id": patch_id, "editable": True, "blocked_reason": ""}
-            for patch_id in ("ignition_cut_v23", "launch_control_v20")
+            for patch_id in ("ignition_cut_v33", "launch_control_v30")
         ]
         window._patch_base = bytes(256 * 1024)
         window._patch_base_source = "Synthetic_MS41_3_Demo.bin"
@@ -327,13 +335,16 @@ def main() -> int:
             "Base: Synthetic_MS41_3_Demo.bin · Program MS41.3 · Cal MS41.3"
         ))
         window._refresh_patch_list()
-        window._patch_checkboxes["ignition_cut_v23"].setChecked(True)
-        window._patch_checkboxes["launch_control_v20"].setChecked(True)
+        window._patch_checkboxes["ignition_cut_v33"].setChecked(True)
+        window._patch_checkboxes["launch_control_v30"].setChecked(True)
     finally:
         patch_service.available_patches = original_available
         patch_service.editable_parameters = original_parameters
     _select_tab(window, "Patches")
     _save_window(window, app, images / "patches.png")
+    # Clear only the synthetic selection before closing the offscreen window.
+    for patch_id in ("launch_control_v30", "ignition_cut_v33"):
+        window._patch_checkboxes[patch_id].setChecked(False)
 
     demo_definition = Path(temporary_data.name) / "Synthetic_MS41_Documentation.xml"
     demo_definition.write_text(

@@ -102,6 +102,32 @@ def _payload(values, layout=ms413_diag.BATCH_LAYOUT):
         for name, address, length in layout)
 
 
+@pytest.mark.parametrize("standalone", [True, False])
+@pytest.mark.parametrize("base", [ms413_diag.BATCH_LAYOUT, ms413_diag.V20_RECOVERY_BATCH_LAYOUT])
+def test_v33_coolant_telegram_preserves_signal_and_independent_reasons(base, standalone):
+    layout = ms413_diag._batch_layout_for_revision(base, "V33", standalone)
+    assert ms413_diag._batch_layout_for_revision(layout, "V33", standalone) == layout
+    entries = ms413_diag._batch_entries(layout)
+    ms413_diag.DS2Interface._build_custom_batch_setup(entries)
+    assert len(entries) <= 49
+    assert ((0xD81F, 1) in entries) == (not standalone)
+    assert (0xD81E, 1) in entries and (0xF692, 2) in entries
+    for status, reason in (
+        (0, "off"), (1, "available"), (130, "overtemperature"), (131, "coolant_fault"),
+        (132, "waiting_for_recovery"), (133, "checking_signal"), (134, "initializing"),
+        (135, "checking_signal"), (255, "unknown"),
+    ):
+        values = dict(cut_state=0xA0, cut_ect=197, cut_ect_adc=512, cut_ect_pending=4,
+                      cut_ect_status=status, launch_ect_status=132)
+        result = ms413_diag.decode_batch_payload(_payload(values, layout), layout, "V33", standalone)
+        decoded = result["values"]
+        assert decoded["ignition_coolant_status"] == reason
+        assert decoded["launch_coolant_status"] == (None if standalone else "waiting_for_recovery")
+        assert decoded["limiter_coolant_c"] == 99.75 and decoded["coolant_adc"] == 512
+        assert decoded["coolant_pending"] == 4
+        assert reason in ms413_diag._status_line(dict(result, elapsed_s=1))
+
+
 @pytest.mark.parametrize("length", [33, 35, 38])
 def test_batch_decoder_requires_descriptor_bytes_without_service_headers(length):
     with pytest.raises(ms413_diag.DS2Error, match=f"{length}/34 bytes"):
@@ -266,7 +292,7 @@ def test_capture_reconnects_same_ecu_and_records_reset_evidence(
             },
         }
 
-    def slow_snapshot(_ds2, phase, revision, report=None, standalone=False):
+    def slow_snapshot(_ds2, phase, revision, report=None, standalone=False, *, launch_v25=False):
         assert revision == "V11"
         events.append(("slow", phase))
         return {"type": phase, "captured_utc": "test"}
@@ -456,7 +482,7 @@ def test_only_ignition_and_launch_hooks_are_required():
         "No supported Ignition Cut revision matched the program bytes."]
 
 
-@pytest.mark.parametrize("revision", ["V9", "V10", "V11", "V14", "V16", "V17", "V18", "V19", "V20", "V21", "V22", "V23"])
+@pytest.mark.parametrize("revision", ["V9", "V10", "V11", "V14", "V16", "V17", "V18", "V19", "V20", "V21", "V22", "V23", "V24", "V25", "V26", "V27", "V28", "V29", "V30", "V31", "V32", "V33"])
 def test_hook_profiles_match_exact_installed_revision(revision):
     from engines.patcher import patch_ms41
     from tests.conftest import ref
@@ -464,8 +490,10 @@ def test_hook_profiles_match_exact_installed_revision(revision):
     patches = patch_ms41.load_patches()
     ignition = "ignition_cut_" + revision.lower()
     launch = "launch_control_" + revision.lower() if revision in ("V14", "V16", "V17", "V18", "V19", "V20") else "launch_control_v7"
-    if revision in ("V21", "V22", "V23"):
+    if revision in ("V21", "V22", "V23", "V24"):
         launch = "launch_control_v20"
+    if revision in ("V25", "V26", "V27", "V28", "V29", "V30", "V31", "V32", "V33"):
+        launch = {"V25": "launch_control_v22", "V26": "launch_control_v23", "V27": "launch_control_v25", "V28": "launch_control_v25", "V29": "launch_control_v26", "V30": "launch_control_v27", "V31": "launch_control_v28", "V32": "launch_control_v29", "V33": "launch_control_v30"}[revision]
     patches[launch] = dict(patches[launch], requires=[ignition])
     image, _ = patch_ms41.build(
         ref("MS41.3"), [ignition, launch],
@@ -484,6 +512,16 @@ def test_hook_profiles_match_exact_installed_revision(revision):
             break
     assert ms413_diag._runtime_revision(probes) is None
     assert ms413_diag._required_probe_failures(probes)
+    if revision in ("V26", "V27", "V28", "V29", "V30", "V31", "V32", "V33"):
+        # Launch entry hooks are shared, but the previous version word is wrong.
+        image = bytearray(image)
+        previous = {"V33": "launch_control_v29", "V32": "launch_control_v28", "V31": "launch_control_v27", "V30": "launch_control_v26", "V29": "launch_control_v25", "V28": "launch_control_v24", "V27": "launch_control_v23", "V26": "launch_control_v22"}[revision]
+        for edit in patches[previous]["edits"]:
+            data = bytes.fromhex(edit["data"])
+            image[edit["off"]:edit["off"] + len(data)] = data
+        mixed = ms413_diag._patch_probe_snapshot(ImageDS2())
+        assert ms413_diag._runtime_revision(mixed) == revision
+        assert f"Launch Control {patches[launch]['version']}" in ms413_diag._required_probe_failures(mixed)[0]
     if revision in ("V10", "V11"):
         # Shared hooks alone cannot certify V11's restored native operand.
         image = bytearray(image)
@@ -838,7 +876,7 @@ def test_wire_capture_preserves_reply_bytes_and_parser_cleanup(
     transport._ser = Serial()
     original_execute, original_read = transport._execute, transport._read_exact
     if wrapped:
-        # Preserve existing instance hooks on the wrapped transport.
+        # Preserve existing instance hooks on the raw transport.
         transport._execute, transport._read_exact = original_execute, original_read
     client = SimpleNamespace(_ds2=transport) if wrapped else transport
     report = StringIO()
@@ -973,7 +1011,7 @@ def test_capture_confirms_only_first_recovery_anomaly(monkeypatch):
     monkeypatch.setattr(ms413_diag, "_identity_snapshot",
                         lambda _ds2: (bytes(ms413_diag.IDENTITY_LENGTH), identity))
     monkeypatch.setattr(ms413_diag, "_slow_snapshot",
-                        lambda _ds2, phase, _revision, report=None, standalone=False: {"type": phase})
+                        lambda _ds2, phase, _revision, report=None, standalone=False, *, launch_v25=False: {"type": phase})
     report = StringIO()
     result = ms413_diag.run_capture(SimpleNamespace(
         ds2=transport, report=report, seconds=60, interval=0, quiet=True,
@@ -1078,7 +1116,7 @@ def test_current_profiles_cals_and_runtime_match_current_descriptors(monkeypatch
         bytes(ms413_diag.IDENTITY_LENGTH), {"ignition_hook_revision": revision,
         "ms413_program_signature": {"matches": True}, "patch_probes": probes}))
     monkeypatch.setattr(ms413_diag, "_slow_snapshot",
-                        lambda _ds2, phase, _revision, report=None, standalone=False: {"type": phase})
+                        lambda _ds2, phase, _revision, report=None, standalone=False, *, launch_v25=False: {"type": phase})
     assert ms413_diag.run_capture(SimpleNamespace(
         ds2=client, report=report, seconds=0, interval=0, quiet=True,
         recovery_tracking=True)) == 0
@@ -1185,25 +1223,34 @@ def test_v18_fixed_ipw_status(raw, label):
 
 
 @pytest.mark.parametrize("with_launch", [True, False])
-@pytest.mark.parametrize("revision", ["V20", "V21", "V22", "V23"])
+@pytest.mark.parametrize("revision", ["V20", "V21", "V22", "V23", "V24", "V25", "V26", "V27", "V28", "V29", "V30", "V31", "V32", "V33"])
 def test_current_recorder_recognizes_configured_cut_on_numeric_ss1v2(revision, with_launch, monkeypatch):
     from engines.patcher import patch_ms41
     from tests.conftest import ref
     from patch_service import apply_parameter_changes
     from ms41 import SS1V2_PROG_SIG, SS1V2_PROG_SIG_ADDR
 
+    launch = {"V25": "launch_control_v22", "V26": "launch_control_v23", "V27": "launch_control_v25", "V28": "launch_control_v25", "V29": "launch_control_v26", "V30": "launch_control_v27", "V31": "launch_control_v28", "V32": "launch_control_v29", "V33": "launch_control_v30"}.get(revision, "launch_control_v20")
     ignition = f"ignition_cut_{revision.lower()}"
-    if revision in ("V20", "V21", "V22"):
+    if revision != "V33":
         # Recreate historical combinations to exercise the recorder on existing ECUs.
         historical = patch_ms41.load_patches()
         historical[ignition] = dict(historical[ignition], deprecated=False)
-        historical["launch_control_v20"] = dict(historical["launch_control_v20"], requires=[ignition])
+        historical[launch] = dict(historical[launch], requires=[ignition], deprecated=False)
         monkeypatch.setattr(patch_ms41, "load_patches", lambda: historical)
-    patches = [ignition, "launch_control_v20"] if with_launch else [ignition]
+    patches = [ignition, launch] if with_launch else [ignition]
     image, _ = patch_ms41.build(ref("MS41.3"), patches)
-    image, _ = apply_parameter_changes(image, ignition, {"CUTRPM": "4000", "CUT_HYST": "48"})
+    cut_cals = {"CUTRPM": "4000", "CUT_HYST": "48"}
+    launch_cals = {"LC_MINTPS": "65"}
+    if revision == "V33":
+        cut_cals["CUT_MAX_ECT"] = "105"
+        launch_cals.update(LC_CUTTYPE="ignition", LC_MAX_ECT="102")
+    if revision in ("V26", "V27", "V28", "V29", "V30", "V31", "V32", "V33"):
+        cut_cals["CUT_FUEL_PCT"] = "-20"
+        launch_cals["LC_FUEL_PCT"] = "20"
+    image, _ = apply_parameter_changes(image, ignition, cut_cals)
     if with_launch:
-        image, _ = apply_parameter_changes(image, "launch_control_v20", {"LC_MINTPS": "65"})
+        image, _ = apply_parameter_changes(image, launch, launch_cals)
     assert image[SS1V2_PROG_SIG_ADDR:SS1V2_PROG_SIG_ADDR + len(SS1V2_PROG_SIG)] == SS1V2_PROG_SIG
 
     class ImageLink:
@@ -1233,7 +1280,7 @@ def test_current_recorder_recognizes_configured_cut_on_numeric_ss1v2(revision, w
     _, identity = ms413_diag._identity_snapshot(ImageLink())
     assert identity["ecu_id"] == "1406464" and identity["ms413_program_signature"]["matches"]
     assert identity["ignition_hook_revision"] == revision
-    if revision in ("V22", "V23"):
+    if revision in ("V22", "V23", "V24", "V25", "V26", "V27", "V28", "V29", "V30", "V31", "V32", "V33"):
         assert identity["ignition_v21_build"] is None
         assert identity["ignition_edits_sha256"] == ms413_diag._edits_sha256(patch_ms41.load_patches()[ignition])
     assert ms413_diag._required_probe_failures(identity["patch_probes"]) == []
@@ -1253,8 +1300,24 @@ def test_current_recorder_recognizes_configured_cut_on_numeric_ss1v2(revision, w
     snapshot = next(r for r in records if r["type"] == "preflight")
     assert (sample["launch_armed"] is not None) == with_launch
     assert (sample["launch_spark_authorized"] is not None) == with_launch
+    if revision == "V33":
+        assert snapshot["ignition_cut_cals"]["maximum_coolant_c"] == 105
+        if with_launch:
+            assert snapshot["launch_control_cals"]["maximum_coolant_c"] == 102
+        assert sample["ignition_coolant_status"] == "uninitialized"
+        assert (sample["launch_coolant_status"] is not None) == with_launch
+    else:
+        assert "limiter_coolant_c" not in sample
     assert ("launch_fuel_stage_owner" in snapshot["raw_reads"]) == with_launch
     assert (snapshot["launch_control_cals"] is not None) == with_launch
+    if revision in ("V25", "V26", "V27", "V28", "V29", "V30", "V31", "V32", "V33"):
+        assert snapshot["ignition_cut_cals"]["fuel_correction_pct"] == (-20 if revision in ("V26", "V27", "V28", "V29", "V30", "V31", "V32", "V33") else 0)
+        assert "fixed_ipw_ms" not in snapshot["ignition_cut_cals"]
+        assert "fuel_correction_state" in sample and "fixed_ipw_state" not in sample
+        if with_launch:
+            assert snapshot["launch_control_cals"]["fuel_correction_pct"] == (20 if revision in ("V26", "V27", "V28", "V29", "V30", "V31", "V32", "V33") else 0)
+    else:
+        assert "fixed_ipw_ms" in snapshot["ignition_cut_cals"]
     assert records[-1]["samples"] == 1
     observed = [r["phase"] if r["type"] == "coil_shadow_snapshot" else "sample"
                 for r in records if r["type"] in ("coil_shadow_snapshot", "sample")]
@@ -1262,8 +1325,130 @@ def test_current_recorder_recognizes_configured_cut_on_numeric_ss1v2(revision, w
     assert records[-1]["coil_shadow_comparison"]["no_observable_change"] == [29]
 
     image = bytearray(image)
-    image[patch_ms41.load_patches()["launch_control_v20"]["cave"]["splice_off"]] ^= 1
+    image[patch_ms41.load_patches()[launch]["cave"]["splice_off"]] ^= 1
     _, damaged = ms413_diag._identity_snapshot(ImageLink())
     assert not damaged["standalone_ignition_cut"]
+    supported = "V25 or V24" if revision == "V27" else launch[-3:].upper()
     assert ms413_diag._required_probe_failures(damaged["patch_probes"]) == [
-        f"Ignition Cut {revision} detected. Launch Control V20 program bytes do not match the installed or stock layout."]
+        f"Ignition Cut {revision} detected. Launch Control {supported} program bytes do not match the installed or stock layout."]
+
+
+@pytest.mark.parametrize("cut,launch,release", [
+    (27, 24, False), (27, 25, True), (28, 25, True), (29, 26, True),
+    (30, 27, True), (31, 28, True), (32, 29, True), (29, None, False), (30, None, False), (31, None, False), (32, None, False),
+])
+def test_recorder_v27_snapshot_uses_installed_profiles(cut, launch, release):
+    from engines.patcher import patch_ms41
+    from tests.conftest import ref
+
+    ids = [f"ignition_cut_v{cut}"]
+    if launch:
+        ids.append(f"launch_control_v{launch}")
+    image = bytearray(patch_ms41.build(ref("MS41.3"), ids, allow_deprecated=True)[0])
+    cals = patch_ms41.load_patches()
+    # Deliberately put a switch-release token in the unowned LC V24 byte.
+    image[0x147F8 ^ 0x4000] = 0
+    if launch:
+        image[cals[ids[1]]["cave"]["cals"]["LC_SW"]] = 1
+    if cut >= 29:
+        for pid, prefix, width, peak in zip(ids, ("CUT", "LC"), (6, 16), (11, 2)):
+            patch = cals[pid]
+            for key, value in (("RANGE", width), ("MAX", peak)):
+                image[patch["cave"]["cals"][prefix + "_PROGRESSIVE_" + key]] = value
+            start, curve = patch_ms41.progressive_payload(image, patch)
+            image[start:start + len(curve)] = curve
+
+    class ImageLink:
+        def read_mem(self, address, length):
+            if 0xD000 <= address <= 0xFFFF:
+                return bytes(length)
+            return bytes(image[(address + i) ^ 0x4000] for i in range(length))
+
+        def read_dtc(self):
+            return b"\x00"
+
+    link = ImageLink()
+    probes = ms413_diag._patch_probe_snapshot(link)
+    rev = ms413_diag._runtime_revision(probes)
+    assert rev == f"V{cut}"
+    standalone = ms413_diag._standalone_cut(probes, rev)
+    assert standalone == (launch is None)
+    v25 = ms413_diag._v27_uses_launch_v25(rev, probes)
+    assert v25 == (cut == 27 and launch == 25)
+    for phase in ("preflight", "transport_recovery", "postflight"):
+        snapshot = ms413_diag._slow_snapshot(link, phase, rev, standalone=standalone, launch_v25=v25)
+        raw = snapshot["raw_reads"]
+        ic, lc = snapshot["ignition_cut_cals"], snapshot["launch_control_cals"]
+        assert ("launch_release" in raw) == release
+        assert (lc is None) == standalone
+        if release:
+            assert raw["launch_release"]["address"] == "0x147F8"
+            assert lc["release_mode"] == "release_with_switch" and lc["release_setting_applies"]
+        elif lc:
+            assert "release_mode" not in lc
+        if cut < 29:
+            assert "progressive_cut" not in ic and "progressive_curves" not in raw
+            continue
+        assert ic["progressive_cut"] == dict(range_rpm=192, max_cuts_per_17=11,
+                                             max_cut_pct=64.7, curve_status="match")
+        if standalone:
+            assert raw["progressive_curves"]["length"] == 17
+            assert raw["progressive_settings"]["length"] == 2
+            assert "launch_cals" not in raw
+        else:
+            assert raw["progressive_curves"]["length"] == 37
+            assert lc["progressive_cut"] == dict(range_rpm=512, max_cuts_per_17=2,
+                                                 max_cut_pct=11.8, curve_status="match")
+
+
+@pytest.mark.parametrize("revision,release,selector", [("V29", 255, 1), ("V30", 0, 0), ("V30", 1, 255), ("V31", 0, 1), ("V32", 0, 1), ("V33", 0, 1)])
+def test_recorder_v27_stale_armed_curves_and_release_modes(revision, release, selector):
+    memory = bytearray(0x20000)
+    memory[0x12A65] = 0
+    memory[0x147E0:0x147E2] = bytes((selector, 1))
+    memory[0x147F8] = release
+    memory[0x15A71:0x15A75] = bytes((0, 6, 0, 6))
+    memory[0x15A50] = memory[0x15A60] = memory[0x15A61] = 6
+    link = SimpleNamespace(read_mem=lambda a, n: memory[a:a+n], read_dtc=lambda: b"\x00")
+    snap = ms413_diag._slow_snapshot(link, "preflight", revision)
+    ic, lc = snap["ignition_cut_cals"], snap["launch_control_cals"]
+    assert lc["release_mode"] == ("release_with_switch" if release == 0 else "hold_through_rollout")
+    assert lc["release_setting_applies"] == (selector == 1)
+    assert ("release_warning" in lc) == (release == 1)
+    assert ("inactive_slot_warning" in ic) == (revision == "V29")
+    for owner in (ic, lc):
+        curve = owner["progressive_cut"]
+        assert curve["range_rpm"] == 0 and curve["curve_status"] == "mismatch"
+        assert "Rebuild" in curve["warning"]
+        assert ("cannot request new" in curve["warning"]) == (revision in ("V31", "V32", "V33"))
+        assert ("zero range alone" in curve["warning"]) == (revision in ("V29", "V30"))
+    memory[0x15A50] = memory[0x15A61] = 0
+    fixed = ms413_diag._slow_snapshot(link, "postflight", revision)
+    for key in ("ignition_cut_cals", "launch_control_cals"):
+        assert fixed[key]["progressive_cut"]["curve_status"] == "match"
+
+
+def test_recorder_v27_erased_and_malformed_progressive_settings():
+    decode = ms413_diag._progressive_calibration
+    assert decode(bytes([255]) * 16, bytes([255, 255])) == dict(
+        range_rpm=0, max_cuts_per_17=6, max_cut_pct=35.3, curve_status="erased")
+    for pair in ((255, 255), (17, 6), (0, 0), (16, 17)):
+        damaged = decode(bytes(16), bytes(pair))
+        assert damaged["curve_status"] == "invalid_settings" and "warning" in damaged
+    assert decode(bytes([1]) * 16, bytes([16, 1]))["curve_status"] == "match"
+    assert decode(bytes([16]) + bytes(15), bytes([1, 16]))["max_cut_pct"] == 94.1
+
+
+@pytest.mark.parametrize("raw,expected", [(4096, 0), (4076, -0.4883), (4116, 0.4883), (4137, 1)])
+def test_recorder_imported_multiplier(raw, expected):
+    result = ms413_diag._fuel_calibration(raw, "V32")
+    assert result["fuel_correction_pct"] == expected
+    assert ("fuel_warning" in result) == (raw in (4076, 4116))
+
+
+def test_recorder_invalid_timing_is_revision_specific():
+    for mode, relative, cap in ((0, 1, 128), (1, 65, 127), (1, 0, 127)):
+        controls = bytes((mode, relative, 0))
+        assert "skips" in ms413_diag._timing_controls(controls, cap, "V32")["warning"]
+        assert "skips" not in ms413_diag._timing_controls(controls, cap, "V31")["warning"]
+    assert "warning" not in ms413_diag._timing_controls(bytes((0, 0, 0)), 127, "V32")

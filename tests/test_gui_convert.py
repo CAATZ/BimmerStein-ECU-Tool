@@ -13,7 +13,8 @@ try:
 except Exception:
     _HAS_QT = False
 
-pytestmark = pytest.mark.skipif(not _HAS_QT, reason="PyQt5 not available")
+pytestmark = [pytest.mark.skipif(not _HAS_QT, reason="PyQt5 not available"),
+              pytest.mark.usefixtures("qapp")]
 
 from tests.conftest import ref
 import patch_service
@@ -50,6 +51,36 @@ def _gui():
     w.chk_verify.setChecked(False)
     w.chk_correct_cksum.setChecked(False)
     return app, w
+
+
+def _cache_connected_rom(w, image):
+    if w._ds2 is None:
+        w._ds2 = _CodingFamilyDS2(b"909")
+    w._connection_port = "SIMULATED"
+    w._last_full_read = image
+    w._last_full_read_key = w._identity_connection_key()
+
+
+def test_handoff_failure_drops_old_rom_and_identity_even_on_same_port():
+    app, w = _gui()
+    try:
+        first, second = ref("MS41.1"), ref("MS41.2")
+        w._ecu_identity_source = first
+        _cache_connected_rom(w, first)
+        assert w._current_full_read_for_connection() == first
+        w._mark_ds2_reconnect_failed()
+        assert w._last_full_read is w._last_full_read_key is w._ecu_identity_source is None
+        w._ds2 = _CodingFamilyDS2(b"909")
+        w._connection_port = "SIMULATED"
+        w._ecu_identity_source = second
+        w._last_full_read = first
+        w._last_full_read_key = ("different session",)
+        assert w._identity_graft_source()[0] == second
+        assert w._live_coding_family() == b"909"
+        assert w._ds2.reads
+    finally:
+        w._ds2 = None
+        w.close()
 
 
 def test_same_broad_variant_conversion_uses_program_version():
@@ -182,7 +213,7 @@ def test_full_write_blocks_unapplied_amd_boot_patch_when_boot_is_preserved(monke
         image, _log = patch_service.build_image(ref("MS41.3"), ["amd_flash"])
         w._ecu_variant = "MS41.3"
         w._ecu_chip_sig = bytes.fromhex("e6f45000b84c6fe0")
-        w._last_full_read = ref("MS41.3")
+        _cache_connected_rom(w, ref("MS41.3"))
         blocked = []
         monkeypatch.setattr(
             QMessageBox, "critical",
@@ -247,7 +278,7 @@ def test_ms41_0_conversion_uses_common_confirmation(monkeypatch):
     app, w = _gui()
     try:
         w._ecu_variant = "MS41.0"
-        w._last_full_read = ref("MS41.0")
+        _cache_connected_rom(w, ref("MS41.0"))
         warnings = []
         monkeypatch.setattr(
             QMessageBox, "warning",
@@ -269,7 +300,7 @@ def test_conversion_into_ms41_0_uses_common_confirmation(monkeypatch):
     app, w = _gui()
     try:
         w._ecu_variant = "MS41.2"
-        w._last_full_read = ref("MS41.2")
+        _cache_connected_rom(w, ref("MS41.2"))
         warnings = []
         monkeypatch.setattr(
             QMessageBox, "warning",
@@ -481,7 +512,8 @@ def test_boot_overwrite_normalizes_mixed_target_to_its_own_boot_family(monkeypat
         if trigger != "checkbox":
             target[0x5FFC:0x6000] = bytes.fromhex("a55a54ab")
             w._ecu_softbsl_marker = "T"
-            w._last_full_read = bytes(target) if trigger.startswith("cached") else None
+            if trigger.startswith("cached"):
+                _cache_connected_rom(w, bytes(target))
             monkeypatch.setattr(gui.patch_service, "missing_boot_patches",
                                 lambda *a: [] if trigger.endswith("sector") else ["softbsl_loader"])
             monkeypatch.setattr(gui.patch_service, "boot_patch_read_ranges", lambda *a: [(0x4000, 0x4001)])
@@ -841,7 +873,7 @@ def test_conversion_declined_at_the_conversion_warning_does_not_flash(monkeypatc
     app, w = _gui()
     try:
         w._ecu_variant = "MS41.1"
-        w._last_full_read = ref("MS41.1")
+        _cache_connected_rom(w, ref("MS41.1"))
         _warning_router(monkeypatch, {"Checksum": QMessageBox.Yes,
                                       "Variant Conversion": QMessageBox.No})
         captured = _stub_run_task(monkeypatch, w)
@@ -972,9 +1004,12 @@ def test_graft_softbsl_target_grafts_cached_identity(tmp_path):
         target = bytes([0xA5]) * identity.FULL_ROM_SIZE
         target_path = tmp_path / "target.bin"
         target_path.write_bytes(target)
-        w._last_full_read = source
+        _cache_connected_rom(w, source)
 
-        out_path, info = w._graft_softbsl_target(str(target_path))
+        session_image = w._current_full_read_for_connection()
+        w._ds2 = None
+        assert w._current_full_read_for_connection() is None
+        out_path, info = w._graft_softbsl_target(str(target_path), session_image)
 
         assert out_path != str(target_path)
         src_info = identity.decode_identity(source)

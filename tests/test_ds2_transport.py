@@ -1043,6 +1043,78 @@ def test_adaptation_clear_uses_factory_family_frame_lengths():
     ]
 
 
+class _ClearSerial(_FakeReadSerial):
+    def __init__(self, *replies):
+        super().__init__()
+        self.replies = iter(replies)
+
+    def write(self, frame):
+        self.requests.append(bytes(frame))
+        reply = next(self.replies)
+        response = bytes((0x12, len(reply) + 3)) + reply
+        self._pending = response + bytes((_xor(response),))
+        return len(frame)
+
+
+@pytest.mark.parametrize("method", ["clear_dtc", "clear_adaptations"])
+@pytest.mark.parametrize("reply", [b"\xA0", b"\xA0\x00", b"\xFF", b"\xA2", b"\xA1\x00"])
+def test_clear_requires_empty_positive_ack_and_never_replays_ambiguous_replies(method, reply):
+    interface = DS2Interface("COM_TEST", echo=False)
+    interface._ser = serial = _ClearSerial(reply)
+    clear = getattr(interface, method)
+    if reply == b"\xA0":
+        assert clear() == b""
+    elif reply[0] == 0xA0:
+        with pytest.raises(ds2.DS2Error, match="Unexpected data"):
+            clear()
+    else:
+        with pytest.raises(ds2.DS2NegativeResponse) as caught:
+            clear()
+        assert caught.value.status == reply[0]
+    assert len(serial.requests) == 1
+
+
+@pytest.mark.parametrize("selectors,frame", [
+    (DS2Interface.ADAPT_ALL_MS410, "12 05 43 FF AB"),
+    (DS2Interface.ADAPT_ALL, "12 06 43 FF FF 57"),
+    (DS2Interface.ADAPT_LAMBDA, "12 06 43 04 00 53"),
+])
+def test_adaptation_clear_repeats_same_selector_only_on_explicit_busy(selectors, frame):
+    interface = DS2Interface("COM_TEST", echo=False)
+    interface._ser = serial = _ClearSerial(b"\xA1", b"\xA0")
+    assert interface.clear_adaptations(*selectors) == b""
+    assert serial.requests == [bytes.fromhex(frame)] * 2
+
+
+def test_adaptation_clear_busy_is_bounded_and_dtc_clear_is_single_shot():
+    interface = DS2Interface("COM_TEST", echo=False)
+    interface._ser = serial = _ClearSerial(*([b"\xA1"] * 32))
+    with pytest.raises(ds2.DS2Error, match="remained busy"):
+        interface.clear_adaptations()
+    assert len(serial.requests) == 32
+
+    interface._ser = serial = _ClearSerial(b"\xA1")
+    with pytest.raises(ds2.DS2NegativeResponse) as caught:
+        interface.clear_dtc()
+    assert caught.value.status == 0xA1
+    assert serial.requests == [bytes.fromhex("12 04 05 13")]
+
+
+def test_adaptation_clear_does_not_retry_timeout_or_bad_checksum(monkeypatch):
+    interface = DS2Interface("COM_TEST", echo=False)
+    for error in (ds2.DS2Timeout("timeout"), ds2.DS2ChecksumError("bad checksum")):
+        calls = []
+
+        def fail(command, payload):
+            calls.append((command, payload))
+            raise error
+
+        monkeypatch.setattr(interface, "execute", fail)
+        with pytest.raises(type(error)):
+            interface.clear_adaptations()
+        assert calls == [(0x43, b"\xFF\xFF")]
+
+
 @pytest.mark.parametrize("method", ["execute", "send_no_response", "send_frame", "send_bmw_fast"])
 @pytest.mark.parametrize("write_timeout", [0.15, None])
 def test_pyserial_stuck_drain_is_bounded_for_every_shared_sender(monkeypatch, method, write_timeout):

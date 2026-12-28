@@ -620,8 +620,20 @@ def test_descriptor_plan_preserves_corrected_family_words_and_scales(
     ("1429861", 0x13013, 0x13029), ("1437806", 0x13703, 0x13719),
     ("1406464", 0x12A68, 0x13535), ("SHINDE1", 0x12A68, 0x147E9),
 ])
+@pytest.mark.parametrize("revision", ["V25", "V26", "V27"])
 def test_descriptor_plan_splits_odd_cal_words_and_preserves_tps_alias_scaling(
-        ecu_id, cut_address, launch_address):
+        ecu_id, cut_address, launch_address, revision):
+    current = live_data.telegram_params_for(
+        ecu_id, include_cut=True, include_launch=True, cut_revision=revision)
+    assert not {p.id for p in current} & live_data._PRE_V25_CAL_IDS
+    channels = {p.id: p for p in current}
+    cap = channels["BS_CUT_V25_CAP"]
+    params = [channels["BS_CUT_FUEL_PCT"], channels["BS_CUT_LAUNCH_FUEL_PCT"], cap]
+    _, values = _batch_values(params, {cut_address: 0x33, cut_address+1: 0x03,
+                                     launch_address: 0xCD, launch_address+1: 0x1C, cap.address: 127})
+    assert values["Cut Fuel Correction"] == ("-80", "%")
+    assert values["Launch Spark Fuel Correction"] == ("80", "%")
+    assert values["Cut Absolute Setting"] == ("24.000", "°BTDC")
     wanted = {"BS_CUT_FIXED_IPW", "BS_CUT_LAUNCH_FIXED_IPW", "P13", "BS_CUT_LAUNCH_TPS"}
     params = [p for p in live_data.telegram_params_for(
         ecu_id, include_cut=True, include_launch=True) if p.id in wanted]

@@ -1,0 +1,91 @@
+{
+  "id": "door_magic_v3",
+  "version": "V3",
+  "status": "DEPRECATED - exact prior revision",
+  "tested": false,
+  "maturity": "Experimental",
+  "validation": "Emulator verified",
+  "verification": "MS41.2 and MS41.3 emulator checks cover EEPROM reload after DS2 fuel and fault clears. Bench and vehicle validation pending.",
+  "title": "DS2 0x2A Soft-BSL entry",
+  "user_description": "Enters Soft-BSL with DS2 0x2A. Saves pending fuel-trim and fault clears before restarting. Requires the resident Soft-BSL loader.",
+  "description": "Tracks the native DS2 fuel and fault clear requests for the current boot. Before entering the loader, writes and verifies only the requested live records with the original EEPROM routines. Retains the stock 0x43 and 0x05 handlers. Reapply after a program reflash.",
+  "target": "MS41.3",
+  "targets": [
+    "MS41.2",
+    "MS41.3"
+  ],
+  "recompute": [
+    "program"
+  ],
+  "requires": [
+    "softbsl_loader"
+  ],
+  "conflicts": [
+    "door_magic",
+    "door_magic_v2"
+  ],
+  "cave": {
+    "region": "proghigh",
+    "base": 241152,
+    "splice_off": 160646,
+    "splice_op": "jmps",
+    "relocatable": false,
+    "splices": [
+      {
+        "off": 160646,
+        "base": 241152,
+        "op": "jmps"
+      },
+      {
+        "off": 142526,
+        "base": 236624,
+        "op": "calls"
+      },
+      {
+        "off": 160544,
+        "base": 236634,
+        "op": "jmps"
+      },
+      {
+        "off": 160600,
+        "base": 241294,
+        "op": "jmps"
+      }
+    ],
+    "pending_clear_byte": 55345
+  },
+  "edits": [
+    {
+      "off": 160646,
+      "expect": "da025e38",
+      "data": "fa0300ee"
+    },
+    {
+      "off": 142526,
+      "expect": "e6fca8f2",
+      "data": "da0350dc"
+    },
+    {
+      "off": 160544,
+      "expect": "ea000635",
+      "data": "fa035adc"
+    },
+    {
+      "off": 160600,
+      "expect": "ea000635",
+      "data": "fa038eee"
+    },
+    {
+      "off": 236624,
+      "expect": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "data": "f78e31d8e6fca8f2db00f084e12875f831d8f048fa020635ffffffffffff"
+    },
+    {
+      "off": 241152,
+      "expect": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "data": "f3f853e647f82a003d38f3f831d82d3947f80300ed32f2f40cea66f4c0003d2df3f831d869812d17f3f854e667f820002d24f2f45cfd66f400802d1f8e03da02f265f2f406fd66f400012d17f2f40cea66f4c0003d12f3f831d869822d0d8e03da02b866f2f406fd66f400012d06f2f40cea66f4c0003d010d04da025e38fa020635e118f7f840e7da00621a0dfff084f3f823e469842d03e11875f831d8f048fa020635"
+    }
+  ],
+  "label": "V3 main fault list",
+  "deprecated": true
+}

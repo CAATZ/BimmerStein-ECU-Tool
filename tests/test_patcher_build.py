@@ -1,6 +1,8 @@
 import os, sys
+from types import SimpleNamespace
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import checksum
+import patch_service
 from engines.patcher import patch_ms41
 from tests.conftest import ref
 import pytest
@@ -21,6 +23,38 @@ def test_build_applies_cal_guard_and_recomputes_bootcrc():
 def test_build_rejects_wrong_base():
     with pytest.raises(patch_ms41.PatchError):
         patch_ms41.build(bytes(patch_ms41.FULL), ["cal_guard"])
+
+
+def test_cli_and_catalogue_reject_same_hybrid_before_output(tmp_path):
+    base = bytearray(ref("MS41.0"))
+    base[0x1400C] ^= 1  # Part number remains intact, calibration compatibility ID disagrees.
+    assert patch_service.base_version(base) is None
+    with pytest.raises(patch_ms41.PatchError, match="Calibration Firmware Compatibility ID"):
+        patch_service.build_image(base, ["vanos_minrpm_v3_ms410"])
+    args = SimpleNamespace(base=tmp_path / "source.bin", out=tmp_path / "output.bin",
+                           patch=["vanos_minrpm_v3_ms410"], dry_run=False)
+    args.base.write_bytes(base)
+    with pytest.raises(SystemExit, match="Calibration Firmware Compatibility ID"):
+        patch_ms41.cmd_apply(patch_ms41.load_patches(), args)
+    assert not args.out.exists()
+
+
+@pytest.mark.parametrize("damage", ["compatibility", "patch"])
+def test_build_checks_firmware_and_selected_patch_after_checksum_correction(monkeypatch, damage):
+    pid = "vanos_minrpm_v3_ms410"
+    patches = patch_ms41.load_patches()
+    correct = patch_ms41._correct_patch_checksums
+
+    def damaged(data, flags):
+        corrected, details = correct(data, flags)
+        result = bytearray(corrected)
+        address = 0x1400C if damage == "compatibility" else patches[pid]["edits"][0]["off"]
+        result[address] ^= 1
+        return result, details
+
+    monkeypatch.setattr(patch_ms41, "_correct_patch_checksums", damaged)
+    with pytest.raises(patch_ms41.PatchError, match="firmware version" if damage == "compatibility" else pid):
+        patch_ms41.build(ref("MS41.0"), [pid], patches)
 
 
 def test_build_rejects_collision():

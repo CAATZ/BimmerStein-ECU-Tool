@@ -14,11 +14,31 @@ import xml.etree.ElementTree as ET
 
 
 HERE = Path(__file__).resolve().parent
-DEFAULT_FRAGMENT = HERE / "ms412_ignition_cut_v23_launch_control_v20.xml"
+DEFAULT_FRAGMENT = HERE / "ms412_ignition_cut_v33_launch_control_v30.xml"
 DEFAULT_OUTPUT = HERE / "BimmerStein MS41 Patch Definitions.xml"
-BEGIN = "<!-- OPENMS41 V23/V20 PATCH TABLES BEGIN -->"
-END = "<!-- OPENMS41 V23/V20 PATCH TABLES END -->"
+BEGIN = "<!-- OPENMS41 V33/V30 PATCH TABLES BEGIN -->"
+END = "<!-- OPENMS41 V33/V30 PATCH TABLES END -->"
 LEGACY_MARKERS = [
+    ("<!-- OPENMS41 V32/V29 PATCH TABLES BEGIN -->",
+     "<!-- OPENMS41 V32/V29 PATCH TABLES END -->"),
+    ("<!-- OPENMS41 V31/V28 PATCH TABLES BEGIN -->",
+     "<!-- OPENMS41 V31/V28 PATCH TABLES END -->"),
+    ("<!-- OPENMS41 V30/V27 PATCH TABLES BEGIN -->",
+     "<!-- OPENMS41 V30/V27 PATCH TABLES END -->"),
+    ("<!-- OPENMS41 V29/V26 PATCH TABLES BEGIN -->",
+     "<!-- OPENMS41 V29/V26 PATCH TABLES END -->"),
+    ("<!-- OPENMS41 V27/V25 PATCH TABLES BEGIN -->",
+     "<!-- OPENMS41 V27/V25 PATCH TABLES END -->"),
+    ("<!-- OPENMS41 V27/V24 PATCH TABLES BEGIN -->",
+     "<!-- OPENMS41 V27/V24 PATCH TABLES END -->"),
+    ("<!-- OPENMS41 V26/V23 PATCH TABLES BEGIN -->",
+     "<!-- OPENMS41 V26/V23 PATCH TABLES END -->"),
+    ("<!-- OPENMS41 V25/V22 PATCH TABLES BEGIN -->",
+     "<!-- OPENMS41 V25/V22 PATCH TABLES END -->"),
+    ("<!-- OPENMS41 V24/V20 PATCH TABLES BEGIN -->",
+     "<!-- OPENMS41 V24/V20 PATCH TABLES END -->"),
+    ("<!-- OPENMS41 V23/V20 PATCH TABLES BEGIN -->",
+     "<!-- OPENMS41 V23/V20 PATCH TABLES END -->"),
     ("<!-- OPENMS41 V21/V20 PATCH TABLES BEGIN -->",
      "<!-- OPENMS41 V21/V20 PATCH TABLES END -->"),
     ("<!-- OPENMS41 V20/V20 PATCH TABLES BEGIN -->",
@@ -134,15 +154,16 @@ VANOS_TABLE_MS411_V2 = VANOS_TABLE_TEMPLATE.format(
 MS410_ADDRESS_MAP = {
     0x2A65: 0x3010, 0x2A66: 0x3011, 0x2A67: 0x3012, 0x2A68: 0x3013,
     0x2A6A: 0x3015, 0x2A6B: 0x3016,
-    **{0x352C + index: 0x3020 + index for index in range(16)},
+    **{0x352C + index: 0x3020 + index for index in range(25)},
 }
 MS411_ADDRESS_MAP = {
     0x2A65: 0x3700, 0x2A66: 0x3701, 0x2A67: 0x3702, 0x2A68: 0x3703,
     0x2A6A: 0x3705, 0x2A6B: 0x3706,
+    **{0x353C + index: 0x3730 + index for index in range(9)},
     **{0x352C + index: 0x3710 + index for index in range(16)},
 }
 MS413_ADDRESS_MAP = {
-    0x352C + index: 0x47E0 + index for index in range(16)
+    0x352C + index: 0x47E0 + index for index in range(25)
 }
 
 IGNITION_LAUNCH_VARIANTS = (
@@ -197,8 +218,12 @@ def _for_full_read(fragment: str) -> str:
 
 
 def _remap_addresses(fragment: str, address_map: dict[int, int] | None) -> str:
+    if address_map == MS413_ADDRESS_MAP:
+        fragment = fragment.replace("Ignition Cut V27", "Ignition Cut V28")
+        fragment = fragment.replace("shared V27 engine", "shared V28 engine")
     if address_map == MS411_ADDRESS_MAP:
         fragment = fragment.replace("Launch Control V20", "Launch Control V21")
+        fragment = fragment.replace("91.67% of the cycle", "81.25% of the cycle")
     if not address_map:
         return fragment
 
@@ -233,6 +258,10 @@ def _payload(
 ) -> str:
     tables = _tables_only(fragment).strip()
     tables = _remap_addresses(tables, address_map)
+    owners = []
+    for title in ("Ignition Cut", "Launch Control"):
+        version = re.search(re.escape(title) + r" (V\d+)\b", tables)
+        owners.append(title + (" " + version.group(1) if version else ""))
     if full_read:
         tables = _for_full_read(tables)
     address_note = (
@@ -242,7 +271,7 @@ def _payload(
     )
     return (
         f"{BEGIN}\n"
-        f"<!-- Ignition Cut V23 + Launch Control V20 controls. "
+        f"<!-- {' + '.join(owners)} controls. "
         f"{address_note} -->\n"
         f"{tables}\n"
         f"{END}"

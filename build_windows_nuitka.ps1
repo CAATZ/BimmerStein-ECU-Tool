@@ -197,6 +197,7 @@ try {
     $releaseReadme = $releaseReadme.Replace('(manual/USER_MANUAL.md)', '(BimmerStein-ECU-Tool-User-Manual.pdf)')
     $releaseReadme = $releaseReadme.Replace('(docs/MS42_MS43.md', '(MS42_MS43.md')
     $releaseReadme = $releaseReadme.Replace('(docs/MS41_EEPROM.md)', '(MS41_EEPROM.md)')
+    $releaseReadme = $releaseReadme.Replace('(docs/MS41_LIMITERS.md)', '(MS41_LIMITERS.md)')
     [System.IO.File]::WriteAllText(
         (Join-Path $appDir "README.md"),
         $releaseReadme,
@@ -209,11 +210,12 @@ try {
     $familyGuide = Get-Content -Raw -LiteralPath "docs\MS42_MS43.md" -Encoding utf8
     [System.IO.File]::WriteAllText((Join-Path $appDir "MS42_MS43.md"), $familyGuide, [System.Text.UTF8Encoding]::new($false))
     Copy-Item -LiteralPath "docs\MS41_EEPROM.md" -Destination $appDir
+    Copy-Item -LiteralPath "docs\MS41_LIMITERS.md" -Destination $appDir
     Copy-Item -LiteralPath "output\pdf\BimmerStein-ECU-Tool-User-Manual.pdf" -Destination $appDir
     foreach ($languageTag in @("es-MX", "fr-FR")) {
         $languageDir = Join-Path $appDir "languages\$languageTag"
         New-Item -ItemType Directory -Path $languageDir -Force | Out-Null
-        foreach ($document in @("MS41_EEPROM.md", "MS42_MS43.md", "README.md", "RELEASE_NOTES.md", "THIRD_PARTY_NOTICES.md")) {
+        foreach ($document in @("MS41_EEPROM.md", "MS41_LIMITERS.md", "MS42_MS43.md", "README.md", "RELEASE_NOTES.md", "THIRD_PARTY_NOTICES.md")) {
             $localized = Get-Content -Raw -LiteralPath "docs\$languageTag\$document" -Encoding utf8
             $manualName = "BimmerStein-ECU-Tool-User-Manual-$languageTag.pdf"
             $localized = $localized.Replace("../../manual/$languageTag/USER_MANUAL.md", $manualName)

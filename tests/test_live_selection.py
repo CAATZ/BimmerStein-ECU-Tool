@@ -206,12 +206,15 @@ def test_available_patch_and_wideband_channels_have_no_unavailable_reason():
             fake.memory[address:address + len(expected)] = expected
     fake.memory[0xFD22:0xFD24] = (0x0100).to_bytes(2, "little")
     fake.memory[0x133C0:0x133C2] = (0xFA9A).to_bytes(2, "little")
-    selected = ("BS_WB_TARGET", "BS_CUT_IGN_ANGLE", "BS_CUT_LAUNCH_IGN_ANGLE",
+    selected = ("BS_WB_TARGET", "BS_CUT_V25_CAP", "BS_CUT_LAUNCH_FUEL_V25_CAP",
+                "BS_CUT_IGN_ANGLE", "BS_CUT_LAUNCH_IGN_ANGLE",
                 "BS_CUT_INPUT_80", "BS_STD_O2_B1", "BS_CUT_LEGACY_FD5A7")
     poller = live_data.LiveDataPoller(ecu_id="SHINDE1", selected_ids=selected, ds2=fake)
     assert poller.unavailable_reasons == {}
     poller._prepare_live_profile()
     assert poller.unavailable_reasons == {
+        "BS_CUT_IGN_ANGLE": "Legacy calibration replaced by V33",
+        "BS_CUT_LAUNCH_IGN_ANGLE": "Legacy calibration replaced by V33",
         "BS_STD_O2_B1": "Unavailable with wideband mode enabled",
         "BS_CUT_LEGACY_FD5A7": "Requires a legacy launch-control patch",
     }
@@ -295,3 +298,26 @@ def test_restarting_poller_rechecks_unavailable_channels(monkeypatch):
     poller.start()
     poller.stop()
     assert poller.profile_ready and poller.unavailable_reasons == {}
+
+
+@pytest.mark.parametrize("ecu_id", ("1429861", "1437806", "1406464", "SHINDE1"))
+@pytest.mark.parametrize("revision,launch", [(None, None), ("V16", "V16"), ("V25", None),
+                                             ("V26", "V26"), ("V27", "V27"), ("V29", "V29"), ("V30", "V30"), ("V31", "V31"), ("V32", "V32"), ("V33", None), ("V33", "V33")])
+def test_limiter_preset_publication(tmp_path, monkeypatch, ecu_id, revision, launch):
+    monkeypatch.setattr(live_data, "detect_cut_runtime", lambda *_: revision)
+    monkeypatch.setattr(live_data, "detect_launch_runtime", lambda *_: launch)
+    fake = MemoryDS2()
+    selected = tuple(k for k, _, _ in live_data.selection_catalog(ecu_id) if k in live_data.LIMITER_CHANNEL_IDS)
+    assert set(selected) == live_data.LIMITER_CHANNEL_IDS
+    for raw, expected in ((160, "Native"), (161, "Correction published"), (162, "162")):
+        fake.memory[0xD80C] = raw
+        poller, fake, row = capture_once(tmp_path, selected, "telegram", ecu_id=ecu_id, fake=fake, prepare=True)
+        assert row["Engine RPM"] == "900"
+        assert len(fake.entries) <= 49
+        assert ("Launch Armed" in row) == bool(launch)
+        assert ("Ignition Cut Coolant Protection" in row) == (revision == "V33")
+        assert ("Launch Coolant Protection" in row) == (revision == launch == "V33")
+        if revision in live_data.PERCENT_CUT_REVISIONS:
+            assert row["Spark Fuel Publication"] == expected
+        else:
+            assert (0xD80C, 1) not in fake.entries and "Spark Fuel Publication" not in row

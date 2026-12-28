@@ -6,16 +6,19 @@ import patch_service
 from engines.patcher import patch_ms41
 from tests.conftest import ref
 
-# Preserve the historical V20 upgrade contract without adding a V21 migration.
-pytestmark = pytest.mark.usefixtures("launch_v20_catalog")
-
+# Replay the archived fixed-IPW upgrade contract.
+pytestmark = pytest.mark.usefixtures("v24_catalog")
 
 VARIANTS = (
-    ("MS41.0", "_ms410", "ignition_cut_v23_ms410"),
-    ("MS41.1", "_ms411", "ignition_cut_v23_ms411"),
-    ("MS41.2", "_ms412", "ignition_cut_v23_ms412"),
-    ("MS41.3", "", "ignition_cut_v23"),
+    ("MS41.0", "_ms410", "ignition_cut_v24_ms410"),
+    ("MS41.1", "_ms411", "ignition_cut_v24_ms411"),
+    ("MS41.2", "_ms412", "ignition_cut_v24_ms412"),
+    ("MS41.3", "", "ignition_cut_v24"),
 )
+
+
+def _current_launch(suffix):
+    return "launch_control_v21_ms411" if suffix == "_ms411" else "launch_control_v20" + suffix
 
 
 def _configured(image, patch, switch, ipw):
@@ -41,11 +44,11 @@ def _valid_checksums(image):
 @pytest.mark.parametrize("variant,suffix,ignition_id", VARIANTS)
 def test_current_launch_clean_install_and_dependency_contract(variant, suffix, ignition_id):
     patches = patch_ms41.load_patches()
-    old_id, new_id = "launch_control_v7" + suffix, "launch_control_v20" + suffix
+    old_id, new_id = "launch_control_v7" + suffix, _current_launch(suffix)
     old, new = patches[old_id], patches[new_id]
     assert old["deprecated"]
     assert patches["launch_control_v11" + suffix]["superseded_by"] == "launch_control_v12" + suffix
-    assert not new.get("deprecated") and new["version"] == "V20"
+    assert not new.get("deprecated") and new["version"] == ("V21" if suffix == "_ms411" else "V20")
     assert old_id in new["supersedes"]
     assert new["requires"] == [ignition_id]
     assert {name: new["cave"]["cals"][name] for name in old["cave"]["cals"]} == old["cave"]["cals"]
@@ -87,7 +90,7 @@ def test_current_launch_clean_install_and_dependency_contract(variant, suffix, i
 def test_configured_launch_upgrade_and_both_removals_preserve_tuning(
         variant, suffix, ignition_id, predecessor, switch, ipw):
     patches = patch_ms41.load_patches()
-    old_id, new_id = "launch_control_" + predecessor + suffix, "launch_control_v20" + suffix
+    old_id, new_id = "launch_control_" + predecessor + suffix, _current_launch(suffix)
     old, new = patches[old_id], patches[new_id]
     stock = ref(variant)
     historical, _ = patch_ms41.build(stock, old["requires"] + [old_id], allow_deprecated=True)
@@ -122,7 +125,7 @@ def test_configured_launch_upgrade_and_both_removals_preserve_tuning(
 @pytest.mark.parametrize("predecessor", ["v7", "v8", "v9", "v10", "v11"])
 def test_current_launch_rejects_corrupted_predecessor_cave(variant, suffix, ignition_id, predecessor):
     patches = patch_ms41.load_patches()
-    old_id, new_id = "launch_control_" + predecessor + suffix, "launch_control_v20" + suffix
+    old_id, new_id = "launch_control_" + predecessor + suffix, _current_launch(suffix)
     historical, _ = patch_ms41.build(ref(variant), patches[old_id]["requires"] + [old_id], allow_deprecated=True)
     source = bytearray(historical)
     source[patches[old_id]["cave"]["base"] + 20] ^= 1
@@ -136,7 +139,7 @@ def test_current_launch_rejects_corrupted_predecessor_cave(variant, suffix, igni
 @pytest.mark.parametrize("fuel_b,fuel_a", [(0xFF, 0xFF), (0, 0xFE), (2, 1)])
 def test_launch_fuel_hysteresis_survives_initial_install_remove_and_reinstall(
         variant, suffix, ignition_id, fuel_b, fuel_a):
-    patch_id = "launch_control_v20" + suffix
+    patch_id = _current_launch(suffix)
     patch = patch_ms41.load_patches()[patch_id]
     cals = patch["cave"]["cals"]
     source = bytearray(ref(variant))

@@ -48,11 +48,15 @@ def pytest_configure(config):
 @pytest.fixture(scope="session", autouse=True)
 def _configure_gui_tests(request):
     if any("qapp" in item.fixturenames or "QApplication" in vars(item.module)
+           or "gui" in vars(item.module)
            for item in request.session.items):
         # Apply the production policy before pytest-qt or a test creates QApplication.
         import gui
         from PyQt5.QtCore import QSettings
         gui.configure_high_dpi()
+        # Keep one QApplication alive across windows, including tests that
+        # otherwise create and destroy their own instance between cases.
+        request.getfixturevalue("qapp")
         settings_file = str(Path(os.environ["BIMMERSTEIN_DATA_DIR"]) / "preferences.ini")
 
         def settings():
@@ -77,6 +81,8 @@ def _dispose_gui_objects():
         return
     from PyQt5.QtCore import QEvent
     for widget in list(app.topLevelWidgets()):
+        if hasattr(widget, "_confirm_close_drafts"):
+            widget._confirm_close_drafts = lambda: True
         widget.close()
         widget.deleteLater()
     widgets.QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
@@ -100,18 +106,6 @@ SYNTHETIC_IDENTITIES = {
     "MS41.3clean": ("900000005", "WBAZZ0000TEST0005"),
     "MS41.2or3": ("900000006", "WBAZZ0000TEST0006"),
 }
-
-
-@pytest.fixture
-def launch_v20_catalog(monkeypatch):
-    """Recreate the previous catalog only for historical upgrade tests."""
-    from engines.patcher import patch_ms41
-    library = patch_ms41.load_patches()
-    library.pop("launch_control_v21_ms411")
-    old = library["launch_control_v20_ms411"]
-    old.pop("deprecated")
-    old.pop("superseded_by")
-    monkeypatch.setattr(patch_ms41, "load_patches", lambda: library)
 
 
 def _optional_data_root() -> Path | None:
@@ -252,3 +246,61 @@ def ref_partial(key):
             "set MS41_TEST_DATA_ROOT"
         )
     return path.read_bytes()
+
+
+def _restore_predecessors(monkeypatch, revisions):
+    from engines.patcher import patch_ms41
+    catalog = patch_ms41.load_patches()
+    for pid in list(catalog):
+        if pid.startswith(revisions):
+            old = catalog[catalog.pop(pid)["supersedes"][-1]]
+            old.pop("deprecated")
+            old.pop("superseded_by")
+    monkeypatch.setattr(patch_ms41, "load_patches", lambda: catalog)
+    return catalog
+
+
+@pytest.fixture
+def v32_catalog(monkeypatch):
+    return _restore_predecessors(monkeypatch, ("ignition_cut_v33", "launch_control_v30"))
+
+
+@pytest.fixture
+def v31_catalog(monkeypatch, v32_catalog):
+    return _restore_predecessors(monkeypatch, ("ignition_cut_v32", "launch_control_v29"))
+
+
+@pytest.fixture
+def v30_catalog(monkeypatch, v31_catalog):
+    return _restore_predecessors(monkeypatch, ("ignition_cut_v31", "launch_control_v28"))
+
+
+@pytest.fixture
+def v29_catalog(monkeypatch, v30_catalog):
+    return _restore_predecessors(monkeypatch, ("ignition_cut_v30", "launch_control_v27"))
+
+
+@pytest.fixture
+def v28_catalog(monkeypatch, v29_catalog):
+    return _restore_predecessors(monkeypatch, ("ignition_cut_v29", "launch_control_v26"))
+
+
+@pytest.fixture
+def v27_catalog(monkeypatch, v28_catalog):
+    return _restore_predecessors(monkeypatch, ("ignition_cut_v28", "launch_control_v25"))
+
+
+@pytest.fixture
+def v26_catalog(monkeypatch, v27_catalog):
+    return _restore_predecessors(monkeypatch, ("ignition_cut_v27", "launch_control_v24"))
+
+
+@pytest.fixture
+def v25_catalog(monkeypatch, v26_catalog):
+    return _restore_predecessors(monkeypatch, ("ignition_cut_v26", "launch_control_v23"))
+
+
+@pytest.fixture
+def v24_catalog(monkeypatch, v25_catalog):
+    """Reproduce archived fixed-IPW upgrades without exposing retired software to users."""
+    return _restore_predecessors(monkeypatch, ("ignition_cut_v25", "launch_control_v22"))

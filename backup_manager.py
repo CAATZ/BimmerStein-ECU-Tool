@@ -138,6 +138,7 @@ class BackupEntry:
     folder:          str = ""    # relative parent directory; empty means backups/ itself
     checksum_context: str = ""   # MS43 monitor bytes, bound to this entry's immutable SHA-256
     read_checksum_summary: str = ""  # Calibration checks observed for this MS43 capture.
+    boot_patch_removals: str = ""  # Patch removals skipped if the ECU boot region is preserved.
 
     @property
     def checksum_label(self) -> str:
@@ -324,7 +325,8 @@ class BackupManager:
     def add_data(self, data, filename: str, notes: str = "",
                  source: str = "imported", ecu_id: str = "",
                  vin: str = "", variant: str = "", folder: str = "", *,
-                 checksum_context=None, storage_software="", read_checksum_summary="") -> BackupEntry:
+                 checksum_context=None, storage_software="", read_checksum_summary="",
+                 boot_patch_removals="") -> BackupEntry:
         """Archive bytes under a unique name in a real catalogue folder."""
         folder = folder if folder in self._folders else self.normalize_folder(folder)
         os.makedirs(self.folder_path(folder), exist_ok=True)
@@ -333,6 +335,7 @@ class BackupManager:
         entry = self._describe(data, base, notes, source, ecu_id, vin, variant, folder,
                                checksum_context=checksum_context, storage_software=storage_software)
         entry.read_checksum_summary = read_checksum_summary
+        entry.boot_patch_removals = boot_patch_removals
         # Persist provenance before publishing an image that may outlive its index save.
         pending_dir = os.path.join(BACKUP_DIR, ".pending")
         os.makedirs(pending_dir, exist_ok=True)
@@ -443,8 +446,13 @@ class BackupManager:
     @_catalog_update
     def update_notes_exact(self, filename: str, sha256: str, notes: str):
         entry = self.exact_entry(filename, sha256)
+        original = entry.notes
         entry.notes = str(notes)
-        self._save()
+        try:
+            self._save()
+        except Exception:
+            entry.notes = original
+            raise
         return entry
 
     @_catalog_update

@@ -4,16 +4,19 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from PyQt5.QtCore import QPoint, Qt
-from PyQt5.QtGui import QFont
+from PyQt5.QtCore import QPoint, Qt, QTimer
+from PyQt5.QtGui import QFont, QPalette
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication, QDialog, QFileDialog, QInputDialog, QLabel, QMessageBox, QPushButton
+from PyQt5.QtWidgets import (
+    QApplication, QDialog, QFileDialog, QFrame, QInputDialog, QLabel, QMessageBox,
+    QPushButton, QScrollArea,
+)
 
 import ms42_ms43_image as images
 import gui_language
 from external_patch_library import ExternalPatchLibrary
 from gui_xdf_patches import FieldDialog
-from tests.test_ms42_ms43_desktop import connect, window, worker_runner  # noqa: F401
+from tests.test_ms42_ms43_desktop import connect, window as window, worker_runner as worker_runner
 from tests.test_ms42_ms43_image import synthetic_image
 
 
@@ -186,7 +189,8 @@ def test_desktop_external_patch_roundtrip_from_bins(window, tmp_path, monkeypatc
         editor = next(iter(dialog.editors.values()))
         assert editor.text() in ("66", "66.0")
         editor.setText("56")
-        return QDialog.Accepted
+        dialog.accept()
+        return dialog.result()
 
     monkeypatch.setattr(FieldDialog, "exec_", configure)
     panel.settings.click()
@@ -316,6 +320,29 @@ def test_read_patch_base_uses_connected_family_and_archived_bytes(window, worker
     assert window._patch_base == Path(window._patch_base_source).read_bytes() == source
 
 
+def test_delayed_family_read_keeps_new_xdf_selection_and_archives_read(window, tmp_path, monkeypatch):
+    from tests.test_ms42_ms43_xdf_patches import fixture
+
+    ecu = connect(window, "MS42")
+    source = images.correct_checksums(synthetic_image("MS42"), "MS42")[0]
+    panel = window._external_patches
+    panel.library = ExternalPatchLibrary(tmp_path / "library")
+    panel.library.import_file(fixture(tmp_path, [
+        ("Cluster defaults", [(0x48111, source[0x48111:0x48112], b"\x08")])]))
+    window._set_patch_base(source, "source.bin")
+    ecu.read_full = lambda **kwargs: source
+    window.tabs.setCurrentIndex(window._patch_tab_index)
+    pending = {}
+    monkeypatch.setattr(window, "_offer_additional_read_copy", lambda *_: None)
+    monkeypatch.setattr(window, "_run_task", lambda task, on_success: pending.update(task=task, done=on_success))
+    window._on_patches_read_ecu()
+    panel.checkboxes["0x1"].click()
+    pending["done"](pending["task"](lambda *a: None, lambda *a: None))
+    assert panel.actions["0x1"] == "install" and window._patch_base_source == "source.bin"
+    assert Path(window._backup_mgr.entries[0].path).read_bytes() == source
+    assert "edits were kept" in window.patches_log.toPlainText()
+
+
 def test_patch_configuration_keeps_other_and_independent_drafts(window, tmp_path, monkeypatch):
     from xml.etree import ElementTree as ET
     from ms42_ms43_xdf_patches import configuration
@@ -345,7 +372,8 @@ def test_patch_configuration_keeps_other_and_independent_drafts(window, tmp_path
         if len(seen) == 1:
             assert seen[-1] == {ids["Flag 0"], ids["Flag 1"]}
             dialog.editors[flag_id].click()
-            return QDialog.Accepted
+            dialog.accept()
+            return dialog.result()
         assert seen[-1] == set(ids.values())
         assert dialog.editors[independent_id].text() == "42"
         dialog.editors[independent_id].setText("99")
@@ -423,6 +451,7 @@ def test_catalog_actions_align_and_details_preserve_layout(window, tmp_path, poi
     QApplication.processEvents()
     assert panel.header.isVisible()
     assert all(row.isVisible() for row in panel.row_widgets.values())
+
     assert panel.checkboxes["0x1"].font().pointSize() == point_size
     for buttons in (panel.configure_buttons, panel.remove_buttons, panel.detail_buttons):
         geometry = [(button.mapTo(panel, QPoint()).x(), button.width(), button.height())
@@ -451,3 +480,349 @@ def test_catalog_actions_align_and_details_preserve_layout(window, tmp_path, poi
     QApplication.processEvents()
     assert panel.header.isVisible()
     assert all(row.isVisible() for row in panel.row_widgets.values())
+
+
+def _mixed_xdf_fields():
+    """Cover imported shapes without depending on a private catalog or image."""
+    return [
+        dict(id="threshold", title="Activation threshold", category="Activation and limits",
+             kind="scalar", rows=1, columns=1, values=[[65.25]], decimals=2,
+             units="RPM", minimum=0, maximum=1000,
+             description="Settings apply when the configured activation threshold is reached."),
+        dict(id="array", title="Two-point correction", category="Curves and maps",
+             kind="scalar", rows=1, columns=2, values=[[1.25, 2.5]], decimals=2),
+        dict(id="enabled", title="Enable feature", category="Activation and limits",
+             kind="flag", rows=1, columns=1, values=[[False]]),
+        dict(id="locked", title="Source information", category="Source information and unsupported definitions",
+             kind="scalar", rows=1, columns=1, values=[[42]], read_only=True,
+             reason="Information only"),
+        dict(id="map", title="Correction by engine speed and load", category="Curves and maps",
+             kind="table", rows=2, columns=3, values=[[1.125, 2.25, 3.5], [4, 5, 6]],
+             decimals=3, units="ms", read_only_rows=[1],
+             axes={"x": dict(title="Engine speed", units="RPM", values=[1000, 2000, 3000],
+                             decimals=0, read_only=False),
+                   "y": dict(title="Load", units="%", values=[25, 75], read_only=True)}),
+        dict(id="unsupported", title="Unrecognized storage definition",
+             category="Source information and unsupported definitions", kind="table",
+             rows=0, columns=0, values=[], axes={}, read_only=True,
+             reason="Unsupported XDF storage layout", description="Publisher-provided description."),
+        dict(id="switches", title="Individual channel switches", category="Curves and maps",
+             kind="flag", rows=1, columns=3, values=[[False, True, False]]),
+        dict(id="large", title="Extended correction map", category="Extended maps",
+             kind="table", rows=12, columns=8, values=[[row + col / 10 for col in range(8)]
+                                                       for row in range(12)], decimals=1),
+    ]
+
+
+@pytest.mark.parametrize("points,language,width,height", [(9, "en", 720, 680),
+                                                          (14, "en", 760, 720),
+                                                          (14, "fr-FR", 352, 500)])
+def test_imported_settings_grouped_layout_all_shapes(window, tmp_path, points, language, width, height):
+    previous = gui_language.language()
+    try:
+        gui_language.apply_language(language)
+        font = QFont("Segoe UI", points)
+        QApplication.setFont(font)
+        window.setFont(font)
+        fields = _mixed_xdf_fields()
+        if language == "fr-FR":
+            for field in fields:
+                field["category"] = "Paramètres de " + field["category"] + " et de configuration avancée"
+            fields[0]["title"] = "Seuil d’activation du fonctionnement de la correction"
+        dialog = FieldDialog(fields, {}, window)
+        dialog.resize(width, height)
+        dialog.show()
+        QApplication.processEvents()
+        QApplication.processEvents()
+        assert dialog.grab().save(str(tmp_path / f"imported-{language}-{points}-initial.png"))
+        scroll = dialog.findChild(QScrollArea)
+        body = scroll.widget()
+        apply = dialog.findChild(QPushButton, "xdf_apply")
+        cancel = dialog.findChild(QPushButton, "xdf_cancel")
+        sections = sorted((frame for frame in dialog.findChildren(QFrame)
+                           if frame.objectName().startswith("xdf_section_")),
+                          key=lambda frame: frame.mapTo(body, QPoint()).y())
+        headings = [section.findChild(QLabel, f"xdf_group_{index}")
+                    for index, section in enumerate(sections)]
+        assert [label.text() for label in headings] == list(dict.fromkeys(field["category"] for field in fields))
+        assert not scroll.horizontalScrollBar().isVisible()
+        assert dialog.width() <= width
+        assert apply.size() == cancel.size()
+        assert apply.height() >= apply.sizeHint().height()
+        assert dialog.rect().contains(apply.mapTo(dialog, apply.rect().bottomRight()))
+        if width < 400:
+            assert apply.mapTo(dialog, QPoint()).y() != cancel.mapTo(dialog, QPoint()).y()
+            assert apply.width() == dialog.contentsRect().width() - dialog.layout().contentsMargins().left() - dialog.layout().contentsMargins().right()
+        for before, after in zip(sections, sections[1:]):
+            assert after.mapTo(body, QPoint()).y() - before.mapTo(body, QPoint(0, before.height())).y() == 12
+        for section, heading in zip(sections, headings):
+            assert heading.wordWrap() and heading.font().weight() >= QFont.DemiBold
+            assert heading.height() >= heading.heightForWidth(heading.width())
+            assert section.grab().toImage().pixelColor(0, section.grab().height() // 2).name() == "#444444"
+        if width < 400:
+            assert any(heading.height() > heading.fontMetrics().lineSpacing() for heading in headings)
+        assert "unsupported" not in dialog.editors and "unsupported" not in dialog.grids
+        assert gui_language.operator_message("Unsupported XDF storage layout") in dialog.help_labels["unsupported"].text()
+        for key, grid in dialog.grids.items():
+            section = grid.parentWidget()
+            while not section.objectName().startswith("xdf_section_"):
+                section = section.parentWidget()
+            margins = section.layout().contentsMargins()
+            assert grid.mapTo(section, QPoint()).x() == section.contentsRect().left() + margins.left()
+            assert grid.mapTo(section, QPoint(grid.width(), 0)).x() == section.contentsRect().right() + 1 - margins.right()
+            assert grid.font().pointSize() == points
+            if key in ("array", "switches"):
+                content_height = (grid.horizontalHeader().height() + sum(grid.rowHeight(row) for row in range(grid.rowCount()))
+                                  + 2 * grid.frameWidth() + grid.horizontalScrollBar().sizeHint().height())
+                assert grid.height() <= content_height + 4
+        number = dialog.editors["threshold"]
+        hint = dialog.help_labels["threshold"]
+        assert hint.mapTo(body, QPoint()).y() - number.mapTo(body, QPoint(0, number.height())).y() == 4
+        number.setFocus()
+        QTest.keyClick(number, Qt.Key_Tab)
+        assert QApplication.focusWidget() is dialog.editors["enabled"]
+        QTest.keyClick(dialog.editors["enabled"], Qt.Key_Tab)
+        assert QApplication.focusWidget() is dialog.grids["array"]
+        scroll.verticalScrollBar().setValue(0)
+        QApplication.processEvents()
+        assert dialog.grab().save(str(tmp_path / f"imported-{language}-{points}-top.png"))
+        for key in ("map", "unsupported", "large"):
+            scroll.ensureWidgetVisible(dialog.grids.get(key) or dialog.help_labels[key])
+            QApplication.processEvents()
+            assert dialog.grab().save(str(tmp_path / f"imported-{language}-{points}-{key}.png"))
+        if width < 400:
+            widgets = sections + headings + list(dialog.labels.values()) + list(dialog.editors.values()) + list(dialog.grids.values())
+
+            def geometry():
+                return [(widget.mapTo(body, QPoint()).x(), widget.mapTo(body, QPoint()).y(),
+                         widget.width(), widget.height()) for widget in widgets]
+
+            original = geometry()
+            narrow_height = body.height()
+            dialog.resize(760, height)
+            QApplication.processEvents()
+            QApplication.processEvents()
+            assert body.height() < narrow_height
+            assert apply.mapTo(dialog, QPoint()).y() == cancel.mapTo(dialog, QPoint()).y()
+            dialog.resize(width, height)
+            QApplication.processEvents()
+            QApplication.processEvents()
+            assert geometry() == original
+            assert apply.size() == cancel.size()
+            assert apply.mapTo(dialog, QPoint()).y() != cancel.mapTo(dialog, QPoint()).y()
+            assert not dialog.edits and not scroll.horizontalScrollBar().isVisible()
+            scroll.verticalScrollBar().setValue(0)
+            assert dialog.grab().save(str(tmp_path / "imported-french-narrow-restored.png"))
+        if points == 9:
+            scroll.ensureWidgetVisible(number)
+            cancel.setFocus()
+            QApplication.processEvents()
+            normal = number.grab().toImage().pixelColor(0, number.height() // 2)
+            assert normal.name() == "#777777"
+            number.setFocus()
+            QApplication.processEvents()
+            assert number.grab().toImage().pixelColor(0, number.height() // 2).name() == number.palette().color(QPalette.Highlight).lighter(150).name()
+            locked = dialog.editors["locked"]
+            assert locked.grab().toImage().pixelColor(0, locked.height() // 2).name() == "#555555"
+            assert number.text() == "65.25" and not dialog.edits
+    finally:
+        gui_language.apply_language(previous)
+
+
+def test_imported_grid_axis_units_and_read_only_cells_are_distinguishable(window):
+    dialog = FieldDialog(_mixed_xdf_fields(), {}, window)
+    grid = dialog.grids["map"]
+    x_header = grid.verticalHeaderItem(0)
+    y_header = grid.horizontalHeaderItem(0)
+    assert all(text in x_header.text() + x_header.toolTip() for text in ("Engine speed", "RPM"))
+    assert all(text in y_header.text() + y_header.toolTip() for text in ("Load", "%"))
+    editable = grid.item(1, 1)
+    for row, col in ((1, 0), (2, 1)):
+        locked = grid.item(row, col)
+        assert not locked.flags() & Qt.ItemIsEditable
+        assert locked.toolTip()
+        assert locked.foreground() != editable.foreground() or locked.background() != editable.background()
+    assert grid.item(0, 2).flags() & Qt.ItemIsEditable
+    grid.item(0, 2).setText("2123.456789")
+    grid.item(1, 1).setText("2.123456789")
+    assert dialog.edits == {("map", "x", 0, 1): "2123.456789", ("map", "z", 0, 0): "2.123456789"}
+
+
+@pytest.mark.parametrize("target", ["threshold", "map"])
+@pytest.mark.parametrize("finish", ["correct", "cancel"])
+def test_imported_settings_validation_keeps_open_draft_and_targets_cell(window, tmp_path, target, finish):
+    from gui_xdf_patches import FieldValidationError
+
+    key = (target, "x", 0, 1) if target == "map" else (target, "z", 0, 0)
+    untouched = ("elsewhere", "z", 0, 0)
+    saved = {untouched: "17"}
+    calls, callback_errors = [], []
+
+    def validate(edits):
+        calls.append(dict(edits))
+        if edits.get(key) == "invalid":
+            raise FieldValidationError("XDF value must be a finite number", key)
+
+    dialog = FieldDialog(_mixed_xdf_fields(), saved, window, validate=validate)
+    dialog.resize(420, 380)
+
+    def interact():
+        try:
+            editor = dialog.editors.get(target) or dialog.grids[target]
+            if target == "map":
+                editor.item(0, 2).setText("invalid")
+            else:
+                editor.setText("invalid")
+            dialog.editors["enabled"].click()
+            scroll = dialog.findChild(QScrollArea)
+            scroll.verticalScrollBar().setValue(scroll.verticalScrollBar().maximum())
+            dialog.findChild(QPushButton, "xdf_apply").click()
+            QApplication.processEvents()
+            QApplication.processEvents()
+            assert dialog.isVisible() and QApplication.activeModalWidget() is dialog
+            assert dialog.edits[key] == "invalid" and dialog.edits[untouched] == "17"
+            assert dialog.edits[("enabled", "z", 0, 0)] is True
+            assert saved == {untouched: "17"}
+            assert dialog.error_labels[target].isVisible()
+            assert "finite number" in dialog.error_labels[target].text()
+            focused = QApplication.focusWidget()
+            assert focused is editor or editor.isAncestorOf(focused)
+            if target == "map":
+                assert (editor.currentRow(), editor.currentColumn()) == (0, 2)
+                center = editor.visualItemRect(editor.currentItem()).center()
+                assert editor.viewport().rect().contains(center)
+                assert scroll.viewport().rect().contains(editor.viewport().mapTo(scroll.viewport(), center))
+            else:
+                assert scroll.viewport().rect().contains(editor.mapTo(scroll.viewport(), editor.rect().center()))
+            assert dialog.grab().save(str(tmp_path / f"imported-error-{target}-{finish}.png"))
+            if finish == "cancel":
+                dialog.findChild(QPushButton, "xdf_cancel").click()
+            else:
+                if target == "map":
+                    editor.item(0, 2).setText("2123.456789")
+                else:
+                    editor.setText("66.123456789")
+                dialog.findChild(QPushButton, "xdf_apply").click()
+                assert dialog.result() == QDialog.Accepted and not dialog.isVisible()
+        except BaseException as error:
+            callback_errors.append(error)
+            dialog.reject()
+
+    QTimer.singleShot(0, interact)
+    result = dialog.exec_()
+    if callback_errors:
+        raise callback_errors[0]
+    assert result == (QDialog.Accepted if finish == "correct" else QDialog.Rejected)
+    assert len(calls) == (2 if finish == "correct" else 1)
+    assert saved == {untouched: "17"}
+
+
+@pytest.mark.parametrize("finish", ["correct", "cancel"])
+def test_imported_panel_validation_preserves_pending_settings(window, tmp_path, finish):
+    from xml.etree import ElementTree as ET
+    from ms42_ms43_xdf_patches import configuration
+    from tests.test_ms42_ms43_xdf_patches import fixture
+
+    source = images.correct_checksums(synthetic_image("MS42"), "MS42")[0]
+    address = 0x48111
+    path = fixture(tmp_path, [("Cluster defaults", [(address, source[address:address+1], b"\x08")])], fields=True)
+    tree = ET.parse(path)
+    scalar = ET.SubElement(tree.getroot(), "XDFCONSTANT")
+    ET.SubElement(scalar, "title").text = "Independent threshold"
+    ET.SubElement(scalar, "EMBEDDEDDATA", mmedaddress="0x48150", mmedelementsizebits="8")
+    tree.write(path)
+    panel = window._external_patches
+    panel.library = ExternalPatchLibrary(tmp_path / "library")
+    panel.library.import_file(path)
+    window._set_patch_base(source, "source.bin")
+    ids = {field["title"]: field["id"] for field in configuration(panel.catalog, source)}
+    key = (ids["Independent threshold"], "z", 0, 0)
+    pending = {(ids["Flag 0"], "z", 0, 0): True}
+    panel.drafts = dict(pending)
+    callback_errors = []
+
+    def interact():
+        dialog = QApplication.activeModalWidget()
+        try:
+            assert isinstance(dialog, FieldDialog)
+            editor = dialog.editors[key[0]]
+            editor.setText("invalid")
+            dialog.findChild(QPushButton, "xdf_apply").click()
+            QApplication.processEvents()
+            assert dialog.isVisible() and QApplication.activeModalWidget() is dialog
+            assert "finite number" in dialog.error_labels[key[0]].text()
+            assert QApplication.focusWidget() is editor
+            assert panel.drafts == pending and dialog.edits[key] == "invalid"
+            assert dialog.grab().save(str(tmp_path / f"imported-panel-error-{finish}.png"))
+            if finish == "cancel":
+                dialog.findChild(QPushButton, "xdf_cancel").click()
+            else:
+                editor.setText("23")
+                dialog.findChild(QPushButton, "xdf_apply").click()
+                assert dialog.result() == QDialog.Accepted
+        except BaseException as error:
+            callback_errors.append(error)
+            if dialog is not None:
+                dialog.reject()
+
+    QTimer.singleShot(0, interact)
+    panel.configure()
+    if callback_errors:
+        raise callback_errors[0]
+    assert panel.drafts == (pending | {key: "23"} if finish == "correct" else pending)
+    assert not any(panel.actions.values())
+
+
+def test_imported_grid_read_only_hint_matches_data_cells(window):
+    field = dict(id="editable", title="Editable map", kind="table", rows=2, columns=2,
+                 values=[[1, 2], [3, 4]],
+                 axes={"x": dict(values=[10, 20], read_only=False),
+                       "y": dict(values=[30, 40], read_only=False)})
+    mixed = dict(id="mixed", title="Reserved row", kind="table", rows=2, columns=2,
+                 values=[[1, 2], [3, 4]], read_only_rows=[1])
+    dialog = FieldDialog([field, mixed], {}, window)
+    cue = gui_language.tr("Shaded cells are read-only.")
+    assert cue not in dialog.help_labels["editable"].text()
+    assert cue in dialog.help_labels["mixed"].text()
+    grid = dialog.grids["editable"]
+    assert grid.item(0, 0).data(Qt.UserRole) is None
+    assert grid.item(0, 0).flags() == Qt.NoItemFlags
+    for row in range(grid.rowCount()):
+        for column in range(grid.columnCount()):
+            item = grid.item(row, column)
+            if item.data(Qt.UserRole) is not None:
+                assert item.flags() & Qt.ItemIsEditable
+                assert not item.flags() & Qt.ItemIsUserCheckable
+
+
+@pytest.mark.parametrize("row,column", [(0, 0), (11, 7)])
+def test_imported_large_grid_error_reveals_cell_in_outer_viewport(window, tmp_path, row, column):
+    from gui_xdf_patches import FieldValidationError
+
+    font = QFont("Segoe UI", 14)
+    QApplication.setFont(font)
+    window.setFont(font)
+    key = ("large", "z", row, column)
+
+    def validate(edits):
+        if edits.get(key) == "invalid":
+            raise FieldValidationError("XDF value must be a finite number", key)
+
+    dialog = FieldDialog(_mixed_xdf_fields(), {}, window, validate=validate)
+    dialog.resize(352, 320)
+    dialog.show()
+    QApplication.processEvents()
+    grid = dialog.grids["large"]
+    grid.item(row, column).setText("invalid")
+    dialog.scroll.verticalScrollBar().setValue(0)
+    dialog.findChild(QPushButton, "xdf_apply").click()
+    QApplication.processEvents()
+    QApplication.processEvents()
+    assert dialog.grab().save(str(tmp_path / f"imported-large-error-{row}-{column}.png"))
+    assert dialog.isVisible() and QApplication.focusWidget() is grid
+    assert grid.currentItem() is grid.item(row, column)
+    center = grid.visualItemRect(grid.currentItem()).center()
+    assert grid.viewport().rect().contains(center)
+    assert dialog.scroll.viewport().rect().contains(grid.viewport().mapTo(dialog.scroll.viewport(), center))
+    assert dialog.edits[key] == "invalid"
+    dialog.reject()

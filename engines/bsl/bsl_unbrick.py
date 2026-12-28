@@ -1013,11 +1013,58 @@ def _read_mapped_span(bsl, lo, hi, *, hole=None, alias=0, progress=None):
     return bytes(out)
 
 
+_BACKUP_TAG = b"MS41-BSL-region-v1/"
+_BACKUP_OFFSET = BSL_HOLE[0] ^ 0x4000  # unmapped in every geometry, never programmed
+_PROGRAM_HEADER = slice(0x6000, 0x602C)
+_PROGRAM_SIG = slice(SS1V2_PROG_SIG_ADDR, SS1V2_PROG_SIG_ADDR + len(SS1V2_PROG_SIG))
+
+
+def _backup_tag(chip, half, region):
+    bank = half if chip == "29f400" else "single"
+    return _BACKUP_TAG + f"{chip}/{bank}/{region}".encode("ascii") + b"\0"
+
+
+def region_reference(ref, chip, half, region):
+    """Restore the original program identification for validation only, never as write data."""
+    if len(ref) != MS41ECU.FULL_ROM_SIZE:
+        return None
+    if not ref.startswith(_BACKUP_TAG, _BACKUP_OFFSET):
+        # Old containers have only FF outside their region. Only the tune and
+        # header-bearing regions carry independent compatibility evidence.
+        spec = _flash_profile(chip, half)[1].get(region)
+        if not spec or region not in ("tune", "program-low", "low"):
+            return None
+        lo, hi = spec["span"]
+        cpu = _swap_block_order(ref)
+        if (cpu[:lo] + cpu[hi:]).strip(b"\xFF"):
+            return None
+        if region == "tune":
+            return MS41ECU.tune_from_full(ref) if MS41ECU.read_calibration_compatibility_id(ref) else None
+        return ref if MS41ECU.read_program_compatibility_id(ref) else None
+    tag = _backup_tag(chip, half, region)
+    if region == "all" or not ref.startswith(tag, _BACKUP_OFFSET):
+        raise ValueError("This BSL backup covers a different chip, bank or region. "
+                         "Select the original geometry and region.")
+    start = _BACKUP_OFFSET + len(tag)
+    probe = bytearray(ref)
+    for field, contained in ((_PROGRAM_HEADER, region in ("program-low", "low")),
+                             (_PROGRAM_SIG, region == "program-high")):
+        end = start + field.stop - field.start
+        if not contained:
+            probe[field] = ref[start:end]
+        start = end
+    return bytes(probe)
+
+
 def _save_region_backup(args, region, plan, physical_data):
-    """Save a unique, directly reusable full file-order container for this region backup."""
+    """Keep the 256 KiB file-order container and tag its scope in the unmapped hole."""
     physical = bytearray(b"\xff" * 0x40000)
     physical[plan["lo"]:plan["hi"]] = physical_data
-    file_order = _swap_block_order(physical)
+    file_order = bytearray(_swap_block_order(physical))
+    tag = _backup_tag(args.chip, getattr(args, "half", "upper"), region)
+    # Snapshot these once before the first erase, including for multi-region writes.
+    tag += getattr(args, "_backup_markers", file_order[_PROGRAM_HEADER] + file_order[_PROGRAM_SIG])
+    file_order[_BACKUP_OFFSET:_BACKUP_OFFSET + len(tag)] = tag
     directory = getattr(args, "backup_dir", None) or os.path.join("backups", "bsl")
     os.makedirs(directory, exist_ok=True)
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
@@ -1245,36 +1292,21 @@ def _print_plan(args, region, p, ref, amd=False):
         _emit( "  REQUIRES      : 12V on the 28F200 VPP pin (else erase/program no-op; SR.3 flags it)")
 
 
-def _live_program_variant(bsl):
-    """Read exact live program markers, including the BSL-shadowed ECU ID via its alias."""
+def _live_program_markers(bsl):
+    """Read the signature and all three compatibility IDs together with the ECU ID."""
     sig_cpu = SS1V2_PROG_SIG_ADDR ^ 0x4000
     sig = bytes(bsl.mon_read(sig_cpu, len(SS1V2_PROG_SIG)))
-    ecu_id = bytes(bsl.mon_read(BSL_ALIAS + (0x6025 ^ 0x4000), 7))
-    if len(sig) != len(SS1V2_PROG_SIG) or len(ecu_id) != 7:
-        raise BSLError(
-            f"short live program-marker read (sig {len(sig)}/{len(SS1V2_PROG_SIG)}, "
-            f"ECU ID {len(ecu_id)}/7)")
+    size = _PROGRAM_HEADER.stop - _PROGRAM_HEADER.start
+    header = bytes(bsl.mon_read(BSL_ALIAS + (_PROGRAM_HEADER.start ^ 0x4000), size))
+    if len(sig) != len(SS1V2_PROG_SIG) or len(header) != size:
+        raise BSLError("short live program-marker read")
     probe = bytearray(b"\xff" * MS41ECU.FULL_ROM_SIZE)
-    probe[SS1V2_PROG_SIG_ADDR:SS1V2_PROG_SIG_ADDR + len(sig)] = sig
-    probe[0x6025:0x602C] = ecu_id
-    blank = all(byte == 0xFF for byte in sig + ecu_id)
-    return MS41ECU.detect_program_variant(bytes(probe)), blank
+    probe[_PROGRAM_HEADER] = header
+    probe[_PROGRAM_SIG] = sig
+    return probe
 
 
-def _live_compatibility_ids(bsl):
-    """Read the live canonical compatibility IDs without a full BSL dump."""
-    program = bytes(bsl.mon_read(BSL_ALIAS + 0x2007, 4))
-    calibration = bytes(bsl.mon_read(0x1000C, 4))
-    if len(program) != 4 or len(calibration) != 4:
-        raise BSLError(
-            "short live Firmware Compatibility ID read "
-            f"(program {len(program)}/4, calibration {len(calibration)}/4)")
-    program_id = program.decode("ascii") if program.isdigit() else None
-    calibration_id = calibration.decode("ascii") if calibration.isdigit() else None
-    return program_id, calibration_id
-
-
-def _variant_guard(bsl, args, ref, regions):
+def _variant_guard(bsl, args, ref, regions, region_backup=False):
     """Fail-closed program/cal compatibility gate for partial and whole-chip writes."""
     ref_cal = MS41ECU.detect_variant(ref)
     ref_program = (MS41ECU.detect_program_variant(ref)
@@ -1283,7 +1315,7 @@ def _variant_guard(bsl, args, ref, regions):
     ref_program_compat = (MS41ECU.read_program_compatibility_id(ref)
                           if len(ref) == MS41ECU.FULL_ROM_SIZE else None)
     ref_cal_compat = MS41ECU.read_calibration_compatibility_id(ref)
-    if len(ref) == MS41ECU.FULL_ROM_SIZE:
+    if len(ref) == MS41ECU.FULL_ROM_SIZE and (not region_backup or "tune" in regions):
         hybrid = MS41ECU.check_hybrid(ref)
         if hybrid:
             _emit(f"  ** HYBRID ROM  : {hybrid}")
@@ -1297,8 +1329,12 @@ def _variant_guard(bsl, args, ref, regions):
             raise BSLError(
                 f"short live calibration read: {len(live_cal_bytes)}/{MS41ECU.TUNE_SIZE} bytes")
         live_cal = MS41ECU.detect_variant(live_cal_bytes)
-        live_program, live_program_blank = _live_program_variant(bsl)
-        live_program_compat, live_cal_compat = _live_compatibility_ids(bsl)
+        live = _live_program_markers(bsl)
+        args._backup_markers = bytes(live[_PROGRAM_HEADER] + live[_PROGRAM_SIG])
+        live_program = MS41ECU.detect_program_variant(live)
+        live_program_blank = all(byte == 0xFF for byte in args._backup_markers)
+        live_program_compat = MS41ECU.read_program_compatibility_id(live)
+        live_cal_compat = MS41ECU.read_calibration_compatibility_id(live_cal_bytes)
     except Exception as error:
         _emit(f"RESULT: variant preflight could not read exact live evidence ({error}) — refusing.")
         return 0 if args.force else 1
@@ -1322,14 +1358,21 @@ def _variant_guard(bsl, args, ref, regions):
     writes_program_signature = "program-high" in regions
     writes_cal = "tune" in regions
 
-    if writes_program and not writes_program_signature:
-        # Low/program-mid writes do not replace the high-region SS1v2 signature. Their reference
-        # must belong to the program already present; otherwise they create a mixed program image.
-        if not ref_program or not live_program or ref_program != live_program:
-            _emit("RESULT: low/program-only reference does not match the live program variant — refusing.")
-            return 0 if args.force else 1
-
-    target_program = ref_program if writes_program_signature else live_program
+    replaces_header = "program-low" in regions or "low" in regions
+    if writes_program and not writes_program_signature and live_program and ref_program != live_program:
+        _emit("RESULT: reference does not match the retained live program variant — refusing.")
+        return 0 if args.force else 1
+    if writes_program and not replaces_header and ref_program_compat != live_program_compat:
+        _emit("RESULT: reference does not match the retained program compatibility ID — refusing.")
+        return 0 if args.force else 1
+    if replaces_header:
+        live[_PROGRAM_HEADER] = ref[_PROGRAM_HEADER]
+    if writes_program_signature:
+        live[_PROGRAM_SIG] = ref[_PROGRAM_SIG]
+    target_program = MS41ECU.detect_program_variant(live)
+    if writes_program and (not ref_program or ref_program != target_program):
+        _emit("RESULT: reference does not match the resulting program variant — refusing.")
+        return 0 if args.force else 1
     target_cal = ref_cal if writes_cal else live_cal
     if not target_program or not target_cal:
         _emit("RESULT: target program/cal variant could not be proven — refusing.")
@@ -1338,7 +1381,7 @@ def _variant_guard(bsl, args, ref, regions):
         _emit(f"RESULT: operation would leave a hybrid ({target_program} program / {target_cal} cal) — refusing.")
         return 0 if args.force else 1
     target_program_compat = (
-        ref_program_compat if writes_program else live_program_compat)
+        ref_program_compat if replaces_header else live_program_compat)
     target_cal_compat = ref_cal_compat if writes_cal else live_cal_compat
     if not target_program_compat or not target_cal_compat:
         _emit("RESULT: target Firmware Compatibility ID could not be proven — refusing.")
@@ -1360,32 +1403,38 @@ def _checksum_guard(args, ref, regions):
         _emit(f"  checksums     : ref is {len(ref)} B (not a full ROM or 24KB partial) — SKIPPED.")
         return ref, False
 
+    # A program CRC spans three blocks. The donor's CRC only describes the
+    # resulting program for a whole-image write. Boot and tune are independent.
+    whole = len(regions) > 1
+    if not whole and regions[0] in ("program-low", "low") and not cks.program_check_disabled(ref):
+        try:
+            cks._program_endpoints(ref)
+        except ValueError as error:
+            _emit(f"  program checksum unavailable: {error}")
+            return ref, True
+    if not whole and regions[0] not in ("boot", "tune", "low"):
+        return ref, False
     if args.fix_checksums:
-        fixed, notes = cks.correct_checksums(bytearray(ref))
+        fixed, notes = cks.correct_checksums(bytearray(ref), correct_program=whole)
         ref = bytes(fixed)
         for n in notes:
             _emit(f"  fix-checksums : {n}")
 
-    ok, details = cks.verify_checksum(bytearray(ref))
-    for d in details:
-        _emit(f"  checksum      : {d}")
-    if ok:
-        return ref, False
-
     st = cks.checksum_status(ref)
     involves_cal = "tune" in regions
-    # "low" (the 64 KB SA7 sector; its low 32 KB holds boot + program-low + bootloader) writes the
-    # boot + program-low data, so it affects both the boot and program checksums — treat it as program-involving.
-    involves_prog = bool({"boot", "program-low", "program-mid", "program-high", "low"} & set(regions))
     involves_boot = bool({"boot", "low"} & set(regions))
+    for name, applies in (("boot", involves_boot), ("program", whole), ("cal", involves_cal)):
+        if applies:
+            status = {True: "OK", False: "MISMATCH", None: "UNAVAILABLE"}[st[name]]
+            _emit(f"  checksum      : {name} {status}")
     hard = False
-    if involves_cal and st["cal"] is False:
+    if involves_cal and st["cal"] is not True:
         if st["cal_disabled"]:
             _emit("  note          : cal checksum is bad but the cal CRC check is DISABLED — allowing.")
         else:
             _emit("  ** CAL CHECKSUM invalid and the cal CRC check is ENABLED — the ECU would reject it.")
             hard = True
-    if involves_prog and st["program"] is False:
+    if whole and st["program"] is not True:
         if st["prog_disabled"]:
             _emit("  note          : program checksum is bad but program verification is DISABLED "
                   "(0x605C) — allowing (this is normal on MS41.3).")
@@ -1398,6 +1447,50 @@ def _checksum_guard(args, ref, regions):
     if hard:
         _emit("  -> re-run with --fix-checksums to correct it, or --force to flash anyway.")
     return ref, hard
+
+
+def _check_partial_program(bsl, args, ref, plan):
+    """Check the resulting CRC using only the unwritten program spans.
+
+    Return a revised donor only when correction was requested and the selected
+    sector actually owns the checksum. Never expand erase scope.
+    """
+    target = bytearray(ref)
+    owns_crc = plan["lo"] <= 0x2050 < plan["hi"]
+    progress = _progress_for(args, "BSL program checksum")
+    if not owns_crc:
+        target[0x6000:0x8000] = _read_mapped_span(
+            bsl, 0x2000, 0x4000, alias=BSL_ALIAS, progress=progress)
+    correct = args.fix_checksums and owns_crc
+    if cks.program_check_disabled(target) and not correct:
+        _emit("  program checksum: verification disabled in the resulting image.")
+        return ref
+    # Use the ECU's actual scan bounds. Patch caves beyond them need no read.
+    try:
+        _, mid_end, high_end = cks._program_endpoints(target)
+    except ValueError:
+        if cks.program_check_disabled(target):
+            _emit("  program checksum: correction unavailable, verification disabled.")
+            return ref
+        raise
+    physical = bytearray(_swap_block_order(target))
+    for start, end in ((0x4000, mid_end), (0x20000, high_end)):
+        if plan["lo"] <= start < plan["hi"]:
+            continue
+        physical[start:end] = _read_mapped_span(
+            bsl, start, end, alias=BSL_ALIAS if start < 0x8000 else 0, progress=progress)
+    target = _swap_block_order(physical)
+    expected = cks._prog_calc(target).to_bytes(2, "little")
+    if expected != target[0x6050:0x6052]:
+        if correct:
+            _emit("  program checksum: corrected for the retained live program.")
+            return ref[:0x6050] + expected + ref[0x6052:]
+        if owns_crc:
+            raise ValueError("resulting program checksum is invalid. Enable checksum correction")
+        raise ValueError("resulting program checksum is invalid and its storage is outside "
+                         "the selected region. Review a matching image or whole-image write")
+    _emit("  program checksum: resulting program verified.")
+    return ref
 
 
 def _flash_region(bsl, args, region, p, amd=False):
@@ -1578,6 +1671,19 @@ def cmd_flash(args):
         regions = [args.region]
 
     _emit("== CHECKSUMS ==")
+    try:
+        backup = region_reference(ref, args.chip, args.half, args.region)
+    except ValueError as error:
+        _emit(f"RESULT: {error}")
+        return 2
+    if backup is not None:
+        _emit(f"  region backup : {args.region} only. Compatibility will be checked "
+              "against the retained live image.")
+    partial_program = args.region in ("program-low", "program-mid", "program-high", "low")
+    if partial_program:
+        _emit("  program checksum: checked against retained live program bytes before erase.")
+        if args.fix_checksums and args.region in ("program-low", "low"):
+            _emit("  program checksum: stored CRC will be corrected for the resulting program.")
     ref, ck_block = _checksum_guard(args, ref, regions)
 
     try:
@@ -1591,13 +1697,12 @@ def cmd_flash(args):
     if ck_block:
         _emit("  checksum block: an ENABLED checksum is invalid — --arm will refuse without "
               "--fix-checksums or --force.")
-    if not args.arm:
-        _emit("\nDRY RUN — nothing was sent. Re-run with --arm to execute.")
-        return 0
-
     if ck_block and not args.force:
         _emit("\nRESULT: checksum issue (see CHECKSUMS above) — refusing to flash. Re-run with "
               "--fix-checksums to correct it, or --force to flash anyway."); return 1
+    if not args.arm:
+        _emit("\nDRY RUN — nothing was sent. Re-run with --arm to execute.")
+        return 0
 
     _emit("\n--arm given: executing.")
     bsl = _bsl(args)
@@ -1611,8 +1716,18 @@ def cmd_flash(args):
     else:
         _emit("  vpp/wr#       : monitor drives WR# (P3.13) from entry and VPP (P2.6) from the first "
               "erase, held on through programming; a reset clears them.")
-    if _variant_guard(bsl, args, ref, regions):
+    if _variant_guard(bsl, args, backup or ref, regions, backup is not None):
         return 1
+    if partial_program:
+        try:
+            checked = _check_partial_program(bsl, args, ref, plans[args.region])
+            if checked != ref:
+                plans[args.region] = _region_plan(args, args.region, checked, regions_map)
+        except ValueError as error:
+            if not args.force:
+                _emit(f"RESULT: {error}. Nothing erased.")
+                return 1
+            _emit(f"  Force enabled: {error}.")
 
     for r in regions:
         rc = _flash_region(bsl, args, r, plans[r], amd=amd)
@@ -1732,9 +1847,8 @@ def main():
                          "via the alias, 'tune'(64K=SA4), 'program-high'(2x64K=SA5+SA6). 'all' = every "
                          "region in one monitor session (needs a full image) — for a virgin/dead chip.")
     fp.add_argument("--ref", metavar="FILE", default=None,
-                    help="reference to program from: a full file-order .bin (e.g. an exact-ECU "
-                         "dump or corrected image) for any region, OR a 24KB cal partial (DS2 "
-                         "tune file) for the 'tune' region only.")
+                    help="a full file-order .bin, a BSL backup of the selected chip, bank and "
+                         "region, or a 24KB DS2 partial for the 'tune' region only.")
     fp.add_argument("--arm", action="store_true",
                     help="actually ERASE + PROGRAM + VERIFY the chip. WITHOUT --arm this is a "
                          "DRY RUN: it only prints the plan (which block erases, the program "
@@ -1743,9 +1857,8 @@ def main():
     fp.add_argument("--no-backup", action="store_true",
                     help="skip saving the current span to a .bin before erasing")
     fp.add_argument("--fix-checksums", action="store_true",
-                    help="recompute and correct the reference's MS41 checksums (boot + cal, plus "
-                         "program for non-MS41.3) in memory before flashing, instead of refusing a "
-                         "bad-checksum image. Only the stored checksum bytes change.")
+                    help="correct checksum bytes in the selected regions. Partial program writes "
+                         "use the retained live bytes and never add an extra erase region.")
     fp.add_argument("--force", action="store_true",
                     help="override the guards (flash even on a cross-variant image OR a bad, "
                          "ENABLED checksum). Use only when you are certain — either can brick the ECU.")

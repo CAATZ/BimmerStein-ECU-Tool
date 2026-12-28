@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from engines.softbsl import softbsl_host as _sb
 import ds2 as _sbds2
 import ecu_info
+import identity
 from ms41 import MS41ECU
 from engines.softbsl.softbsl_host import SoftBSLError  # stable ref (tests monkeypatch _sb)
 from operation_log import send_to_sink
@@ -17,6 +18,8 @@ from operation_log import send_to_sink
 
 class CrossBankSafetyError(RuntimeError):
     """A physical-bank safety gate failed; unlike link noise, this must not baud-retry."""
+
+    destructive_started = False
 
 
 D2XXRequiredError = _sb.D2XXRequiredError
@@ -31,6 +34,13 @@ class SoftBSLRecoveryStateError(RuntimeError):
     def __init__(self, message, *, read_data=None):
         super().__init__(message)
         self.read_data = read_data
+
+
+class TopBackupRestartError(SoftBSLRecoveryStateError):
+    """TOP passed readback. Only the return to the working bank is unconfirmed."""
+
+    top_verified = True
+    destructive_started = True
 
 
 @dataclass
@@ -83,14 +93,13 @@ class SoftBSLWriteRecovery:
 
 
 class SoftBSLWriteRecoveryRequired(SoftBSLError):
-    """Erase began and the running RAM agent is deliberately being retained."""
+    """Erase began. Retain the RAM agent for recovery if the transport survived."""
 
     def __init__(self, recovery):
         self.recovery = recovery
-        super().__init__(
-            f"{recovery.error}. FLASH INCOMPLETE - DO NOT TURN IGNITION OFF; "
-            "the Soft-BSL RAM-agent recovery session is still open"
-        )
+        state = ("The Soft-BSL RAM-agent recovery session is still open" if getattr(recovery, "is_open", False)
+                 else "The adapter session is closed. In-place retry is unavailable")
+        super().__init__(f"{recovery.error}. FLASH INCOMPLETE - DO NOT TURN IGNITION OFF. {state}")
 
 
 class SoftBSLFallbackExhausted(SoftBSLError):
@@ -175,15 +184,18 @@ def _agent_log(log):
 
 
 class _WriteProgressTracker:
-    """Forward progress while remembering the first destructive erase boundary."""
+    """Keep the UI's erase notification separate from the guarded erase command."""
 
     def __init__(self, downstream=None):
         self.downstream = downstream
         self.destructive_started = False
+        self.erase_attempted = False
+
+    def mark_erase_attempt(self):
+        self.erase_attempted = True
 
     def __call__(self, done, total, label=""):
-        # Let a UI callback fail before we mark the operation destructive: the host invokes this
-        # callback immediately before the erase opcode, so an exception here means no erase was sent.
+        # A UI callback may still abort. Cross-bank writes recheck the marker afterwards.
         if self.downstream is not None:
             self.downstream(done, total, label)
         if label == "erase":
@@ -250,7 +262,7 @@ def _recover_marker0(sb, log, finalize_sent=False):
     post-reset 0x5A upload is involved, so a complete
     stock restore may safely remove both door_magic and the persistent SA1 loader.
 
-    ``finalize_sent`` is true after a verified ``flash_image`` because it already issued R.
+    ``finalize_sent`` is true when the writer already issued R after verification.
     Reads, successful partial writes, and pre-erase cleanup issue it here at the agent's current baud. If
     marker 0 is not observable after reboot, stock program VERIFY is the hook-independent
     last resort.
@@ -346,6 +358,11 @@ def top_boot_sector_matches(image, evidence):
 def calguard_recovery_ready(ds2, log):
     """Read-only probe for a CalGuard-held direct 0x5A recovery path."""
     return _sb.SoftBSL(ds2, log=_agent_log(log)).calguard_direct_entry_ready()
+
+
+def probe_ms41_entry(ds2, log):
+    """Return 'normal', 'direct' or None from a single read-only route check."""
+    return _sb.SoftBSL(ds2, log=_agent_log(log)).probe_ms41_entry()
 
 
 def _capture(fn, *args, **kw):
@@ -742,9 +759,134 @@ def _confirm_top_bank(sb, *, recovering=False):
             "No further erase was issued; no bank-switch prompt will be issued.")
 
 
+def _inspect_bottom_bank(sb, target):
+    """Only after a confirmed TOP entry. A damaged LOWER bank can have no marker.
+
+    S debounces the switch and returns the raw bank byte. Check it against the
+    CRC-framed SA1 read used to decide whether the boot sector needs replacement.
+    The known TOP marker must have disappeared, including on a retained retry.
+    """
+    switched = sb.switched()
+    boot = sb.read_range(0, _BOTTOM_ID_SECTOR_SIZE, descramble=False)
+    at = ecu_info.BANK_MARKER_ADDR
+    visible = boot[at:at + ecu_info.BANK_MARKER_LEN]
+    if (len(boot) != _BOTTOM_ID_SECTOR_SIZE or switched != chr(visible[2])
+            or ecu_info.decode_bank_marker(visible) == "T"
+            or sb.crc_read(at, ecu_info.BANK_MARKER_LEN) != visible):
+        raise CrossBankSafetyError(
+            "Could not confirm the switch from TOP to a stable LOWER bank. "
+            "No erase was issued on this attempt.")
+    return boot != target[_BOTTOM_ID_SECTOR_BASE:_BOTTOM_ID_SECTOR_BASE + len(boot)], visible
+
+
+def _finish_bottom_recovery(d, sb, log):
+    """Reset once, outside the live retry path, and confirm the bank after reboot."""
+    if not _recover_marker0(sb, log):
+        raise SoftBSLRecoveryStateError(
+            "BOTTOM verified, but restart was not confirmed. Select Golden TOP before restarting.")
+    try:
+        bank = ecu_info.decode_bank_marker(
+            d.read_mem(ecu_info.BANK_MARKER_ADDR, ecu_info.BANK_MARKER_LEN))
+    except Exception as error:
+        raise SoftBSLRecoveryStateError(
+            "BOTTOM verified, but the bank could not be read after restart. "
+            "Select Golden TOP before restarting.") from error
+    if bank != "B":
+        raise SoftBSLRecoveryStateError(
+            "BOTTOM verified, but the expected BOTTOM bank was not visible after restart. "
+            "Select Golden TOP before restarting.")
+
+
+def _open_cross_bank_session(port, log, baud, serial_factory, label):
+    """Only entry can fall back. Never re-enter with a potentially blank bank selected."""
+    def enter(tier):
+        d, sb = _open_session(port, log, chip_family="amd", require_d2xx=tier != "low",
+                              baud_tier=tier, serial_factory=serial_factory)
+        return d, sb, tier
+
+    return _with_baud_fallback(enter, baud, log, label)
+
+
+def run_bottom_recovery(port, image, prompt, log, chip_family=None, baud="high",
+                        serial_factory=None, progress_cb=None, *, expected_top_identity=None):
+    """Boot Golden TOP, then restore a prepared BOTTOM image with the same RAM agent."""
+    target = bytes(image)
+    if (len(target) != MS41ECU.FULL_ROM_SIZE or chip_family != "amd"
+            or marker(target) != "B"):
+        raise CrossBankSafetyError(
+            "BOTTOM recovery requires an AMD 29F400 and a prepared 256 KiB BOTTOM image.")
+    validate_flash_image_family(target, chip_family, write_bootloader=True)
+    hybrid = MS41ECU.check_hybrid(target)
+    if hybrid:
+        raise FlashImageCompatibilityError(f"Invalid BOTTOM image: {hybrid}")
+
+    d, sb, tier = _open_cross_bank_session(port, log, baud, serial_factory, "BOTTOM recovery entry")
+    tracker = _WriteProgressTracker(progress_cb)
+    retained = False
+    try:
+        _set_agent_baud_if_needed(sb, tier)
+        _confirm_top_bank(sb)
+        if expected_top_identity is not None:
+            # Use the original TOP bytes before any AIF normalization in the prepared target.
+            for lo, hi in identity.IDENTITY_GRAFT_RANGES:
+                if sb.crc_read(lo ^ _sb.DESCR, hi - lo) != expected_top_identity[lo:hi]:
+                    raise CrossBankSafetyError(
+                        "Golden TOP identity changed. Identify the ECU and read TOP again.")
+        prompt("Move the bank switch to LOWER\n\n"
+               "Select the BOTTOM working bank now. Keep ignition ON and leave the "
+               "switch on LOWER through writing, verification and restart.")
+        replace_boot, visible = _inspect_bottom_bank(sb, target)
+        log("Restoring BOTTOM including its boot sector." if replace_boot else
+            "The BOTTOM boot sector already matches and will be preserved.")
+        try:
+            sb.flash_image(target, scope="full", baud=tier, prompt=prompt, do_verify=True,
+                           write_bootloader=replace_boot, progress_cb=tracker, chip="29f400",
+                           assume_half="B", baud_is_set=True, bottom_marker=visible,
+                           on_first_erase=tracker.mark_erase_attempt)
+        except Exception as error:
+            if not tracker.erase_attempted:
+                # The journal callback itself can fail after recording the notification.
+                # No erase command was sent, even if the callback never returned.
+                raise CrossBankSafetyError(str(error)) from error
+            retained = True
+            recovery = SoftBSLWriteRecovery(
+                port=str(port), ds2=d, agent=sb, operation="image", target=target,
+                scope="full", baud=tier, prompt=prompt, do_verify=True,
+                write_bootloader=replace_boot, chip_family=chip_family,
+                error=error, expected_bank="B",
+            )
+            raise SoftBSLWriteRecoveryRequired(recovery) from error
+        _finish_bottom_recovery(d, sb, log)
+        return True
+    except Exception as error:
+        if not tracker.erase_attempted:
+            # Normal entry can commit E740=1. Undo it only if TOP is still selected.
+            # Never reboot an unknown or damaged LOWER bank.
+            try:
+                if sb.switched() != "T":
+                    raise CrossBankSafetyError("TOP is not selected.")
+                _confirm_top_bank(sb)
+            except Exception as bank_error:
+                raise CrossBankSafetyError(
+                    f"{error} No erase was issued. TOP could not be confirmed, so the ECU "
+                    "was not reset and may still be in flash mode. Select Golden TOP "
+                    "before restarting and reconnect to check flash mode.") from bank_error
+            if not _recover_marker0(sb, log):
+                stopped = SoftBSLRecoveryStateError(
+                    f"{error} No erase was issued. Golden TOP may still be in flash mode. "
+                    "Reconnect on TOP to check its status.")
+                stopped.destructive_started = False
+                raise stopped from error
+            if tracker.destructive_started:
+                raise CrossBankSafetyError(f"{error} No erase was issued. Golden TOP restarted.") from error
+        raise
+    finally:
+        if not retained:
+            d.close()
+
+
 def _prepare_top_full_image(sb, image, write_bootloader, options, log):
     """Graft only preserved live bytes, then freeze the complete physical TOP target."""
-    import identity
     from checksum import correct_checksums
 
     prepared = bytearray(image)
@@ -978,11 +1120,11 @@ def write_tune(port, partial, log, baud="low", progress_cb=None, do_verify=True,
     return _with_baud_fallback(_attempt, baud, log, "Fast tune write")
 
 
-def resume_write_recovery(recovery, *, progress_cb=None, log=lambda *_args: None):
+def resume_write_recovery(recovery, *, progress_cb=None, log=lambda *_args: None, prompt=None):
     """Re-erase and re-flash the same target through a retained RAM-agent session.
 
     This never reopens COM, changes baud, or returns through the 0x2A/0x5A entry path.  Any
-    retry failure keeps the same session open.  A successful write finalizes E740=0 and closes it.
+    write failure keeps the same session open. Finalization always closes it.
     """
     if not isinstance(recovery, SoftBSLWriteRecovery):
         raise TypeError("recovery must be a SoftBSLWriteRecovery")
@@ -1005,9 +1147,19 @@ def resume_write_recovery(recovery, *, progress_cb=None, log=lambda *_args: None
                 _sector_replay=True,  # explicit retry already replays the selected region
             )
             finalized_by_flash = False
+        elif recovery.operation == "cross_bank":
+            # Reuse the same UPPER session. Never route through an ordinary TOP
+            # full write, which can reset while UPPER is still selected.
+            _write_switched_top(sb, recovery.target, tracker)
         elif recovery.operation == "image":
+            bank_options = {}
             if recovery.expected_bank == "T":
                 _confirm_top_bank(sb, recovering=True)
+                bank_options["assume_half"] = "T"
+            elif recovery.expected_bank == "B":
+                recovery.write_bootloader, visible = _inspect_bottom_bank(sb, recovery.target)
+                bank_options = {"assume_half": "B", "bottom_marker": visible,
+                                "on_first_erase": tracker.mark_erase_attempt}
             sb.flash_image(
                 recovery.target,
                 scope=recovery.scope,
@@ -1019,7 +1171,7 @@ def resume_write_recovery(recovery, *, progress_cb=None, log=lambda *_args: None
                 _sector_replay=True,  # explicit retry already replays the selected region
                 chip="28f200" if recovery.chip_family == "intel" else "29f400",
                 baud_is_set=recovery.baud != "low",
-                **({"assume_half": "T"} if recovery.expected_bank == "T" else {}),
+                **bank_options,
             )
             finalized_by_flash = bool(recovery.do_verify)
         else:
@@ -1027,6 +1179,8 @@ def resume_write_recovery(recovery, *, progress_cb=None, log=lambda *_args: None
                 f"unknown retained Soft-BSL operation {recovery.operation!r}"
             )
     except Exception as error:
+        if (recovery.expected_bank == "B" or recovery.operation == "cross_bank") and not tracker.erase_attempted:
+            recovery.replay_attempted = False
         recovery.error = error
         log(
             "Soft-BSL recovery retry did not complete. Keep ignition ON; the RAM agent "
@@ -1035,7 +1189,12 @@ def resume_write_recovery(recovery, *, progress_cb=None, log=lambda *_args: None
         raise SoftBSLWriteRecoveryRequired(recovery) from error
 
     try:
-        if not _recover_marker0(sb, log, finalize_sent=finalized_by_flash):
+        if recovery.operation == "cross_bank":
+            _finish_top_backup(recovery.ds2, sb, prompt if prompt is not None else recovery.prompt,
+                               tracker, log)
+        elif recovery.expected_bank == "B":
+            _finish_bottom_recovery(recovery.ds2, sb, log)
+        elif not _recover_marker0(sb, log, finalize_sent=finalized_by_flash):
             raise SoftBSLRecoveryStateError(
                 "recovery write completed, but E740=0 / stock DS2 finalization was not confirmed"
             )
@@ -1139,15 +1298,7 @@ def read_identity_sector(port, baud, progress_cb, log, chip_family=None, half="B
 
 def read_cross_bank_image(port, prompt, log, baud="high", progress_cb=None,
                           serial_factory=None):
-    """Read the currently-selected 29F400 TOP half through an agent entered from BOTTOM.
-
-    The operator flips A17 only while the agent is resident in RAM.  A marker read before and
-    after the flip must change before the 256 KB read begins, preventing an accidental BOTTOM
-    read from being composed as the golden TOP base.  Every exit path asks for LOWER again,
-    finalizes marker 0, resets, and closes the port. Reads retry lower tiers only after recovery
-    is confirmed.
-    """
-    guard_addr = _sb.MARKER_OFF ^ _sb.DESCR
+    """Read the source for Write TOP. Retry only after a confirmed BOTTOM restart."""
     def _attempt(tier):
         d, sb = _open_session(
             port, log, chip_family="amd", require_d2xx=tier != "low", baud_tier=tier,
@@ -1156,80 +1307,170 @@ def read_cross_bank_image(port, prompt, log, baud="high", progress_cb=None,
         image = None
         try:
             _set_agent_baud_if_needed(sb, tier)
-            before = sb.crc_read(guard_addr, 4)
-            prompt(
-                "Move the bank switch to UPPER\n\n"
-                "Select the TOP backup bank. Keep ignition ON and continue when ready.\n"
-                "This step only reads the bank; it does not write any changes.")
+            _confirm_working_bottom(sb)
+            if prompt("Move the bank switch to UPPER\n\n"
+                      "Select the TOP backup bank. Keep ignition ON and continue when ready.\n"
+                      "This step only reads the bank; it does not write any changes.") is False:
+                raise PermissionError("Switch to UPPER was cancelled.")
             may_be_upper = True
-            after = sb.crc_read(guard_addr, 4)
-            if after == before:
-                raise CrossBankSafetyError(
-                    f"A17 flip could not be confirmed: guard @0x{guard_addr:05X} remained "
-                    f"{before.hex()}. No image was accepted; the BOTTOM bank may still be visible.")
-            log(f"A17 flip confirmed for TOP read: {before.hex()} -> {after.hex()}.")
-            image = sb.read_range(
+            visible = _inspect_top_bank(sb)
+            data = sb.read_range(
                 0, _sb.IMAGE_SIZE, progress_cb=progress_cb,
                 descramble=True, log_fn=log)
-            prompt(
-                "Return the bank switch to LOWER\n\n"
-                "The TOP backup bank has been read. Select the BOTTOM working bank.\n"
-                "Keep ignition ON and continue when ready so the ECU can restart.")
-            may_be_upper = False
-            return bytes(image)
+            if (len(data) != _sb.IMAGE_SIZE
+                    or data[_sb.MARKER_OFF:_sb.MARKER_OFF + len(visible)] != visible
+                    or sb.crc_read(ecu_info.BANK_MARKER_ADDR, len(visible)) != visible):
+                raise CrossBankSafetyError("TOP changed during the read. No image was accepted.")
+            image = bytes(data)
+            return image
         finally:
             try:
                 if may_be_upper:
-                    # A read/CRC failure can occur while A17 is physically upper. Make the required
-                    # recovery position a modal action, not a line that can be missed in the log.
-                    prompt(
-                        "Return the bank switch to LOWER\n\n"
+                    message = (
+                        "The TOP backup bank has been read. Select the BOTTOM working bank.\n"
+                        "Keep ignition ON and continue when ready so the ECU can restart."
+                        if image is not None else
                         "Reading stopped before completion. Select the BOTTOM working bank "
                         "before recovery. Keep ignition ON and continue when ready.")
-                    may_be_upper = False
+                    try:
+                        if prompt("Return the bank switch to LOWER\n\n" + message) is False:
+                            raise PermissionError("Return to LOWER was cancelled.")
+                    except Exception as error:
+                        raise SoftBSLRecoveryStateError(
+                            "Restart stopped. Select LOWER before restarting.", read_data=image) from error
+                _restart_working_bottom(d, sb, log, read_data=image)
             finally:
-                _finish_read_session(d, sb, log, image)
+                d.close()
 
     return _with_baud_fallback(_attempt, baud, log, "Golden-TOP base read")
 
 
-def run_cross_bank(port, image, prompt, log, chip_family=None, baud="high",
-                   serial_factory=None, progress_cb=None):
-    """Live BRICK-CLASS: enter from the bottom half, then flash the 29F400 golden
-    TOP half (SA7 fused boot written LAST; A17 flips prompted). Recoverable if
-    booted from the intact bottom."""
-    validate_flash_image_family(image, chip_family, write_bootloader=True)
-    # This brick-class path gets the same staged entry, but its fallback ladder ends at the
-    # session handoff.  flash_cross_bank has its own erase boundary and must never be retried
-    # automatically after that point.
-    d = sb = None
-    tiers = _baud_tiers_from(baud)
+def _confirm_working_bottom(sb):
+    """Require both the debounced switch reply and a CRC-framed, complete B marker."""
+    if (sb.switched() != "B" or ecu_info.decode_bank_marker(
+            sb.crc_read(ecu_info.BANK_MARKER_ADDR, ecu_info.BANK_MARKER_LEN)) != "B"):
+        raise CrossBankSafetyError("The working BOTTOM bank could not be confirmed.")
+
+
+def _inspect_top_bank(sb):
+    """Require a stable departure from the known B marker, even on retained retry."""
+    at, size = ecu_info.BANK_MARKER_ADDR, ecu_info.BANK_MARKER_LEN
+    switched = sb.switched()
+    visible = sb.crc_read(at, size)
+    # A blank or interrupted SA7 may have no marker. The intact BOTTOM marker
+    # must have disappeared and both independent reads must agree with S.
+    if (len(visible) != size or switched != chr(visible[2])
+            or ecu_info.decode_bank_marker(visible) == "B" or sb.crc_read(at, size) != visible):
+        raise CrossBankSafetyError("The switch to a stable UPPER bank could not be confirmed.")
+    return visible
+
+
+def _write_switched_top(sb, target, tracker):
+    sb.write_top_bank(target, top_marker=_inspect_top_bank(sb), progress_cb=tracker,
+                      on_first_erase=tracker.mark_erase_attempt)
+
+
+def _finish_top_backup(d, sb, prompt, tracker, log):
+    """TOP is verified. A failed return or uncertain restart must never replay the write."""
     try:
-        for index, tier in enumerate(tiers):
-            try:
-                d, sb = _open_session(
-                    port, log, chip_family=chip_family,
-                    require_d2xx=tier != "low", baud_tier=tier,
-                    serial_factory=serial_factory)
-                break
-            except D2XXRequiredError:
-                if tier != "low" and "low" in tiers[index + 1:]:
-                    continue
+        if prompt("Return the bank switch to LOWER\n\n"
+                  "Select the BOTTOM working bank. Keep ignition ON.\n"
+                  "Continue when the switch is in position so the ECU can restart.") is False:
+            raise PermissionError("Return to LOWER was cancelled.")
+        tracker(0, 0, "reset")
+        _restart_working_bottom(d, sb, log)
+    except SoftBSLRecoveryStateError as error:
+        raise TopBackupRestartError(f"TOP verified.\n{error}") from error
+    except Exception as error:
+        raise TopBackupRestartError(
+            f"TOP verified, but restart was stopped. {error} Select LOWER before restarting.") from error
+
+
+def _restart_working_bottom(d, sb, log, *, read_data=None):
+    """Both TOP source reads and TOP writes must return to a proven working bank."""
+    try:
+        _confirm_working_bottom(sb)
+    except Exception as error:
+        raise SoftBSLRecoveryStateError(
+            "BOTTOM could not be confirmed. No reset was sent. Select LOWER before restarting.",
+            read_data=read_data) from error
+    if not _recover_marker0(sb, log):
+        raise SoftBSLRecoveryStateError(
+            "Restart was not confirmed. Select LOWER before restarting.", read_data=read_data)
+    try:
+        bank = ecu_info.decode_bank_marker(
+            d.read_mem(ecu_info.BANK_MARKER_ADDR, ecu_info.BANK_MARKER_LEN))
+    except Exception as error:
+        raise SoftBSLRecoveryStateError(
+            "BOTTOM could not be read after restart. Select LOWER before restarting.",
+            read_data=read_data) from error
+    if bank != "B":
+        raise SoftBSLRecoveryStateError(
+            "BOTTOM was not visible after restart. Select LOWER before restarting.", read_data=read_data)
+
+
+def run_cross_bank(port, image, prompt, log, chip_family=None, baud="high",
+                   serial_factory=None, progress_cb=None, *, expected_bottom_identity=None):
+    """Enter from BOTTOM, program and verify TOP from RAM, then prove a BOTTOM restart."""
+    target = bytes(image)
+    _validate_top_full_source(target, "full", chip_family, True)
+    validate_flash_image_family(target, chip_family, write_bootloader=True)
+    hybrid = MS41ECU.check_hybrid(target)
+    if hybrid:
+        raise FlashImageCompatibilityError(f"Invalid TOP image: {hybrid}")
+
+    try:
+        d, sb, tier = _open_cross_bank_session(port, log, baud, serial_factory, "Golden TOP entry")
+    except SoftBSLRecoveryStateError as error:
+        error.destructive_started = False
+        raise
+    except (SoftBSLError, OSError) as error:
+        raise CrossBankSafetyError(f"{error}\nNo erase was issued.") from error
+    tracker = _WriteProgressTracker(progress_cb)
+    retained = False
+    try:
+        _set_agent_baud_if_needed(sb, tier)
+        _confirm_working_bottom(sb)
+        if expected_bottom_identity is not None:
+            for lo, hi in identity.IDENTITY_GRAFT_RANGES:
+                if sb.crc_read(lo ^ _sb.DESCR, hi - lo) != expected_bottom_identity[lo:hi]:
+                    raise CrossBankSafetyError(
+                        "BOTTOM identity changed. Identify the ECU and prepare TOP again.")
+        if prompt("Move the bank switch to UPPER\n\n"
+                  "Select the TOP backup bank now. Keep ignition ON.\n"
+                  "Continue when the switch is in position. The app will check the bank change before writing.") is False:
+            raise PermissionError("Switch to UPPER was cancelled.")
+        try:
+            _write_switched_top(sb, target, tracker)
+        except Exception as error:
+            if not tracker.erase_attempted:
                 raise
-            except SoftBSLError as error:
-                if tier == tiers[-1]:
-                    raise
-                log(f"Golden-TOP write: staged '{tier}' entry failed before erase ({error}); "
-                    f"trying '{tiers[index + 1]}'.")
-        if sb is None:
-            raise SoftBSLError("Golden-TOP write could not enter a staged RAM session")
-        sb.flash_cross_bank(
-            bytes(image), baud=tiers[index], prompt=prompt,
-            progress_cb=progress_cb,
-        )
+            retained = True
+            recovery = SoftBSLWriteRecovery(
+                port=str(port), ds2=d, agent=sb, operation="cross_bank", target=target,
+                scope="full", baud=tier, prompt=prompt, do_verify=True,
+                write_bootloader=True, chip_family=chip_family, error=error, expected_bank="T",
+            )
+            raise SoftBSLWriteRecoveryRequired(recovery) from error
+        _finish_top_backup(d, sb, prompt, tracker, log)
+        return True
+    except Exception as error:
+        if tracker.erase_attempted:
+            raise
+        # Normal entry may have committed E740=1. Never reset a blank or unknown bank.
+        try:
+            _confirm_working_bottom(sb)
+        except Exception as bank_error:
+            raise CrossBankSafetyError(
+                f"{error}\nNo erase was issued. BOTTOM could not be confirmed, so the ECU "
+                "was not reset. Select LOWER before restarting and reconnect to check flash mode.") from bank_error
+        if not _recover_marker0(sb, log):
+            stopped = SoftBSLRecoveryStateError(
+                f"{error}\nNo erase was issued. BOTTOM may still be in flash mode. "
+                "Reconnect on LOWER to check its status.")
+            stopped.destructive_started = False
+            raise stopped from error
+        raise CrossBankSafetyError(f"{error}\nNo erase was issued.") from error
     finally:
-        if d is not None:
-            try:
-                d.close()
-            except Exception:
-                pass
+        if not retained:
+            d.close()

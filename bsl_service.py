@@ -130,8 +130,16 @@ def create_flash_plan(port, region, ref_path, chip, half, fix_checksums=False, f
             f"Reference is {len(ref_bytes):,} bytes; expected a 24,576-byte tune or "
             f"{engine.MS41ECU.FULL_ROM_SIZE:,}-byte full image.")
     if len(ref_bytes) == engine.MS41ECU.FULL_ROM_SIZE:
-        hybrid = engine.MS41ECU.check_hybrid(ref_bytes)
+        region_ref = engine.region_reference(ref_bytes, chip, half, region)
+        # A scoped backup deliberately omits the retained calibration. The
+        # engine checks its original program identity against the live tune.
+        hybrid = (engine.MS41ECU.check_hybrid(region_ref or ref_bytes)
+                  if region_ref is None or region == "tune" else None)
         if hybrid and not force:
+            if region != "all" and "missing or invalid" in hybrid:
+                raise ValueError(
+                    f"Flash blocked: {hybrid}. Older region backups without enough "
+                    "identification require a matching full image.")
             raise ValueError(
                 f"Flash blocked: the reference image is internally incompatible ({hybrid}).")
         image_family = ecu_info.image_chip_family(ref_bytes)

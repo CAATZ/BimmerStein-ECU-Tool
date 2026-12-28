@@ -22,7 +22,7 @@ def _calibrate(gate, family, image, values):
     return gate._bind_image(result, gate._bound_variant(image))
 
 
-def _charge(gate, family, emu, image, rpm):
+def _charge(gate, family, emu, image, rpm, phase=0):
     """Publish the new speed with stock period conversion, then service genuine CC6."""
     from .v21_cc6 import RPM_PUBLISH
 
@@ -45,7 +45,7 @@ def _charge(gate, family, emu, image, rpm):
     emu.write(0xFA74, 30000000 // (rpm * 32))
     knock._run(emu, start, end)
     assert emu.read_byte(mirror) == rpm
-    emu.write_byte(0xFA5F, 0)
+    emu.write_byte(0xFA5F, phase)
     emu.write(fuel.LAYOUTS[family]["flags"], 0)
     emu.write_byte(0xFF04, 0xFF)
     gate._verify_cc6_interrupt_entry(emu, variant)

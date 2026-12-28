@@ -7,6 +7,7 @@ from PyQt5.QtWidgets import QInputDialog, QMessageBox
 
 import ms42_ms43 as protocol
 import ms42_ms43_image as images
+import gui_ms42_ms43 as family_ui
 import transfer_rates
 from tests import test_ms42_ms43_desktop as desktop
 from tests.test_ms42_ms43 import Journal
@@ -26,14 +27,46 @@ worker_runner = desktop.worker_runner
 @pytest.fixture
 def prompts(window, monkeypatch):
     observed = SimpleNamespace(questions=[], boot_prompts=[], completed=[])
-    monkeypatch.setattr(QInputDialog, "getText", lambda *args:
-                        observed.boot_prompts.append(args) or ("WRITE BOOT", True))
+    monkeypatch.setattr(family_ui, "typed_confirmation", lambda *args:
+                         observed.boot_prompts.append(args) or args[3] == "WRITE BOOT")
     monkeypatch.setattr(QMessageBox, "question", lambda *args:
                         observed.questions.append(args) or QMessageBox.Yes)
     monkeypatch.setattr(QMessageBox, "warning", lambda *args: pytest.fail(str(args[1:])))
     monkeypatch.setattr(window, "_prewrite_battery_notice", lambda: "Battery voltage: 13.0 V")
     monkeypatch.setattr(window, "_show_flash_complete", lambda *args: observed.completed.append(args))
     return observed
+
+
+@pytest.mark.parametrize("family", ["MS42", "MS43"])
+@pytest.mark.parametrize("source", ["ECU diagnostic read",
+                                    "Before tune write (diagnostic DS2 read, protected bytes masked)"])
+def test_bins_diagnostic_image_only_excludes_boot_replacement(
+        window, worker_runner, prompts, monkeypatch, family, source):
+    ecu = connected(window, family)
+    image = synthetic_image(family)
+    entry = window._backup_save_bytes(image, "full", source)
+    monkeypatch.setattr(window, "_selected_backup", lambda: entry)
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[2]))
+    window.chk_bootloader_write.setChecked(True)
+    window._on_backup_flash()
+    assert "unread boot" in warnings[-1] and not prompts.boot_prompts
+    assert not worker_runner.results
+    assert window._family_boot_incomplete(image)
+    assert not window._family_boot_incomplete(image, "ECU RAM agent read")
+    assert "unread boot" in window._ms42_ms43_edited_write_limit(image, image, family)
+    assert "masked" in window._edited_image_source("Patched: Test", image)
+    window._on_backup_open_in_bsl()
+    window.cb_bsl_port.addItem("SIMULATED")
+    window.cb_bsl_port.setCurrentText("SIMULATED")
+    window.cb_bsl_region.setCurrentIndex(window.cb_bsl_region.findData("all"))
+    window._on_bsl_dry_run()
+    assert len(warnings) == 2 and "unread boot" in warnings[-1]
+    assert window._bsl_plan is None
+    window.chk_bootloader_write.setChecked(False)
+    ecu.write_full = lambda *args, **kwargs: None
+    window._on_backup_flash()
+    assert worker_runner.results == [(True, None)]
 
 
 @pytest.mark.parametrize("family", ["MS42", "MS43"])
@@ -116,7 +149,8 @@ def test_boot_write_requires_typed_acceptance_before_ecu_work(
     ecu.transfer = lambda **_: pytest.fail("Cancelled boot write entered a transfer")
     monkeypatch.setattr(window, "_prewrite_battery_notice", lambda: pytest.fail("No ECU work before acceptance"))
     monkeypatch.setattr(window, "_run_task", lambda *_, **__: pytest.fail("Cancelled boot write started a worker"))
-    monkeypatch.setattr(QInputDialog, "getText", lambda *_: response)
+    monkeypatch.setattr(family_ui, "typed_confirmation", lambda *args:
+                        response[1] and response[0].strip() == args[3])
     monkeypatch.setattr(QMessageBox, "question", lambda *_: pytest.fail("Typed boot confirmation was not accepted"))
 
     if entry == "flash":

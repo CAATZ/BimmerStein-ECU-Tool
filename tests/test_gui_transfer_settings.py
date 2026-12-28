@@ -7,7 +7,7 @@ import pytest
 
 pytest.importorskip("PyQt5.QtWidgets")
 from PyQt5.QtCore import QSettings, QTimer
-from PyQt5.QtWidgets import QApplication, QDialog, QDialogButtonBox, QRadioButton
+from PyQt5.QtWidgets import QApplication, QDialog, QPushButton, QRadioButton
 
 import gui
 import transfer_rates
@@ -94,8 +94,7 @@ def test_settings_save_cancel_and_locked_choices(window):
         dialog = app.activeModalWidget()
         observations.append(all(not choice.isEnabled()
                                 for choice in dialog.findChildren(QRadioButton)))
-        buttons = dialog.findChild(QDialogButtonBox)
-        observations.append(not buttons.button(QDialogButtonBox.Save).isEnabled())
+        observations.append(not dialog.findChild(QPushButton, "settings_save").isEnabled())
         dialog.reject()
 
     view._task_busy = True
@@ -164,8 +163,7 @@ def test_ms42_ms43_retained_write_locks_settings_until_completed(window, family)
     def inspect_locked():
         dialog = app.activeModalWidget()
         assert all(not choice.isEnabled() for choice in dialog.findChildren(QRadioButton))
-        buttons = dialog.findChild(QDialogButtonBox)
-        assert not buttons.button(QDialogButtonBox.Save).isEnabled()
+        assert not dialog.findChild(QPushButton, "settings_save").isEnabled()
         dialog.reject()
 
     QTimer.singleShot(0, inspect_locked)

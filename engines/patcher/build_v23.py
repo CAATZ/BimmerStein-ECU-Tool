@@ -37,6 +37,8 @@ def descriptors(family, stock):
     for offset in BATTERY_COUNT_STORES[family]:
         cut["edits"].append({"off": offset, "expect": "f7f0b6fa", "data": "cc00cc00"})
 
+    cut["deprecated"] = True
+    cut["superseded_by"] = "ignition_cut_v24" + suffix
     library = patch_ms41.load_patches()
     launch = library["launch_control_v21_ms411" if family == "MS41.1" else "launch_control_v20" + suffix]
     build_v20.validate(family, stock, (cut, launch),

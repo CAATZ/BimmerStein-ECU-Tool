@@ -9,6 +9,56 @@ from tests.test_ms42_ms43_config_patches import patch_image
 from tests.test_ms42_ms43_desktop import connect, window as window, worker_runner as worker_runner
 
 
+def test_language_change_refreshes_config_titles_without_replacing_drafts(window, tmp_path):
+    from PyQt5.QtGui import QFont
+    from PyQt5.QtWidgets import QApplication
+    import gui
+    import gui_language
+
+    previous_language = gui_language.language()
+    previous_font = QApplication.font()
+    gui_language.apply_language("en")
+    source = patch_image("MS43")
+    name = "Electrical cooling fan"
+    note = next(feature.note for feature in config.features_for("MS43", "430069")
+                if feature.name == name)
+    try:
+        for points in (9, 14):
+            QApplication.setFont(QFont("Segoe UI", points))
+            view = gui.MS41FlashGUI()
+            try:
+                view._load_config_from_path(str(tmp_path / "configuration.bin"), source)
+                table = view._ms42_ms43_config_table
+                row = list(view._ms42_ms43_config_combos).index(name)
+                editor = view._ms42_ms43_config_combos[name]
+                editor.select_source("Fitted")
+                draft = view._config_selection()
+                assert view._ms42_ms43_config_changes()[name] == "Fitted"
+                view.tabs.setCurrentIndex(view._config_tab_index)
+                view.resize(980, 740)
+                view.show()
+                for language in ("fr-FR", "en"):
+                    view._request_language(language)
+                    QApplication.processEvents()
+                    assert table.font().pointSize() == points
+                    assert editor.font().pointSize() == points
+                    assert table.item(row, 0).text() == gui_language.tr(name)
+                    assert table.item(row, 0).toolTip() == gui_language.tr(note)
+                    assert table.cellWidget(row, 1) is editor
+                    assert view._config_selection() == draft
+                    assert bytes(view._config_data) == source
+                    table.scrollToItem(table.item(row, 0))
+                    QApplication.processEvents()
+                    assert table.grab().save(str(tmp_path / f"config-titles-{language}-{points}.png"))
+            finally:
+                view._confirm_close_drafts = lambda: True
+                view.close()
+                view.deleteLater()
+    finally:
+        gui_language.apply_language(previous_language)
+        QApplication.setFont(previous_font)
+
+
 @pytest.mark.parametrize("family", ("MS42", "MS43"))
 @pytest.mark.parametrize("disabled", (False, True))
 @pytest.mark.parametrize("name", ("Closed-loop lambda feedback", "Octane adaptation learning"))

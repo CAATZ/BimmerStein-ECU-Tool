@@ -6,9 +6,8 @@ import patch_service
 from engines.patcher import patch_ms41
 from tests.conftest import ref
 
-# Preserve the historical V20 upgrade contract without adding a V21 migration.
-pytestmark = pytest.mark.usefixtures("launch_v20_catalog")
-
+# Replay the archived fixed-IPW upgrade contract.
+pytestmark = pytest.mark.usefixtures("v24_catalog")
 
 VARIANTS = [
     ("MS41.0", "_ms410", "ignition_cut_v11_ms410", "launch_control_v12_ms410"),
@@ -30,7 +29,7 @@ def corrected(image):
 
 
 def current_ids(suffix):
-    return ["ignition_cut_v23" + suffix, "launch_control_v20" + suffix]
+    return ["ignition_cut_v24" + suffix, "launch_control_v21_ms411" if suffix == "_ms411" else "launch_control_v20" + suffix]
 
 
 @pytest.mark.parametrize("family,suffix,old_ig,old_lc", VARIANTS)
@@ -119,7 +118,7 @@ def test_v14_partial_predecessor_launch_fails_closed(family, suffix, old_ig, old
     damaged[timing] ^= 1
     damaged = bytearray(corrected(damaged))
     before = bytes(damaged)
-    with pytest.raises(patch_ms41.PatchError, match="Ignition Cut V23 needs program space already in use"):
+    with pytest.raises(patch_ms41.PatchError, match="Ignition Cut V24 needs program space already in use"):
         patch_ms41.build(damaged, [current_ids(suffix)[0]])
     assert damaged == before
 

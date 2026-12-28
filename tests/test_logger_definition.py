@@ -39,15 +39,25 @@ def test_bundled_definition_owns_corrected_core_profile_and_cut_maps():
     assert definition.protocol_id == "DS2"
     assert definition.baud == 9600
     assert definition.module_address == 0x12
-    assert len(definition.parameters) == 95
+    assert len(definition.parameters) == 112
     assert sum(parameter.id.startswith("BS_STD_") for parameter in definition.parameters) == 3
     assert sum(parameter.id.startswith("BS_WB_") for parameter in definition.parameters) == 3
-    assert sum(parameter.id.startswith("BS_CUT_") for parameter in definition.parameters) == 54
+    assert sum(parameter.id.startswith("BS_CUT_") for parameter in definition.parameters) == 71
 
     old = _by_id(definition, "1429861")
     ms411 = _by_id(definition, "1437806")
     ms412 = _by_id(definition, "1406464")
     ms413 = _by_id(definition, "SHINDE1")
+    for params, address in zip((old, ms411, ms412, ms413), (0xF0F0, 0xF68A, 0xF694, 0xF694)):
+        temperature = params["BS_CUT_ECT"]
+        assert temperature.address == address
+        assert temperature.display(temperature.convert(197)) == "99.75"
+        for key, status in (("BS_CUT_ECT_STATUS", 0xD81E), ("BS_CUT_LAUNCH_ECT_STATUS", 0xD81F)):
+            channel = params[key]
+            assert channel.address == status
+            assert [channel.display(i) for i in (0, 1, 130, 131, 132, 133, 134, 135)] == [
+                "Off", "Available", "Overtemperature", "Coolant fault", "Waiting for recovery",
+                "Checking signal", "Initializing", "Checking signal"]
     assert old["P13"].address == ms411["P13"].address == ms412["P13"].address == 0xE8D0
     assert old["P17"].address == 0xFB47
     assert ms411["P17"].address == ms412["P17"].address == ms413["P17"].address == 0xFC9D

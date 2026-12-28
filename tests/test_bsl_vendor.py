@@ -1,8 +1,13 @@
 import os
+import struct
 import sys
+from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import engines.bsl.bsl_unbrick as bu
+import bsl_service
 from types import SimpleNamespace
 
 
@@ -239,17 +244,186 @@ def test_variant_guard_refuses_same_broad_variant_with_different_compatibility_i
         ref[address:address + 4] = b"0659"
     ref[0x0E:0x16] = b"59000000"
 
+    header = bytearray(b"\xFF" * 44)
+    for offset in (7, 0x13, 0x1F):
+        header[offset:offset + 4] = b"0641"
+    header[0x25:0x2C] = b"1429861"
+
     class Fake:
         def mon_read(self, address, size, progress=None):
             values = {
                 0x10000: bytes(live_cal),
                 0x3DA9A: b"\xFF" * 4,
-                bu.BSL_ALIAS + 0x2025: b"1429861",
-                bu.BSL_ALIAS + 0x2007: b"0641",
-                0x1000C: b"0641",
+                bu.BSL_ALIAS + 0x2000: bytes(header),
             }
             return values[address][:size]
 
     assert bu._variant_guard(
         Fake(), SimpleNamespace(force=False), bytes(ref), ["tune"]
     ) == 1
+
+
+def _valid_image():
+    data = bytearray(b"\xFF" * 0x40000)
+    data[0x4000] = 0x55
+    data[0x6025:0x602C] = b"1437806"
+    data[0x1400E:0x14016] = b"60011110"
+    for offset in (0x6007, 0x6013, 0x601F, 0x1400C):
+        data[offset:offset + 4] = b"0960"
+    data[0x605C] = 0x30
+    struct.pack_into("<III", data, 0x634E, 0x3FF0, 0x5F00, 0x3F123)
+    data[0x14000:0x14004] = b"\x4E\x00\xFF\xFF"
+    data[0x14007] = 0
+    data[0x24000], data[0] = 44, 99
+    image = bytes(bu.cks.correct_checksums(data)[0])
+    assert bu.cks.verify_checksum(image)[0]
+    return image
+
+
+class _Monitor:
+    def __init__(self, image, spec):
+        self.memory = bytearray(bu._swap_block_order(image))
+        self.spec = spec
+        self.erased = []
+
+    def start_monitor(self, **kwargs):
+        return True
+
+    def mon_read(self, address, size, progress=None):
+        start = address % bu.BSL_ALIAS
+        return bytes(self.memory[start:start + size])
+
+    def mon_erase(self, address):
+        self.erased.append(address)
+        lo, hi = self.spec["span"]
+        self.memory[lo:hi] = b"\xFF" * (hi - lo)
+        return 0x80
+
+    def mon_program(self, address, data, progress=None):
+        start = address % bu.BSL_ALIAS
+        self.memory[start:start + len(data)] = data
+        return True
+
+
+@pytest.mark.parametrize("chip,half,region", [
+    (chip, half, region)
+    for chip, half in (("28f200", "upper"), ("29f200", "upper"),
+                       ("29f400", "upper"), ("29f400", "lower"))
+    for region in bu._flash_profile(chip, half)[1]
+])
+def test_region_backup_round_trip_preserves_scope(monkeypatch, tmp_path, chip, half, region):
+    image = _valid_image()
+    spec = bu._flash_profile(chip, half)[1][region]
+    monitor = _Monitor(image, spec)
+    monkeypatch.setattr(bu, "_bsl", lambda _args: monitor)
+    path = tmp_path / "source.bin"
+    path.write_bytes(image)
+    plan = bsl_service.create_flash_plan("fake", region, path, chip, half)
+    backups = []
+    log = []
+    assert bsl_service.flash_arm(plan, log.append, backup_dir=tmp_path, backup_cb=backups.append) == 0, log
+    assert len(backups) == 1
+    backup = Path(backups[0])
+    assert backup.stat().st_size == len(image)
+    with pytest.raises(ValueError, match="original geometry"):
+        bsl_service.create_flash_plan("fake", "all", backup, chip, half)
+    restore = bsl_service.create_flash_plan("fake", region, backup, chip, half)
+    assert bsl_service.flash_dry_run(restore, log.append) == 0, log
+    monitor.memory[spec["span"][0]] ^= 1
+    assert bsl_service.flash_arm(restore, log.append, backup_dir=tmp_path) == 0, log
+    assert monitor.memory == bu._swap_block_order(image)
+
+
+def test_region_backup_checks_original_compatibility_before_erase(monkeypatch, tmp_path):
+    image = _valid_image()
+    monitor = _Monitor(image, bu.FLASH_REGIONS["program-mid"])
+    monkeypatch.setattr(bu, "_bsl", lambda _args: monitor)
+    path = tmp_path / "source.bin"
+    path.write_bytes(image)
+    backups = []
+    plan = bsl_service.create_flash_plan("fake", "program-mid", path, "28f200", "upper")
+    assert bsl_service.flash_arm(plan, print, backup_dir=tmp_path, backup_cb=backups.append) == 0
+    for offset in (0x2007, 0x2013, 0x201F, 0x1000C):
+        monitor.memory[offset:offset + 4] = b"0660"
+    restore = bsl_service.create_flash_plan("fake", "program-mid", backups[0], "28f200", "upper")
+    monitor.erased.clear()
+    assert bsl_service.flash_arm(restore, print, backup_dir=tmp_path) == 1
+    assert monitor.erased == []
+
+
+@pytest.mark.parametrize("region", ["tune", "program-low", "program-mid"])
+def test_legacy_backup_requires_its_own_identity(monkeypatch, tmp_path, region):
+    image = _valid_image()
+    spec = bu.FLASH_REGIONS[region]
+    monitor = _Monitor(image, spec)
+    monkeypatch.setattr(bu, "_bsl", lambda _args: monitor)
+    lo, hi = spec["span"]
+    padded = bytearray(b"\xFF" * len(image))
+    padded[lo:hi] = monitor.memory[lo:hi]
+    path = tmp_path / "old.bin"
+    path.write_bytes(bu._swap_block_order(padded))
+    if region == "program-mid":
+        with pytest.raises(ValueError, match="matching full image"):
+            bsl_service.create_flash_plan("fake", region, path, "28f200", "upper")
+        return
+    plan = bsl_service.create_flash_plan("fake", region, path, "28f200", "upper")
+    assert bsl_service.flash_dry_run(plan, print) == 0
+    assert bsl_service.flash_arm(plan, print, backup_dir=tmp_path) == 0
+    assert monitor.memory == bu._swap_block_order(image)
+
+
+def test_partial_program_respects_retained_disabled_switch(monkeypatch, tmp_path):
+    donor = _valid_image()
+    monitor = _Monitor(donor, bu.FLASH_REGIONS["program-high"])
+    monitor.memory[0x205C] = 0xFF
+    monitor.memory[0x2050] ^= 1
+    monkeypatch.setattr(bu, "_bsl", lambda _args: monitor)
+    path = tmp_path / "source.bin"
+    path.write_bytes(donor)
+    plan = bsl_service.create_flash_plan("fake", "program-high", path, "28f200", "upper")
+    assert bsl_service.flash_arm(plan, print, backup_dir=tmp_path) == 0
+    assert monitor.erased == [0x20000]
+    assert monitor.memory[0x205C] == 0xFF
+
+
+@pytest.mark.parametrize("region,change", [("program-high", 0x24000), ("program-mid", 0)])
+def test_valid_donor_cannot_leave_stale_program_crc(monkeypatch, tmp_path, region, change):
+    image = _valid_image()
+    monitor = _Monitor(image, bu.FLASH_REGIONS[region])
+    monkeypatch.setattr(bu, "_bsl", lambda _args: monitor)
+    donor = bytearray(image)
+    donor[change] ^= 1
+    path = tmp_path / "source.bin"
+    path.write_bytes(bu.cks.correct_checksums(donor)[0])
+    plan = bsl_service.create_flash_plan("fake", region, path, "28f200", "upper", fix_checksums=True)
+    log = []
+    assert bsl_service.flash_arm(plan, log.append, backup_dir=tmp_path) == 1
+    assert any("outside the selected region" in message for message in log)
+    assert monitor.erased == []
+
+
+def test_program_low_correction_uses_retained_bytes_and_only_writes_its_sector(monkeypatch, tmp_path):
+    donor = _valid_image()
+    monitor = _Monitor(donor, bu.FLASH_REGIONS["program-low"])
+    monitor.memory[0x20000] ^= 1
+    expected = bu.cks.correct_checksums(bu._swap_block_order(monitor.memory))[0]
+    monkeypatch.setattr(bu, "_bsl", lambda _args: monitor)
+    path = tmp_path / "source.bin"
+    path.write_bytes(donor)
+    plan = bsl_service.create_flash_plan("fake", "program-low", path, "28f200", "upper", fix_checksums=True)
+    assert bsl_service.flash_arm(plan, print, backup_dir=tmp_path) == 0
+    assert monitor.erased == [0x2000]
+    assert monitor.memory == bu._swap_block_order(expected)
+
+
+@pytest.mark.parametrize("region,offset", [
+    ("all", 0x6350), ("program-low", 0x6350), ("tune", 0x14000), ("boot", 0x4000)])
+def test_unavailable_or_invalid_enabled_checksum_blocks_preview(tmp_path, region, offset):
+    bad = bytearray(_valid_image())
+    bad[offset] ^= 1
+    path = tmp_path / "source.bin"
+    path.write_bytes(bad)
+    plan = bsl_service.create_flash_plan("fake", region, path, "28f200", "upper")
+    assert bsl_service.flash_dry_run(plan, print) == 1
+    forced = bsl_service.create_flash_plan("fake", region, path, "28f200", "upper", force=True)
+    assert bsl_service.flash_dry_run(forced, print) == 0

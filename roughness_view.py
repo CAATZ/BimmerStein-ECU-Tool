@@ -4,7 +4,7 @@ import gui_language as ui_language
 from bisect import bisect_left
 import math
 
-from PyQt5.QtCore import QPointF, QRectF, Qt
+from PyQt5.QtCore import QEvent, QPointF, QRectF, Qt
 from PyQt5.QtGui import QColor, QPainter, QPainterPath, QPen
 from PyQt5.QtWidgets import QGridLayout, QLabel, QStackedWidget, QVBoxLayout, QWidget
 
@@ -22,6 +22,7 @@ class _RoughnessChart(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
+        painter.setRenderHint(QPainter.TextAntialiasing)
         painter.fillRect(self.rect(), QColor("#1e1e1e"))
         if self.view.mode == "box":
             self._paint_boxes(painter)
@@ -37,16 +38,21 @@ class _RoughnessChart(QWidget):
                             for text in ("Current", "History only")) + 16
         count_width = max(metrics.horizontalAdvance(ui_language.tr("Samples")),
                           metrics.horizontalAdvance(ui_language.tr("{0} (collecting)", 3))) + 14
-        chart = QRectF(left, line + 12,
+        heading = ui_language.tr("Last 30 s of samples · Signed roughness / unitless")
+        heading_rect = QRectF(4, 2, max(1, self.width() - 8),
+                              metrics.boundingRect(0, 0, max(1, self.width() - 8), 0,
+                                                   Qt.TextWordWrap, heading).height())
+        columns_top = heading_rect.bottom() + 4
+        chart_top = columns_top + line + 8
+        chart = QRectF(left, chart_top,
                        max(1, self.width() - left - current_width - count_width - 12),
-                       max(1, self.height() - line * 2 - 24))
+                       max(1, self.height() - chart_top - line - 12))
         current_x = chart.right() + 8
         count_x = current_x + current_width
         painter.setPen(QColor("#aaaaaa"))
-        painter.drawText(QRectF(left, 2, chart.width(), line), Qt.AlignLeft,
-                         ui_language.tr("Last 30 s of samples · Signed roughness / unitless"))
-        painter.drawText(QRectF(current_x, 2, current_width, line), Qt.AlignCenter, ui_language.tr("Current"))
-        painter.drawText(QRectF(count_x, 2, count_width, line), Qt.AlignCenter, ui_language.tr("Samples"))
+        painter.drawText(heading_rect, Qt.AlignLeft | Qt.TextWordWrap, heading)
+        painter.drawText(QRectF(current_x, columns_top, current_width, line), Qt.AlignCenter, ui_language.tr("Current"))
+        painter.drawText(QRectF(count_x, columns_top, count_width, line), Qt.AlignCenter, ui_language.tr("Samples"))
         for fraction in (0, .25, .5, .75, 1):
             x = chart.left() + fraction * chart.width()
             painter.setPen(QPen(QColor("#777777" if fraction == .5 else "#333333"),
@@ -94,7 +100,7 @@ class _RoughnessChart(QWidget):
                 for value in summary.outliers:
                     painter.drawEllipse(QPointF(x_at(value), y), 2, 2)
             elif not summary.count:
-                painter.setPen(QColor("#888888"))
+                painter.setPen(QColor("#aaaaaa"))
                 painter.drawText(QRectF(chart.left(), y - line / 2, chart.width(), line),
                                  Qt.AlignCenter, ui_language.tr("No samples"))
             if current is not None:
@@ -173,7 +179,7 @@ class RoughnessView(QWidget):
         self.box_summaries = tuple(BoxSummary(0) for _ in range(6))
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(4)
+        layout.setSpacing(8)
         self.chart = _RoughnessChart(self)
         layout.addWidget(self.chart, 1)
         self.footer = QStackedWidget()
@@ -181,6 +187,7 @@ class RoughnessView(QWidget):
             "Box: Q1–Q3 · line: median · whiskers: actual samples within 1.5×IQR\n"
             "Dots: outliers · white diamond: current value · fewer than 4 samples: collecting"))
         legend.setStyleSheet("color:#aaaaaa;")
+        legend.setWordWrap(True)
         self.footer.addWidget(legend)
         values_page = QWidget()
         self._labels = QGridLayout(values_page)
@@ -206,6 +213,26 @@ class RoughnessView(QWidget):
         return max(metrics.horizontalAdvance(f"{-self.scale_max:g}"),
                    metrics.horizontalAdvance(f"{-self.scale_max / 2:g}")) + 12, 12
 
+    def _fit_footer(self):
+        if not hasattr(self, "footer"):
+            return
+        width = max(1, self.contentsRect().width())
+        height = max(max(page.minimumSizeHint().height(), page.heightForWidth(width))
+                     if page.hasHeightForWidth() else page.sizeHint().height()
+                     for page in (self.footer.widget(0), self.footer.widget(1)))
+        if self.footer.minimumHeight() != height or self.footer.maximumHeight() != height:
+            self.footer.setFixedHeight(height)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_footer()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.FontChange and hasattr(self, "chart"):
+            self.chart.setMinimumHeight(max(190, self.fontMetrics().lineSpacing() * 12))
+            self._fit_footer()
+
     def _value_fraction(self, value):
         return (value + self.scale_max) / (2 * self.scale_max)
 
@@ -229,6 +256,7 @@ class RoughnessView(QWidget):
                 description += ui_language.tr("; collecting")
             descriptions.append(description)
         self.chart.setAccessibleDescription(ui_language.tr("Signed roughness, unitless.") + " " + ". ".join(descriptions))
+        self._fit_footer()
         self.chart.update()
 
     def set_mode(self, mode):
@@ -236,6 +264,7 @@ class RoughnessView(QWidget):
             raise ValueError("roughness display mode must be box or trend")
         self.mode = mode
         self.footer.setCurrentIndex(0 if mode == "box" else 1)
+        self._fit_footer()
         self.chart.update()
 
     def reset(self):

@@ -728,7 +728,8 @@ class DS2Interface:
         # anything else is a NAK from the ECU
         status = resp[2]
         context["status"] = status
-        if status not in ((0xA0,) if command in (
+        clear_command = command in (DS2Commands.CLEAR_DTC, DS2Commands.CLEAR_ADAPT)
+        if status not in ((0xA0,) if clear_command or command in (
                 DS2Commands.FLASH_OP, DS2Commands.ACTUATOR_TEST, DS2Commands.DIAGNOSE_END,
                 DS2Commands.START_SYSTEMCHECK, DS2Commands.STOP_SYSTEMCHECK,
                 DS2Commands.READ_SYSTEMCHECK)
@@ -740,6 +741,8 @@ class DS2Interface:
                 status=status,
                 response=resp,
             )
+        if clear_command and len(resp) != 4:
+            raise DS2Error("Unexpected data in the ECU clear response.")
 
         if pending_program is not None and (status != 0xA0 or len(resp) != args[4] + 4):
             raise DS2Error("readback recovery response has an unexpected status or length")
@@ -1004,7 +1007,16 @@ class DS2Interface:
         0xA0 ACK (empty payload).
         """
         payload = bytes([sub1]) if sub2 is None else bytes([sub1, sub2])
-        return self.execute(DS2Commands.CLEAR_ADAPT, payload)
+        # BMW ADAPT_LOESCHEN and ADAP_SELEKTIV_LOESCHEN repeat on BUSY.
+        # Bound that loop and never resend after a missing or ambiguous reply.
+        for _attempt in range(32):
+            try:
+                return self.execute(DS2Commands.CLEAR_ADAPT, payload)
+            except DS2NegativeResponse as error:
+                if (error.command != DS2Commands.CLEAR_ADAPT or error.status != 0xA1
+                        or len(error.response) != 4):
+                    raise
+        raise DS2Error("The ECU remained busy during the adaptation reset.")
 
     def status(self) -> bytes:
         """0x0D status command — returns 69-byte ECU status payload."""

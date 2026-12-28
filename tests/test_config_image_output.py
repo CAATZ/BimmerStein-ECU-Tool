@@ -53,6 +53,7 @@ def test_file_review_and_immediate_export_use_the_saved_bytes(window, monkeypatc
     assert reviewed[0][:3] == (image, saved.name, False)
     assert exported.read_bytes() == saved.read_bytes() == image
     assert base.read_bytes() == source and not window._backup_mgr.entries
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.Yes)
     window.btn_config_close.click()
     assert receipt.isHidden() and not window._config_live_actions.isHidden()
 

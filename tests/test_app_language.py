@@ -8,7 +8,7 @@ import pytest
 pytest.importorskip("PyQt5")
 from PyQt5.QtCore import QPoint, QSettings, QTimer
 from PyQt5.QtGui import QFont
-from PyQt5.QtWidgets import QApplication, QComboBox, QDialogButtonBox, QLineEdit
+from PyQt5.QtWidgets import QApplication, QComboBox, QDialogButtonBox, QLineEdit, QPushButton
 from PyQt5.QtWidgets import QLabel, QMenu, QMessageBox, QStyle, QStyleOptionComboBox
 
 import gui
@@ -26,6 +26,7 @@ def localized_window(qapp, monkeypatch, tmp_path):
     yield qapp, window, settings
     window._log_file = None
     window._ds2 = None
+    monkeypatch.setattr(window, "_confirm_close_drafts", lambda: True)
     window.close()
     gui_language.apply_language("en")
 
@@ -63,8 +64,7 @@ def test_language_setting_cancel_queue_and_persistence(localized_window):
         dialog = app.activeModalWidget()
         selector = dialog.findChild(QComboBox)
         selector.setCurrentIndex(selector.findData(tag))
-        buttons = dialog.findChild(QDialogButtonBox)
-        buttons.button(QDialogButtonBox.Save if accept else QDialogButtonBox.Cancel).click()
+        dialog.findChild(QPushButton, "settings_save" if accept else "settings_cancel").click()
 
     QTimer.singleShot(0, lambda: choose("fr-FR", False))
     window._show_transfer_settings()
@@ -75,7 +75,9 @@ def test_language_setting_cancel_queue_and_persistence(localized_window):
     assert gui_language.language() == "en"
     assert settings.value(gui_language.PREFERENCE) == "es-MX"
     window._task_busy = False
+    window._post_write_cycle_pending = True
     window._apply_requested_language()
+    assert window._post_write_cycle_pending
     assert window.btn_transfer_settings.text() == "Configuración…"
     assert window.tabs.tabText(0).strip() == "Programación"
     assert window.tabs.currentWidget() is page and draft.text() == "Settings"
@@ -284,6 +286,17 @@ def test_adaptation_labels_follow_locale_and_preserve_measurements(localized_win
     family = window._ms42_ms43_adapt_values
     assert family.item(0, 0).text() == gui_language.tr(original)
     assert family.item(0, 1).text() == "1.25" and family.item(0, 2).text() == "ms"
+
+
+def test_config_custom_value_keeps_source_when_translated(localized_window):
+    _, window, _ = localized_window
+    combo = gui.ConfigValueCombo(window)
+    window._request_language("fr-FR")
+    combo.addItem("Custom (0xA7)")
+    for tag in ("fr-FR", "es-MX", "en"):
+        window._request_language(tag)
+        assert combo.currentText() == gui_language.tr("Custom (0x{0})", "A7")
+        assert combo.currentData() == "Custom (0xA7)"
 
 
 def test_config_placeholder_is_never_an_edit(localized_window):

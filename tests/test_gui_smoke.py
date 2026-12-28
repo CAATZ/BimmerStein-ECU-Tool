@@ -1,3 +1,4 @@
+import hashlib
 import os
 import sys
 import json
@@ -2059,7 +2060,7 @@ def test_flash_read_saves_to_bins_before_optional_copy(
         monkeypatch.setattr(w, "_confirm_ram_read", lambda: True)
         monkeypatch.setattr(w, "_ds2_read", read)
         monkeypatch.setattr(w, "_native_fast_read_with_fallback", read)
-        monkeypatch.setattr(w, "_run_via_softbsl", lambda op, log, progress: op("port", progress, log))
+        monkeypatch.setattr(w, "_run_via_softbsl", lambda op, log, progress, **kw: op("port", progress, log))
         monkeypatch.setattr(gui.softbsl_service, "read_image", lambda port, which, *a, **kw: read(which))
         monkeypatch.setattr(gui.softbsl_service, "read_boot_recovery", lambda session, which, *a: read(which))
 
@@ -2099,9 +2100,11 @@ def test_flash_read_saves_to_bins_before_optional_copy(
                 staticmethod(lambda *args, **kwargs:
                              pytest.fail("No must not open the save dialog")))
 
+        messages = []
         def sync_run_task(task, on_success=None, on_failure=None):
             try:
-                result = task(lambda *args, **kwargs: None, lambda *args, **kwargs: None)
+                result = task(lambda msg, level="info": messages.append((msg, level)),
+                              lambda *args, **kwargs: None)
             except Exception as error:
                 if on_failure:
                     on_failure(error)
@@ -2114,6 +2117,8 @@ def test_flash_read_saves_to_bins_before_optional_copy(
 
         w._on_read(mode)
 
+        assert ("Source checksum verification failed.", "warn") in messages
+        assert not any("Read and validated" in text for text, _ in messages)
         assert events == [("read", mode), ("archive", mode), ("prompt", mode)]
         assert archived["data"] == data
         assert archived["mode"] == mode
@@ -3033,7 +3038,11 @@ def test_gui_has_free_port_owner_that_works():
         w.close()
 
 
-def test_direct_tap_disables_echo_and_locks_connection_controls(monkeypatch):
+@pytest.mark.parametrize("hook,pending,entry", [
+    (None, False, None), ("V2", False, None), ("V2", True, None),
+    ("V4", False, None), ("V4", True, "normal"), ("V4", True, "direct"), ("V4", True, None),
+])
+def test_direct_tap_disables_echo_and_locks_connection_controls(monkeypatch, hook, pending, entry):
     import io
 
     app, w = _gui()
@@ -3042,6 +3051,9 @@ def test_direct_tap_disables_echo_and_locks_connection_controls(monkeypatch):
     closed = []
     log_starts = []
     recovery_probes = []
+    door_probes = []
+    software_id = "1406464" if hook == "V4" else "1437806"
+    compatibility = "0912" if hook == "V4" else "0960"
 
     class FakeDS2:
         def __init__(self, port, baud, verbose, echo):
@@ -3056,17 +3068,19 @@ def test_direct_tap_disables_echo_and_locks_connection_controls(monkeypatch):
 
         def identify(self):
             assert w._ds2 is None
-            return b"1437806" + b"\x00" * 20
+            return software_id.encode() + b"\x00" * 20
 
         def read_vin(self): return TEST_VIN
         def read_isn(self): return "5678"
 
         def read_mem(self, addr, length):
             import identity
+            if hook and addr == gui.ecu_info.BANK_MARKER_ADDR:
+                return bytes.fromhex("A5 5A 42 BD")
             if addr == 0x1000E: return b"12"
             if addr in (0x2007, 0x2013, 0x201F):
-                return b"0960"
-            if addr == 0x2025: return b"1437806"
+                return compatibility.encode()
+            if addr == 0x2025: return software_id.encode()
             if addr == 0x1CE0 and length == 15:
                 return b"1585\x00" + TEST_SERIAL.encode("ascii") + b"\x00"
             if addr == 0x1CE0: return b"1585\x00" + TEST_SERIAL.encode("ascii")
@@ -3092,6 +3106,11 @@ def test_direct_tap_disables_echo_and_locks_connection_controls(monkeypatch):
             "calguard_recovery_ready",
             lambda ds2, _log: recovery_probes.append(ds2) or True,
         )
+        monkeypatch.setattr(gui.softbsl_service, "probe_ms41_entry",
+                            lambda ds2, _log: recovery_probes.append(ds2) or entry)
+        monkeypatch.setattr(gui, "live_persistent_door_version",
+                            lambda reader, variant: door_probes.append((reader, variant)) or hook)
+        monkeypatch.setattr(w, "_ms41_clear_pending", lambda ecu_id: pending and ecu_id == software_id)
         monkeypatch.setattr(w, "_run_task", run_now)
         w.cb_port.clear(); w.cb_port.addItem("COM_TEST")
         w.chk_direct_tap.setChecked(True)
@@ -3101,9 +3120,13 @@ def test_direct_tap_disables_echo_and_locks_connection_controls(monkeypatch):
         assert w._ds2.operation_check is None
         assert closed == []
         assert log_starts == [True]
-        assert w._ecu_program_compatibility_id == "0960"
-        assert recovery_probes == [w._ds2]
-        assert w._ecu_calguard_recovery_ready is True
+        assert w._ecu_program_compatibility_id == compatibility
+        variant = "MS41.2" if hook == "V4" else "MS41.1"
+        assert door_probes == ([(w._ds2.read_mem, variant)] if hook else [])
+        probe = pending or not hook
+        assert recovery_probes == ([w._ds2] if probe else [])
+        assert w._ecu_calguard_recovery_ready is (entry == "direct" if hook == "V4" else probe)
+        assert w._ms41_normal_entry is (entry == "normal")
         w._set_all_buttons_enabled(True)
         assert not w.cb_port.isEnabled()
         assert not w.chk_direct_tap.isEnabled()
@@ -3113,6 +3136,7 @@ def test_direct_tap_disables_echo_and_locks_connection_controls(monkeypatch):
         assert w.cb_port.isEnabled()
         assert w.chk_direct_tap.isEnabled()
         assert w._ecu_calguard_recovery_ready is False
+        assert w._ms41_v4_session is None
     finally:
         w.close()
 
@@ -3347,7 +3371,8 @@ def test_ms41_tune_prewrite_backup_archives_live_full_before_writing(
         cleanup_error = gui.softbsl_service.SoftBSLRecoveryStateError(
             "read cleanup unconfirmed", read_data=original)
 
-        def read(which, log, progress):
+        def read(which, log, progress, **options):
+            assert options == {"route": route, "entry_mode": entry_mode}
             events.append(("read", which))
             if backup == "cleanup_error":
                 raise cleanup_error
@@ -3516,7 +3541,7 @@ def test_stopping_inactive_live_data_does_not_log_false_polling_message(monkeypa
         w.close()
 
 
-def test_patches_tab_lists_the_ms41_3_patches():
+def test_patches_tab_lists_the_ms41_3_patches(qapp):
     app, w = _gui()
     try:
         w._set_patch_base(ref("MS41.3"), "test")
@@ -3526,9 +3551,9 @@ def test_patches_tab_lists_the_ms41_3_patches():
         assert len(w._patch_checkboxes) == 7   # 7 user-facing MS41.3 patches
         pending_badges = {
             label.text()
-            for label in w._patch_rows["ignition_cut_v23"].findChildren(gui.QLabel)
+            for label in w._patch_rows["ignition_cut_v33"].findChildren(gui.QLabel)
         }
-        assert "V23" in pending_badges
+        assert "V33" in pending_badges
         assert "Needs testing" in pending_badges
         assert "HIGHLY EXPERIMENTAL" in pending_badges
         calguard_badges = {
@@ -3546,10 +3571,11 @@ def test_patches_tab_lists_the_ms41_3_patches():
         assert not w._patch_checkboxes["softbsl_loader"].isChecked()
         w._patch_checkboxes["cal_guard"].setChecked(True)
         assert w._patch_checkboxes["softbsl_loader"].isChecked()
-        assert "0x3992A" not in w._patch_checkboxes["ignition_cut_v23"].toolTip()
-        assert "Independent ignition-cut limiter" in (
-            w._patch_checkboxes["ignition_cut_v23"].toolTip())
+        assert "0x3992A" not in w._patch_checkboxes["ignition_cut_v33"].toolTip()
+        assert "Progressive or hard spark cut" in (
+            w._patch_checkboxes["ignition_cut_v33"].toolTip())
     finally:
+        w._confirm_close_drafts = lambda: True  # Discard the synthetic patch selection.
         w.close()
 
 
@@ -3578,11 +3604,11 @@ def test_vanos_can_upgrade_from_the_patches_tab(variant, old_id, current_id):
         w.close()
 
 
-def test_patches_tab_warns_for_every_explicitly_untested_patch(monkeypatch):
+def test_patches_tab_warns_for_every_explicitly_untested_patch(qapp, monkeypatch):
     app, w = _gui()
     try:
         w._set_patch_base(ref("MS41.3"), "test")
-        w._patch_checkboxes["ignition_cut_v23"].setChecked(True)
+        w._patch_checkboxes["ignition_cut_v33"].setChecked(True)
         shown = {}
 
         def warning(_parent, title, message, *_args):
@@ -3596,30 +3622,63 @@ def test_patches_tab_warns_for_every_explicitly_untested_patch(monkeypatch):
         assert "marked untested" in shown["message"]
         assert "Ignition Cut" in shown["message"]
         assert "HIGHLY EXPERIMENTAL" in shown["message"]
-        assert "configured fixed pulse width" in shown["message"]
+        assert "configured percentage correction" in shown["message"]
         assert "fuel-adaptation and diagnostic guards" in shown["message"]
         assert "offline exact-byte verified" in shown["message"]
         assert "not vehicle-validated" in shown["message"]
         assert "Never use it on a car with catalytic converters" in shown["message"]
     finally:
+        w._confirm_close_drafts = lambda: True  # Discard the synthetic patch selection.
         w.close()
 
 
-def test_patch_dependency_is_labeled_and_selected_automatically():
+def test_protected_top_driver_upgrade_and_incomplete_guard_controls():
+    from engines.patcher import patch_ms41
+    import patch_service
+    app, w = _gui()
+    try:
+        driver, _ = patch_ms41.build(ref("MS41.3"), ["amd_flash_v4"], allow_deprecated=True)
+        old, _ = patch_ms41.build(driver, ["top_ds2_guard"], marker="T")
+        w._set_patch_base(old, "protected")
+        assert not w.findChild(QPushButton, "patch_remove_amd_flash_v4").isEnabled()
+        current = w._patch_checkboxes["amd_flash"]
+        assert current.isEnabled()
+        current.click()
+        assert current.isChecked() and w.btn_patches_build.isEnabled()
+        upgraded, _ = w._build_patch_image(["amd_flash"])
+        patches = patch_service.definitions()
+        assert patch_service.is_applied(upgraded, patches["amd_flash"])
+        assert patch_service.is_applied(upgraded, patches["top_ds2_guard"])
+
+        image, _ = patch_service.build_image(ref("MS41.3"), ["softbsl_loader", "cal_guard"])
+        delay = patch_ms41.startup_wait_definition(patches)
+        damaged = bytearray(image)
+        damaged[delay["edits"][0]["off"]] ^= 1
+        w._set_patch_base(damaged, "partial")
+        assert w._patch_status_labels["cal_guard"].text() == "Incomplete"
+        assert not w._patch_rows["cal_guard"].findChild(QPushButton, "patch_remove_cal_guard").isEnabled()
+        w._set_patch_base(patch_ms41.revert(image, delay), "absent")
+        assert w._patch_status_labels["cal_guard"].text() == "Incomplete"
+        assert w._patch_rows["cal_guard"].findChild(QPushButton, "patch_remove_cal_guard").isEnabled()
+    finally:
+        w.close()
+
+
+def test_patch_dependency_is_labeled_and_selected_automatically(qapp):
     app, w = _gui()
     try:
         w._set_patch_base(ref("MS41.3"), "test")
-        launch = w._patch_checkboxes["launch_control_v20"]
-        ignition = w._patch_checkboxes["ignition_cut_v23"]
+        launch = w._patch_checkboxes["launch_control_v30"]
+        ignition = w._patch_checkboxes["ignition_cut_v33"]
 
         labels = {
             label.text()
-            for label in w._patch_rows["launch_control_v20"].findChildren(gui.QLabel)
+            for label in w._patch_rows["launch_control_v30"].findChildren(gui.QLabel)
         }
-        assert "V20" in labels
+        assert "V30" in labels
         assert "Needs testing" in labels
-        assert "Requires: Ignition Cut V23" in labels
-        assert "Required patch: Ignition Cut V23" in launch.toolTip()
+        assert "Requires: Ignition Cut V33" in labels
+        assert "Required patch: Ignition Cut V33" in launch.toolTip()
 
         launch.setChecked(True)
         assert launch.isChecked()
@@ -3637,61 +3696,64 @@ def test_patch_dependency_is_labeled_and_selected_automatically():
             ref("MS41.3"), ["ignition_cut_v22"], allow_deprecated=True)
         w._set_patch_base(installed, "installed-v22")
         assert not w._patch_checkboxes["ignition_cut_v22"].isEnabled()
-        w._patch_checkboxes["launch_control_v20"].setChecked(True)
-        assert w._patch_checkboxes["ignition_cut_v23"].isChecked()
+        w._patch_checkboxes["launch_control_v30"].setChecked(True)
+        assert w._patch_checkboxes["ignition_cut_v33"].isChecked()
         assert w.btn_patches_build.isEnabled()
     finally:
+        w._confirm_close_drafts = lambda: True  # Discard the synthetic patch selection.
         w.close()
 
 
-def test_patch_dependency_never_removes_a_conflicting_selection(monkeypatch):
+def test_patch_dependency_never_removes_a_conflicting_selection(qapp, monkeypatch):
     app, w = _gui()
     try:
         w._set_patch_base(ref("MS41.3"), "test")
         monkeypatch.setattr(
             gui.patch_service,
             "collisions",
-            lambda selected: {"ignition_cut_v23"}
-            if "launch_control_v20" in selected else set(),
+            lambda selected: {"ignition_cut_v33"}
+            if "launch_control_v30" in selected else set(),
         )
 
-        launch = w._patch_checkboxes["launch_control_v20"]
+        launch = w._patch_checkboxes["launch_control_v30"]
         launch.setChecked(True)
 
         assert launch.isChecked()
-        assert not w._patch_checkboxes["ignition_cut_v23"].isChecked()
+        assert not w._patch_checkboxes["ignition_cut_v33"].isChecked()
         assert not w.btn_patches_build.isEnabled()
         assert "Required patch unavailable" in w.btn_patches_build.toolTip()
     finally:
+        w._confirm_close_drafts = lambda: True  # Discard the synthetic patch selection.
         w.close()
 
 
-def test_installed_dependency_remove_button_is_blocked_by_launch_control():
+def test_installed_dependency_remove_button_is_blocked_by_launch_control(qapp):
     import patch_service
 
     app, w = _gui()
     try:
         combined, _ = patch_service.build_image(
-            ref("MS41.3"), ["ignition_cut_v23", "launch_control_v20"]
+            ref("MS41.3"), ["ignition_cut_v33", "launch_control_v30"]
         )
         w._set_patch_base(combined, "dependency-removal-test")
 
-        buttons = w._patch_rows["ignition_cut_v23"].findChildren(QPushButton)
+        buttons = w._patch_rows["ignition_cut_v33"].findChildren(QPushButton)
         remove = next(button for button in buttons if button.text() == "✕ Remove")
         labels = {
             label.text()
-            for label in w._patch_rows["ignition_cut_v23"].findChildren(gui.QLabel)
+            for label in w._patch_rows["ignition_cut_v33"].findChildren(gui.QLabel)
         }
         assert remove.isEnabled() is False
-        assert "Launch Control V20" in remove.toolTip()
-        assert "Used by: Launch Control V20" in labels
+        assert "Launch Control V30" in remove.toolTip()
+        assert "Used by: Launch Control V30" in labels
         used_by = next(
             label
-            for label in w._patch_rows["ignition_cut_v23"].findChildren(gui.QLabel)
-            if label.text() == "Used by: Launch Control V20"
+            for label in w._patch_rows["ignition_cut_v33"].findChildren(gui.QLabel)
+            if label.text() == "Used by: Launch Control V30"
         )
-        assert "Launch Control V20" in used_by.toolTip()
+        assert "Launch Control V30" in used_by.toolTip()
     finally:
+        w._confirm_close_drafts = lambda: True  # Discard the synthetic patch selection.
         w.close()
 
 
@@ -3717,7 +3779,7 @@ def test_installed_dependency_badge_collapses_multiple_patch_names():
         w.close()
 
 
-def test_patches_tab_removes_field_failed_v6_and_enables_current_ignition_cut(monkeypatch):
+def test_patches_tab_removes_field_failed_v6_and_enables_current_ignition_cut(qapp, monkeypatch):
     import patch_service
 
     app, w = _gui()
@@ -3728,7 +3790,7 @@ def test_patches_tab_removes_field_failed_v6_and_enables_current_ignition_cut(mo
 
         assert w._patch_checkboxes["ignition_cut_v6"].isChecked()
         assert not w._patch_checkboxes["ignition_cut_v6"].isEnabled()
-        assert not w._patch_checkboxes["ignition_cut_v23"].isEnabled()
+        assert not w._patch_checkboxes["ignition_cut_v33"].isEnabled()
         badges = {
             label.text()
             for label in w._patch_rows["ignition_cut_v6"].findChildren(gui.QLabel)
@@ -3745,10 +3807,11 @@ def test_patches_tab_removes_field_failed_v6_and_enables_current_ignition_cut(mo
         w._on_patch_remove("ignition_cut_v6")
 
         assert "ignition_cut_v6" not in w._patch_checkboxes
-        assert w._patch_checkboxes["ignition_cut_v23"].isEnabled()
+        assert w._patch_checkboxes["ignition_cut_v33"].isEnabled()
         assert w.btn_patches_build.isEnabled()
         assert "Removed ignition_cut_v6" in w.patches_log.toPlainText()
     finally:
+        w._confirm_close_drafts = lambda: True  # Discard the synthetic patch selection.
         w.close()
 
 
@@ -3856,7 +3919,7 @@ def test_identity_full_flash_read_auto_routes_archives_and_loads_editor(monkeypa
         routed = {}
         monkeypatch.setattr(
             w, "_read_image_auto",
-            lambda which, log_fn, progress_fn:
+            lambda which, log_fn, progress_fn, **options:
                 (routed.update(which=which), data)[1])
         entry = type("Entry", (), {"filename": "identity-full-read.bin"})()
         archived = {}
@@ -3959,8 +4022,7 @@ def test_identity_write_rewrites_only_sa1_and_persists_recovery(monkeypatch, tmp
         w._ecu_identity_source = bytes(image)
         w._show_identity(bytes(image), "live ECU")
         w.id_vin_custom.setText(TARGET_VIN)
-        monkeypatch.setattr(QInputDialog, "getText",
-                            staticmethod(lambda *a, **k: ("WRITE VIN", True)))
+        monkeypatch.setattr(gui, "typed_confirmation", lambda *a, **k: a[3] == "WRITE VIN")
         monkeypatch.setattr(gui, "IDENTITY_RECOVERY_DIR", str(tmp_path))
 
         original_sector = bytes(image[0x4000:0x6000])
@@ -4022,9 +4084,12 @@ def test_identity_write_on_top_rewrites_complete_fused_sa7(monkeypatch, tmp_path
         w._d2xx_ok = True
         w._ecu_identity_source = bytes(image)
         w._show_identity(bytes(image), "live ECU TOP")
+        w._update_softbsl_crossbank_button()
+        w.chk_xbank_preserve_identity.setChecked(True)
+        assert w._set_softbsl_crossbank_base(image, "working.bin", "file")
+        assert w.btn_recover_bottom.isEnabled()
         w.id_vin_custom.setText(TARGET_VIN)
-        monkeypatch.setattr(QInputDialog, "getText",
-                            staticmethod(lambda *a, **k: ("WRITE VIN", True)))
+        monkeypatch.setattr(gui, "typed_confirmation", lambda *a, **k: a[3] == "WRITE VIN")
         monkeypatch.setattr(gui, "IDENTITY_RECOVERY_DIR", str(tmp_path))
 
         original_sector = bytes(image[:0x10000])
@@ -4068,6 +4133,9 @@ def test_identity_write_on_top_rewrites_complete_fused_sa7(monkeypatch, tmp_path
         assert recovery_files[0].read_bytes() == original_sector
         assert w.id_vin_current.text() == TARGET_VIN
         assert w._identity_sector_data == target_sector
+        assert not w.btn_recover_bottom.isEnabled() and w._softbsl_image is None
+        assert w._set_softbsl_crossbank_base(image, "working.bin", "file")
+        assert identity.decode_identity(w._softbsl_image).vin == TARGET_VIN
     finally:
         w._ds2 = None
         w.close()
@@ -4278,6 +4346,12 @@ def test_softbsl_tab_loads_and_previews():
         assert "including its bootloader" in preview
         assert "BRICK-CLASS" not in preview
         assert "full bottom half" not in preview
+        assert not w.btn_softbsl_xbank.isEnabled()
+        w._ecu_softbsl_marker = "B"
+        w._update_softbsl_crossbank_button()
+        assert not w.btn_softbsl_xbank.isEnabled()
+        w._ecu_softbsl_hook_present = True
+        w._update_softbsl_crossbank_button()
         assert w.btn_softbsl_xbank.isEnabled() is True
 
         # A bottom image can be inspected, but can never arm the TOP-bank write.
@@ -4303,32 +4377,36 @@ def test_softbsl_crossbank_hands_off_connected_session(monkeypatch):
         w._ds2 = SimpleNamespace(close=lambda: closed.append(True))
         w.cb_port.addItem("COM_TEST")
         w.cb_port.setCurrentText("COM_TEST")
+        w._connection_port = "COM_TEST"
         w._port_owner.acquire("flasher")
+        w._ecu_softbsl_marker = "B"
+        w._ecu_softbsl_hook_present = True
         w._update_softbsl_crossbank_button()
         assert w.btn_softbsl_xbank.isEnabled() is True
-        monkeypatch.setattr(QInputDialog, "getText", lambda *a: ("", False))
+        monkeypatch.setattr(gui, "typed_confirmation", lambda *a: False)
         w._on_softbsl_cross_bank()
         assert not closed
         assert w._port_owner.owner == "flasher"
 
-        monkeypatch.setattr(QInputDialog, "getText", lambda *a: ("FLASH TOP", True))
+        monkeypatch.setattr(gui, "typed_confirmation", lambda *a: a[3] == "FLASH TOP")
         calls, progress, logs = [], [], []
         def cross_bank(*a, **kw):
             calls.append((a, kw))
             a[3]("guard @0x1FFC")
             for phase in ("erase", "program", "verify"):
                 kw["progress_cb"](1024, 262144, phase)
+            return True
         monkeypatch.setattr(gui.softbsl_service, "run_cross_bank", cross_bank)
         def run(task, on_success, on_failure):
             assert w._ds2 is None
             assert w._port_owner.owner == "softbsl"
-            task(lambda *a: logs.append(a), lambda *a: progress.append(a))
-            on_success(None)
+            on_success(task(lambda *a: logs.append(a), lambda *a: progress.append(a)))
             return True
         monkeypatch.setattr(w, "_run_state_changing_task", run)
         w._on_softbsl_cross_bank()
         assert closed == [True]
         assert calls[0][0][0] == "COM_TEST"
+        assert calls[0][0][2] is w._top_switch_prompt
         assert calls[0][1]["chip_family"] == "amd"
         assert (1024, 262144, "Writing backup bank") in progress
         assert (1024, 262144, "Verifying backup bank") in progress
@@ -4340,6 +4418,572 @@ def test_softbsl_crossbank_hands_off_connected_session(monkeypatch):
     finally:
         w._ds2 = None
         w.close()
+
+
+@pytest.fixture
+def connected_golden_top(monkeypatch):
+    app, w = _gui()
+    w.cb_port.addItem("COM_TEST")
+    w.cb_port.setCurrentText("COM_TEST")
+    w._connection_port = "COM_TEST"
+    w._port_owner.acquire("flasher")
+    w._ds2 = SimpleNamespace(close=lambda: None)
+    w._ecu_chip_sig = bytes.fromhex("e00e0d58f04ec084")
+    w._ecu_softbsl_marker = "T"
+    w._ecu_softbsl_hook_present = True
+    w._update_softbsl_crossbank_button()
+    monkeypatch.setattr(w, "_reopen_ds2_with_retry",
+                        lambda *a: pytest.fail("unexpected DS2 reconnect"))
+    try:
+        yield w
+    finally:
+        w._softbsl_write_recovery = None
+        w._ds2 = None
+        w.close()
+
+
+@pytest.fixture
+def connected_working_bottom(connected_golden_top, monkeypatch):
+    w = connected_golden_top
+    gui.configure_application(QApplication.instance())
+    w._ecu_softbsl_marker = "B"
+    w._d2xx_ok = False
+    w._update_softbsl_crossbank_button()
+    monkeypatch.setattr(gui, "typed_confirmation", lambda *args: args[3] == "FLASH TOP")
+    return w
+
+
+@pytest.mark.parametrize("stop_on", ["UPPER", "LOWER"])
+def test_read_top_requires_continue_and_puts_lower_before_cycle(
+        connected_working_bottom, monkeypatch, qtbot, stop_on):
+    from PyQt5.QtGui import QShowEvent
+    from tests.test_softbsl_top_backup import TOP, BankAgent
+
+    w = connected_working_bottom
+    warnings, saved = [], []
+    agent = BankAgent()
+    agent.top[:] = TOP
+    agent.read_range = lambda *a, **kw: bytes(agent.top)
+
+    def interact(box):
+        QApplication.sendEvent(box, QShowEvent())
+        assert box.defaultButton().text() == "Stop"
+        agent.switch(box.text())
+        box.button(QMessageBox.Cancel if stop_on in box.text() else QMessageBox.Ok).click()
+        return box.result()
+
+    def archive(data, name, **kw):
+        saved.append(data)
+        return SimpleNamespace(path=name)
+
+    monkeypatch.setattr(gui.softbsl_service, "_open_session", lambda *a, **kw: (agent.link, agent))
+    monkeypatch.setattr(w._backup_mgr, "add_data", archive)
+    monkeypatch.setattr(w, "_refresh_backup_table", lambda: None)
+    monkeypatch.setattr(QMessageBox, "exec_", interact)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *_: QMessageBox.Yes)
+    monkeypatch.setattr(QMessageBox, "critical", lambda *args: warnings.append(args[2]))
+    w._on_softbsl_read_top_base()
+    qtbot.waitUntil(lambda: not w._task_busy)
+    message, = warnings
+    assert message.index("LOWER before restarting") < message.index("Turn ignition OFF")
+    assert message.count("LOWER before restarting") == 1
+    assert not agent.resets and not agent.erases and not agent.link.is_open
+    assert saved == ([TOP] if stop_on == "LOWER" else [])
+    assert w._port_owner.is_free() and w._ds2 is None and w._softbsl_image is None
+
+
+@pytest.mark.parametrize("origin", ["graft", "file", "top", "changed", "hook"])
+def test_write_top_binds_only_grafted_bottom(connected_working_bottom, monkeypatch, origin):
+    w = connected_working_bottom
+    bottom = bytes(gui.softbsl_install.compose_persistent_target(ref("MS41.2"), marker="B")[0])
+    w._ecu_identity_source = bottom[:0x6100]
+    file = bytearray(bottom)
+    file[0x5CE5:0x5CEE] = b"900001234"
+    w.chk_xbank_preserve_identity.setChecked(origin != "file")
+    assert w._set_softbsl_crossbank_base(file, "base", "top" if origin == "top" else "file")
+    calls = []
+    def write(port, image, prompt, log, **kw):
+        calls.append((image, kw))
+        return True
+
+    monkeypatch.setattr(gui.softbsl_service, "run_cross_bank", write)
+    def run(task, on_success, on_failure):
+        on_success(task(w._log, lambda *_: None))
+        return True
+    monkeypatch.setattr(w, "_run_state_changing_task", run)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: QMessageBox.Ok)
+    if origin == "changed":
+        other = bytearray(w._ecu_identity_source)
+        other[gui.identity.AIF_OFF + 20] ^= 1
+        monkeypatch.setattr(gui, "typed_confirmation", lambda *a: setattr(w, "_ecu_identity_source", other) or True)
+    elif origin == "hook":
+        monkeypatch.setattr(gui, "typed_confirmation", lambda *a: setattr(w, "_ecu_softbsl_hook_present", False) or True)
+    w._on_softbsl_cross_bank()
+    if origin in ("changed", "hook"):
+        assert not calls and w._ds2 and w._port_owner.owner == "flasher"
+        return
+    (target, options), = calls
+    if origin == "graft":
+        assert options["expected_bottom_identity"] == bottom[:0x6100]
+        assert target[0x5CE5:0x5CEE] == bottom[0x5CE5:0x5CEE]
+    else:
+        assert "expected_bottom_identity" not in options
+        assert target[0x5CE5:0x5CEE] == b"900001234"
+
+
+def test_write_top_missing_confirmation_is_not_success(connected_working_bottom, monkeypatch):
+    w = connected_working_bottom
+    failures = []
+    monkeypatch.setattr(w, "_on_softbsl_crossbank_failure", failures.append)
+    w._top_write_complete(None)
+    assert len(failures) == 1 and "not confirmed" in str(failures[0])
+
+
+@pytest.mark.parametrize("event", ["success", "stop_upper", "close_upper", "escape_lower",
+                                   "retry", "retry_stop_lower", "exhausted", "end", "lost", "closed_retry"])
+def test_write_top_switch_and_live_recovery(connected_working_bottom, monkeypatch, qtbot, tmp_path, event):
+    from PyQt5.QtGui import QCloseEvent, QShowEvent
+    from PyQt5.QtTest import QTest
+    from tests.test_softbsl_top_backup import BOTTOM, TOP, BankAgent
+
+    w = connected_working_bottom
+    w._show_softbsl_image(TOP, "backup.bin")
+    agent = BankAgent()
+    sessions, prompts, warnings, failures = [], [], [], []
+
+    def enter(*args, **kw):
+        sessions.append(args[0])
+        return agent.link, agent
+
+    def interrupt(addr):
+        BankAgent.erase(agent, addr)
+        if event == "lost":
+            agent.link.close()
+        raise gui.softbsl_service.SoftBSLError("interrupted")
+
+    def interact(box):
+        if box.icon() == QMessageBox.Critical:
+            failures.append((box.text(), box.detailedText()))
+            return QMessageBox.Ok
+        prompts.append(box.text().splitlines()[0])
+        font = box.font()
+        font.setPointSize(14 if event == "retry" else 9)
+        box.setFont(font)
+        QApplication.sendEvent(box, QShowEvent())
+        assert box.defaultButton().text() == "Stop"
+        assert box.button(QMessageBox.Ok).text() == "Continue"
+        if event in ("success", "retry"):
+            box.resize(box.sizeHint())
+            assert box.grab().save(str(tmp_path / f"switch-{len(prompts)}.png"))
+            assert all(button.width() >= button.sizeHint().width() for button in box.buttons())
+        agent.switch(box.text())
+        if event == "close_upper":
+            QApplication.sendEvent(box, QCloseEvent())
+        elif event == "escape_lower" and not agent.upper:
+            QTest.keyClick(box, Qt.Key_Escape)
+        elif event == "stop_upper" or (event == "retry_stop_lower" and not agent.upper):
+            box.button(QMessageBox.Cancel).click()
+        else:
+            box.button(QMessageBox.Ok).click()
+        return box.result()
+
+    def warn(_parent, _title, body, buttons, default):
+        warnings.append(body)
+        if event == "closed_retry" and buttons & QMessageBox.Yes:
+            agent.link.close()
+        return QMessageBox.Yes if buttons & QMessageBox.Yes else QMessageBox.Cancel
+
+    monkeypatch.setattr(gui.softbsl_service, "_open_session", enter)
+    monkeypatch.setattr(QMessageBox, "exec_", interact)
+    monkeypatch.setattr(QMessageBox, "warning", warn)
+    monkeypatch.setattr(QMessageBox, "critical", lambda *args: warnings.append(args[2]))
+    retained = event in ("retry", "retry_stop_lower", "exhausted", "end", "closed_retry")
+    if retained or event == "lost":
+        agent.erase = interrupt
+    w._on_softbsl_cross_bank()
+    qtbot.waitUntil(lambda: not w._task_busy)
+    if retained:
+        assert agent.upper and agent.link.is_open and not agent.resets
+        assert "UPPER for retry" in warnings[0] and not failures
+        assert w._port_owner.owner == "softbsl" and w._softbsl_write_recovery.agent is agent
+        assert w.btn_native_recovery.isEnabled() and w.btn_end_recovery.isEnabled()
+        if event != "end":
+            if event != "exhausted":
+                del agent.erase
+            w._start_softbsl_flash_recovery()
+            qtbot.waitUntil(lambda: not w._task_busy)
+            assert "UPPER for retry" in warnings[1] and "LOWER" in warnings[1]
+        if event == "exhausted":
+            assert not w.btn_native_recovery.isEnabled() and w.btn_end_recovery.isEnabled()
+            assert "End recovery" in warnings[-1] and "LOWER" in warnings[-1]
+        if event in ("end", "exhausted"):
+            w._end_flash_recovery()
+            assert "LOWER before restarting" in warnings[-1] and not agent.resets
+    if event in ("success", "retry"):
+        assert not failures and agent.top == TOP and agent.resets == agent.ds2_reads == 1
+    elif event in ("stop_upper", "close_upper"):
+        assert "No erase was issued" in failures[0][0] and not agent.erases and not agent.resets
+    elif event in ("escape_lower", "retry_stop_lower"):
+        assert len(failures) == 1 and "TOP verified" in failures[0][0] and "LOWER" in failures[0][0]
+        assert "10 seconds" not in failures[0][1] and not agent.resets and agent.top == TOP
+    elif event in ("lost", "closed_retry"):
+        assert "LOWER" in failures[0][0] and "not ready" in failures[0][0]
+        assert "TOP verified" not in failures[0][0] and not agent.resets
+        assert bool(warnings) == (event == "closed_retry")
+    assert sessions == ["COM_TEST"] and agent.bottom == BOTTOM and not agent.link.is_open
+    assert w._softbsl_write_recovery is None and w._port_owner.is_free()
+
+
+def test_recover_bottom_uses_selected_top_once_and_preserves_file_identity_by_default(
+        connected_golden_top, monkeypatch):
+    w = connected_golden_top
+    base = ref("MS41.2")
+    top, _, _ = gui.softbsl_install.compose_persistent_target(base, marker="T")
+    w._ecu_identity_source = bytes(top)
+    calls = []
+    def read(port, scope, baud, pf, lf, chip_family):
+        calls.append((port, scope, chip_family))
+        return top
+    monkeypatch.setattr(gui.softbsl_service, "read_image", read)
+    monkeypatch.setattr(gui.softbsl_service, "read_cross_bank_image",
+                        lambda *a, **kw: pytest.fail("wrong direction"))
+    monkeypatch.setattr(w, "_run_via_softbsl", lambda op, log, progress, **kw: op("COM_TEST", progress, log))
+    monkeypatch.setattr(w, "_run_task", lambda task, on_success: on_success(task(None, None)))
+    assert not w.chk_xbank_preserve_identity.isChecked()
+    w._on_softbsl_read_top_base()
+    w._on_softbsl_read_top_base()
+    assert calls == [("COM_TEST", "full", "amd")]
+    assert w.btn_recover_bottom.isEnabled() and not w.btn_softbsl_xbank.isEnabled()
+    assert gui.softbsl_service.marker(w._softbsl_image) == "B"
+    assert "top_ds2_guard" not in w._softbsl_xbank_patch_ids
+    assert "from Golden TOP" in w._softbsl_preview.toPlainText()
+    backup = bytearray(base)
+    backup[0x5CE5:0x5CEE] = b"900001234"
+    assert w._set_softbsl_crossbank_base(backup, "working.bin", "file")
+    assert w._softbsl_image[0x5CE5:0x5CEE] == b"900001234"
+    assert "from the selected file" in w._softbsl_preview.toPlainText()
+    w.chk_xbank_preserve_identity.setChecked(True)
+    assert w._softbsl_image[0x5CE5:0x5CEE] == top[0x5CE5:0x5CEE]
+
+
+@pytest.mark.parametrize("origin", ["top", "graft", "file"])
+def test_recover_bottom_binds_original_top_only_when_its_identity_is_used(
+        connected_golden_top, monkeypatch, origin):
+    w = connected_golden_top
+    top = bytes(gui.softbsl_install.compose_persistent_target(ref("MS41.2"), marker="T")[0])
+    w._ecu_identity_source = top[:0x6100]
+    if origin == "top":
+        assert w._set_softbsl_crossbank_base(top, "Golden TOP", "top")
+    else:
+        backup = bytearray(top)
+        backup[0x5CE5:0x5CEE] = b"900001234"
+        w.chk_xbank_preserve_identity.setChecked(origin == "graft")
+        assert w._set_softbsl_crossbank_base(backup, "working.bin", "file")
+    calls = []
+    monkeypatch.setattr(gui, "typed_confirmation", lambda *a: True)
+    monkeypatch.setattr(gui.softbsl_service, "run_bottom_recovery",
+                        lambda port, target, prompt, log, **kw: calls.append((target, prompt, kw)))
+    def run(task, on_success, on_failure):
+        task(lambda *a: None, lambda *a: None)
+        on_success(True)
+        return True
+    monkeypatch.setattr(w, "_run_state_changing_task", run)
+    w._on_recover_bottom()
+    (target, prompt, options), = calls
+    assert prompt is w._bottom_switch_prompt
+    if origin == "file":
+        assert "expected_top_identity" not in options
+        assert target[0x5CE5:0x5CEE] == b"900001234"
+    else:
+        assert options["expected_top_identity"] == (top if origin == "top" else top[:0x6100])
+        assert target[0x5CE5:0x5CEE] == top[0x5CE5:0x5CEE]
+
+
+@pytest.mark.parametrize("origin,change", [
+    ("top", "serial"), ("graft", "aif"), ("top", "marker"),
+    ("file", "serial"), ("top", "unchanged"),
+])
+def test_recover_bottom_info_refresh_retires_only_stale_identity(
+        connected_golden_top, monkeypatch, origin, change):
+    w = connected_golden_top
+    top = bytes(gui.softbsl_install.compose_persistent_target(ref("MS41.2"), marker="T")[0])
+    w._ecu_identity_source = w._last_full_read = top
+    w._last_full_read_key = w._identity_connection_key()
+    w.chk_xbank_preserve_identity.setChecked(origin == "graft")
+    assert w._set_softbsl_crossbank_base(top, "base", "top" if origin == "top" else "file")
+    live = bytearray(top[:0x6100])
+    if change == "serial":
+        live[0x5CE5:0x5CEE] = b"900001234"
+    elif change == "aif":
+        live[gui.identity.AIF_OFF + 20] ^= 1
+    raw = b"\xa5\x5a\x42\xbd" if change == "marker" else top[0x5FFC:0x6000]
+    w._ds2 = SimpleNamespace(
+        identify=lambda: b"", read_vin=lambda: "", close=lambda: None,
+        read_mem=lambda addr, size: {gui.ecu_info.BANK_MARKER_ADDR: raw,
+                                    gui.ecu_info.DRV_SIG_ADDR: w._ecu_chip_sig}.get(addr, b""))
+    monkeypatch.setattr(w, "_read_new_info_fields", lambda *a: {})
+    monkeypatch.setattr(w, "_read_live_identity_source", lambda *a: live)
+    monkeypatch.setattr(w, "_run_task", lambda task, on_success: on_success(task(w._log, None)))
+    w._on_read_info()
+    assert w._ecu_identity_source == live
+    assert (w._last_full_read is not None) == (change == "unchanged")
+    if change == "unchanged" or origin == "file":
+        assert w.btn_recover_bottom.isEnabled()
+    else:
+        assert w._softbsl_image is None and not w.btn_recover_bottom.isEnabled()
+        monkeypatch.setattr(gui, "typed_confirmation", lambda *a: pytest.fail("stale identity"))
+        w._on_recover_bottom()
+
+
+@pytest.mark.parametrize("change", ["raw", "production", "none"])
+def test_recover_bottom_automatic_reopen_checks_same_port_unit(
+        connected_golden_top, monkeypatch, change):
+    w = connected_golden_top
+    top = bytes(gui.softbsl_install.compose_persistent_target(ref("MS41.2"), marker="T")[0])
+    w._ecu_identity_source = top[:0x6100]
+    w._last_ident_raw = b"A" * 42
+    live = bytearray(w._ecu_identity_source)
+    if change == "production":
+        live[gui.identity.PRODUCTION_OFF] ^= 1
+    closed = []
+    monkeypatch.setattr(w, "_reopen_ds2_with_retry",
+                        gui.MS41FlashGUI._reopen_ds2_with_retry.__get__(w))
+    monkeypatch.setattr(gui, "DS2Interface", lambda **kw: SimpleNamespace(
+        open=lambda: None, close=lambda: closed.append(True),
+        identify=lambda: b"B" * 42 if change == "raw" else w._last_ident_raw))
+    monkeypatch.setattr(w, "_read_live_identity_source", lambda *a: live)
+    monkeypatch.setattr(gui.softbsl_service, "read_image", lambda *a, **kw: top)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: QMessageBox.Ok)
+    monkeypatch.setattr(w, "_run_task", lambda task, on_success: on_success(task(w._log, None)))
+    w._use_connected_top()
+    if change == "none":
+        assert w.btn_recover_bottom.isEnabled() and not closed
+    else:
+        assert closed == [True] and w._ds2 is None and w._port_owner.is_free()
+        assert w._softbsl_image is None and w._last_full_read is None
+
+
+@pytest.mark.parametrize("action", ["continue", "stop", "escape", "close", "reject", "swap"])
+def test_recover_bottom_switch_requires_explicit_continue(connected_golden_top, monkeypatch, action):
+    from PyQt5.QtGui import QCloseEvent, QShowEvent
+    from PyQt5.QtTest import QTest
+    from tests.test_softbsl_bottom_recovery import BankAgent
+    w = connected_golden_top
+    w._d2xx_ok = False
+    top = bytes(gui.softbsl_install.compose_persistent_target(ref("MS41.2"), marker="T")[0])
+    w._ecu_identity_source = top[:0x6100]
+    assert w._set_softbsl_crossbank_base(top, "Golden TOP", "top")
+    agent = BankAgent((top, w._softbsl_image))
+    monkeypatch.setattr(gui.softbsl_service, "_open_session", lambda *a, **kw: (agent.link, agent))
+    def confirm(*a):
+        if action == "swap":
+            other = bytearray(top)
+            other[gui.identity.AIF_OFF + 20] ^= 1
+            agent.top = bytes(other)
+        return True
+    monkeypatch.setattr(gui, "typed_confirmation", confirm)
+    def interact(box):
+        assert action != "swap"
+        agent.switch(box.text())
+        QApplication.sendEvent(box, QShowEvent())
+        assert box.defaultButton().text() == "Stop"
+        assert box.button(QMessageBox.Ok).text() == "Continue"
+        if action == "escape":
+            QTest.keyClick(box, Qt.Key_Escape)
+        elif action == "close":
+            QApplication.sendEvent(box, QCloseEvent())
+        elif action == "reject":
+            box.reject()
+        else:
+            box.button(QMessageBox.Ok if action == "continue" else QMessageBox.Cancel).click()
+        return box.result()
+    monkeypatch.setattr(QMessageBox, "exec_", interact)
+    messages = []
+    monkeypatch.setattr(QMessageBox, "critical", lambda *a: messages.append(a[2]))
+    def run(task, on_success, on_failure):
+        try:
+            result = task(lambda *a: None, lambda *a: None)
+        except gui.softbsl_service.CrossBankSafetyError as exc:
+            on_failure(exc)
+        else:
+            on_success(result)
+        return True
+    monkeypatch.setattr(w, "_run_state_changing_task", run)
+    w._on_recover_bottom()
+    if action == "continue":
+        assert agent.erases and agent.restarted and not messages
+    else:
+        assert not agent.erases and not agent.armed and agent.restarted == (action == "swap")
+        assert ("identity changed" if action == "swap" else "switch cancelled") in messages[0]
+        assert messages[0].count("Select Golden TOP before restarting") == 1
+    assert not agent.link.is_open and w._port_owner.is_free()
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_recover_bottom_unconfirmed_restart_has_one_warning(connected_golden_top, monkeypatch, retry):
+    w = connected_golden_top
+    message = "BOTTOM verified, but restart was not confirmed. Select Golden TOP before restarting."
+    error = gui.softbsl_service.SoftBSLRecoveryStateError(message)
+    shown = []
+    monkeypatch.setattr(QMessageBox, "critical", lambda *a: shown.append(a[2]))
+    assert w._acquire_softbsl_port(allow_handoff=True)
+    if retry:
+        w._softbsl_write_recovery = SimpleNamespace(
+            is_open=True, do_verify=True, operation="image", expected_bank="B")
+        def finalize(recovery, **kw):
+            recovery.is_open = False
+            raise error
+        def run(task, on_success, on_failure):
+            with pytest.raises(gui.softbsl_service.SoftBSLRecoveryStateError) as caught:
+                task(lambda *a: None, lambda *a: None)
+            on_failure(caught.value)
+        monkeypatch.setattr(gui.softbsl_service, "resume_write_recovery", finalize)
+        monkeypatch.setattr(w, "_run_state_changing_task", run)
+        w._start_softbsl_flash_recovery(confirmed=True)
+    else:
+        w._bottom_recovery_failed(error)
+    assert shown == [message]
+    assert w._softbsl_write_recovery is None and w._port_owner.is_free()
+
+
+@pytest.mark.parametrize("event", ["lost", "new_session", "calibration"])
+def test_recover_bottom_forgets_prepared_top_when_live_image_changes(
+        connected_golden_top, monkeypatch, event):
+    w = connected_golden_top
+    top = bytes(gui.softbsl_install.compose_persistent_target(ref("MS41.2"), marker="T")[0])
+    w._ecu_identity_source = w._last_full_read = top
+    w._last_full_read_key = w._identity_connection_key()
+    w._use_connected_top()
+    assert w.btn_recover_bottom.isEnabled()
+    if event == "calibration":
+        w._invalidate_current_full_read("calibration write started")
+    else:
+        sig = w._ecu_chip_sig
+        if event == "lost":
+            w._mark_ds2_reconnect_failed()
+            assert w._softbsl_image is None and w._port_owner.is_free()
+            w._connection_port = "COM_TEST"
+            w._port_owner.acquire("flasher")
+            w._ds2 = SimpleNamespace(close=lambda: None)
+        other = bytearray(top)
+        other[0x5CE5:0x5CEE] = b"900001234"
+        w._on_connected(chip_sig=sig, softbsl_marker_raw=top[0x5FFC:0x6000],
+                        softbsl_hook_present=True, identity_source=other)
+    w._set_all_buttons_enabled(True)
+    assert w.btn_softbsl_xbank_read.isEnabled() and not w.btn_recover_bottom.isEnabled()
+    assert w._last_full_read is None and w._softbsl_image is None
+    assert w._softbsl_xbank_base is None and not w._softbsl_preview.toPlainText()
+    monkeypatch.setattr(gui, "typed_confirmation", lambda *a: pytest.fail("stale BOTTOM target"))
+    w._on_recover_bottom()
+
+
+@pytest.mark.parametrize("refresh", ["before_read", "during_read", "handoff"])
+def test_recover_bottom_refresh_cannot_redirect_connected_adapter(
+        connected_golden_top, monkeypatch, refresh):
+    w = connected_golden_top
+    top = bytes(gui.softbsl_install.compose_persistent_target(ref("MS41.2"), marker="T")[0])
+    monkeypatch.setattr(gui.DS2Interface, "list_ports", staticmethod(lambda: ["COM_OTHER"]))
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: QMessageBox.Ok)
+    monkeypatch.setattr(w, "_run_state_changing_task", lambda *a, **kw: pytest.fail("wrong port"))
+    if refresh == "before_read":
+        w._refresh_ports()
+        monkeypatch.setattr(w, "_run_task", lambda *a, **kw: pytest.fail("wrong port"))
+        w._use_connected_top()
+    elif refresh == "during_read":
+        def read(task, on_success):
+            w._refresh_ports()
+            on_success(top)
+        monkeypatch.setattr(w, "_run_task", read)
+        w._use_connected_top()
+    else:
+        assert w._set_softbsl_crossbank_base(top, "Golden TOP", "top")
+        monkeypatch.setattr(gui, "typed_confirmation", lambda *a: w._refresh_ports() or True)
+        w._on_recover_bottom()
+    assert w._connection_port == "COM_TEST" and w.cb_port.currentText() == "COM_OTHER"
+    assert w._ds2 is not None and w._port_owner.owner == "flasher"
+    assert w._softbsl_image is None and not w.btn_recover_bottom.isEnabled()
+
+
+@pytest.mark.parametrize("failure", [None, "switch", "retained", "lost"])
+def test_recover_bottom_handoff_and_failure_direction(connected_golden_top, monkeypatch, failure):
+    w = connected_golden_top
+    image = bytearray(b"\xff" * 262144)
+    image[0x423C:0x4244] = w._ecu_chip_sig
+    image[0x5FFC:0x6000] = b"\xa5\x5a\x42\xbd"
+    w._show_softbsl_image(image, "working.bin")
+    assert w.btn_recover_bottom.isEnabled() and not w.btn_softbsl_xbank.isEnabled()
+    monkeypatch.setattr(gui, "typed_confirmation", lambda *a: False)
+    w._on_recover_bottom()
+    assert w._ds2 and w._port_owner.owner == "flasher"
+    monkeypatch.setattr(gui, "typed_confirmation", lambda *a: a[3] == "FLASH BOTTOM")
+    messages, progress = [], []
+    monkeypatch.setattr(QMessageBox, "critical", lambda *a: messages.append(a[2]))
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: messages.append(a[2]) or QMessageBox.Cancel)
+    def restore(port, target, prompt, log, chip_family, baud, progress_cb):
+        assert port == "COM_TEST" and chip_family == "amd" and target == image
+        assert not w._ds2 and w._port_owner.owner == "softbsl"
+        if failure == "switch":
+            raise gui.softbsl_service.CrossBankSafetyError("switch unchanged")
+        progress_cb(0, len(target), "erase")
+        if failure in ("retained", "lost"):
+            raise gui.softbsl_service.SoftBSLWriteRecoveryRequired(SimpleNamespace(
+                is_open=failure == "retained", expected_bank="B", retry_supported=True,
+                error=RuntimeError("stalled")))
+        progress_cb(len(target), len(target), "verify")
+        return True
+    def run(task, on_success, on_failure):
+        try:
+            result = task(lambda *a: None, lambda *a: progress.append(a[-1]))
+        except (gui.softbsl_service.CrossBankSafetyError,
+                gui.softbsl_service.SoftBSLWriteRecoveryRequired) as error:
+            on_failure(error)
+        else:
+            on_success(result)
+        w._set_all_buttons_enabled(True)
+        return True
+    monkeypatch.setattr(gui.softbsl_service, "run_bottom_recovery", restore)
+    monkeypatch.setattr(w, "_run_state_changing_task", run)
+    w._on_recover_bottom()
+    if failure == "retained":
+        assert "LOWER for retry" in messages[0]
+        assert w._port_owner.owner == "softbsl" and w._softbsl_write_recovery.expected_bank == "B"
+        assert w.btn_native_recovery.isEnabled() and w.btn_end_recovery.isEnabled()
+    else:
+        assert w._port_owner.is_free() and w._softbsl_image is None and w._ecu_softbsl_marker is None
+        if failure:
+            assert "Golden TOP before restarting" in messages[0]
+            assert "still open" not in messages[0]
+        else:
+            assert "Erasing BOTTOM" in progress and "Verifying BOTTOM" in progress
+
+
+@pytest.mark.parametrize("state", ["retry", "exhausted", "closed"])
+def test_end_recovery_without_ecu_or_ignition_cycle(connected_golden_top, monkeypatch, state):
+    w = connected_golden_top
+    w._acquire_softbsl_port(allow_handoff=True)
+    w._last_ident_raw = b"old ECU"
+    w._ecu_identity_source = b"old source"
+    calls = []
+    recovery = SimpleNamespace(is_open=state != "closed", retry_supported=state == "retry",
+                               close_after_confirmed_power_cycle=lambda: calls.append("close"))
+    w._softbsl_write_recovery = recovery
+    monkeypatch.setattr(w, "_run_task", lambda *a, **kw: pytest.fail("ending recovery contacted ECU"))
+    w._task_busy = True
+    w._end_flash_recovery()
+    assert not calls and not w._port_owner.is_free()
+    w._task_busy = False
+    w._set_all_buttons_enabled(True)
+    if state != "closed":
+        assert not w.btn_end_recovery.isHidden() and not w.btn_connect.isEnabled()
+        monkeypatch.setattr(QMessageBox, "warning", lambda *a: QMessageBox.Cancel)
+        w._end_flash_recovery()
+        assert not calls and w._softbsl_write_recovery is recovery
+        monkeypatch.setattr(QMessageBox, "warning", lambda *a: QMessageBox.Yes)
+        w._end_flash_recovery()
+        assert calls == ["close"]
+    assert w._port_owner.is_free() and w.btn_connect.isEnabled() and w.cb_port.isEnabled()
+    assert w._softbsl_write_recovery is None and w.btn_end_recovery.isHidden()
+    assert not w._last_ident_raw and w._ecu_identity_source is None and w._connection_port is None
 
 
 def test_softbsl_crossbank_failure_releases_port_and_shows_a17_recovery(monkeypatch):
@@ -4579,6 +5223,7 @@ def test_softbsl_handoff_waits_for_roughness_before_closing_ds2(monkeypatch):
         monkeypatch.setattr(QMessageBox, "warning", lambda *_args: QMessageBox.Ok)
         w.cb_port.clear()
         w.cb_port.addItem("COM_TEST")
+        w._connection_port = "COM_TEST"
         w._port_owner.acquire("flasher")
         w._ds2 = DS2()
         w._roughness_poller = poller = Poller()
@@ -5007,7 +5652,7 @@ def test_softbsl_install_factory_prompts_convert_picks_grafted_base(monkeypatch,
                             staticmethod(lambda *a, **k: (str(base), "")))
         # simulate a cached full read -> identity graft returns a grafted temp path + info
         info = type("I", (), {"serial": TEST_SERIAL, "isn4": TEST_ISN, "vin": TEST_VIN})()
-        monkeypatch.setattr(w, "_graft_softbsl_target", lambda p: ("/tmp/grafted.bin", info))
+        monkeypatch.setattr(w, "_graft_softbsl_target", lambda p, session: ("/tmp/grafted.bin", info))
         captured = {}
         monkeypatch.setattr(softbsl_install, "install_compose",
                             lambda port, base, wcg, ac, prompt, log, baud="low", progress_cb=None,
@@ -5065,7 +5710,7 @@ def test_softbsl_install_releases_port_if_graft_raises(monkeypatch, tmp_path):
         monkeypatch.setattr(QMessageBox, "critical", staticmethod(lambda *a, **k: None))
         monkeypatch.setattr(QFileDialog, "getOpenFileName",
                             staticmethod(lambda *a, **k: (str(base), "")))
-        def boom(p):
+        def boom(p, session):
             raise OSError("disk gone between the dialog and the read")
         monkeypatch.setattr(w, "_graft_softbsl_target", boom)
         called = {}
@@ -5313,7 +5958,8 @@ def test_bins_c167_handoff_selects_matching_bsl_family_without_io(family, tmp_pa
     try:
         path = tmp_path / "calibration.bin"
         path.write_bytes(_c167_image(family, False))
-        monkeypatch.setattr(w, "_selected_backup", lambda: SimpleNamespace(path=str(path)))
+        entry = SimpleNamespace(path=str(path), sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+        monkeypatch.setattr(w, "_selected_backup", lambda: entry)
         monkeypatch.setattr(w, "_acquire_bsl_port", lambda: pytest.fail("local handoff opened hardware"))
         w._on_backup_open_in_bsl()
         assert w.cb_bsl_family.currentText() == family
@@ -5619,6 +6265,43 @@ def test_bsl_dry_run_populates_preview_and_gates_arm(tmp_path):
         w.close()
 
 
+def test_bsl_preview_binds_bins_digest_and_clears_failed_retry(tmp_path, monkeypatch):
+    app, w = _gui()
+    try:
+        path = tmp_path / "selected.bin"
+        data = b"\xff" * MS41ECU.TUNE_SIZE
+        path.write_bytes(data)
+        entry = SimpleNamespace(path=str(path), sha256=hashlib.sha256(data).hexdigest())
+        warnings = []
+        monkeypatch.setattr(w, "_selected_backup", lambda: entry)
+        monkeypatch.setattr(QMessageBox, "warning", lambda _, title, message: warnings.append(message))
+        _set_bsl_chip(w, "28f200")
+        w.cb_bsl_port.clear()
+        w.cb_bsl_port.addItem("COM_BSL_TEST")
+        w._on_backup_open_in_bsl()
+        w._on_bsl_dry_run()
+        assert w._bsl_plan.ref_bytes == data
+
+        replacement = b"\x55" * len(data)
+        path.write_bytes(replacement)
+        w._on_bsl_dry_run()
+        assert "content check" in warnings[-1]
+        assert w._bsl_plan is None and not w.btn_bsl_arm.isEnabled()
+        assert not w._bsl_preview.toPlainText()
+
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args: (str(path), ""))
+        w._on_bsl_pick_ref()
+        w._on_bsl_dry_run()
+        assert w._bsl_plan.ref_bytes == replacement
+        path.write_bytes(b"short")
+        w._on_bsl_dry_run()
+        assert len(warnings) == 2
+        assert w._bsl_plan is None and not w.btn_bsl_arm.isEnabled()
+        assert not w._bsl_preview.toPlainText()
+    finally:
+        w.close()
+
+
 def test_bins_open_in_bsl_button_is_offline_local_action(monkeypatch):
     app, w = _gui()
     try:
@@ -5760,7 +6443,7 @@ def test_bins_tune_handoff_prepares_bsl_without_changing_geometry(
     try:
         path = tmp_path / "catalogued-tune.bin"
         path.write_bytes(b"\x5A" * gui.MS41ECU.TUNE_SIZE)
-        entry = type("Entry", (), {"path": str(path), "filename": path.name})()
+        entry = SimpleNamespace(path=str(path), filename=path.name, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
         monkeypatch.setattr(w, "_selected_backup", lambda: entry)
         messages = []
         monkeypatch.setattr(
@@ -5796,7 +6479,7 @@ def test_bins_full_handoff_preserves_bsl_geometry_and_invalidates_plan(
     try:
         path = tmp_path / "catalogued-full.bin"
         path.write_bytes(b"\xA5" * gui.MS41ECU.FULL_ROM_SIZE)
-        entry = type("Entry", (), {"path": str(path), "filename": path.name})()
+        entry = SimpleNamespace(path=str(path), filename=path.name, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
         monkeypatch.setattr(w, "_selected_backup", lambda: entry)
         monkeypatch.setattr(w, "_log", lambda *args, **kwargs: None)
 
@@ -6245,7 +6928,8 @@ def test_live_softbsl_hook_check_reads_exact_descriptor_edits_at_ds2_addresses(
             calls.append((address, length))
             return expected_reads[address]
 
-    assert gui.MS41FlashGUI._live_patch_present(HookedDS2(), patch_id) is True
+    version = patch["target"]
+    assert gui.live_persistent_door_version(HookedDS2().read_mem, version) == patch["version"]
     assert calls == [
         (int(edit["off"]) ^ 0x4000, len(bytes.fromhex(edit["data"])))
         for edit in patch["edits"]
@@ -6256,8 +6940,7 @@ def test_live_softbsl_hook_check_reads_exact_descriptor_edits_at_ds2_addresses(
             data = super().read_mem(address, length)
             return bytes([data[0] ^ 0xFF]) + data[1:]
 
-    assert gui.MS41FlashGUI._live_patch_present(
-        MissingHookDS2(), patch_id) is False
+    assert gui.live_persistent_door_version(MissingHookDS2().read_mem, version) is None
 
 
 @pytest.mark.parametrize(
@@ -6284,11 +6967,46 @@ def test_live_softbsl_door_check_uses_matching_variant_patch(version, patch_id):
             calls.append((address, length))
             return expected_reads[address]
 
-    assert gui.MS41FlashGUI._live_softbsl_door_present(DS2(), version) is True
+    assert gui.live_persistent_door_version(DS2().read_mem, version) == patch["version"]
     assert calls == [
         (int(edit["off"]) ^ 0x4000, len(bytes.fromhex(edit["data"])))
         for edit in patch["edits"]
     ]
+
+
+@pytest.mark.parametrize("version", ["MS41.2", "MS41.3"])
+@pytest.mark.parametrize("patch_id", ["door_magic", "door_magic_v3", "door_magic_v2"])
+def test_live_softbsl_door_requires_one_complete_revision(version, patch_id):
+    import patch_service
+
+    patch = patch_service.definitions()[patch_id]
+    image = bytearray(ref(version))
+    for edit in patch["edits"]:
+        payload = bytes.fromhex(edit["data"])
+        image[edit["off"]:edit["off"] + len(payload)] = payload
+
+    class DS2:
+        def read_mem(self, address, length):
+            off = address ^ 0x4000
+            return image[off:off + length]
+
+    def live(ds2, variant):
+        return gui.live_persistent_door_version(ds2.read_mem, variant)
+
+    missing = gui.MS41FlashGUI._softbsl_missing_after_full_write
+    assert live(DS2(), version) == patch["version"]
+    with pytest.raises(ValueError, match="short"):
+        gui.live_persistent_door_version(lambda _addr, length: bytes(length - 1), version)
+    assert not live(DS2(), "MS41.1")
+    assert missing(image, write_bootloader=False) == ()
+    for anchor in patch.get("match_anchors", ()):
+        image[anchor["off"]] ^= 1
+        assert not live(DS2(), version)
+        assert missing(image, write_bootloader=False) == ("door_magic",)
+        image[anchor["off"]] ^= 1
+    image[patch["cave"]["base"]] ^= 1
+    assert not live(DS2(), version)
+    assert missing(image, write_bootloader=False) == ("door_magic",)
 
 
 def test_transfer_mode_ds2_without_d2xx_even_with_marker():
@@ -6728,6 +7446,35 @@ def test_task_handles_softbsl_recovery_before_existing_failure_callback(monkeypa
         w.close()
 
 
+def test_exhausted_softbsl_recovery_never_promises_another_retry(monkeypatch, qapp):
+    _, w = _gui()
+    recovery = SimpleNamespace(is_open=True, retry_supported=True, do_verify=True, operation="tune",
+                               error=RuntimeError("verification failed"))
+    w._softbsl_write_recovery = recovery
+    messages = []
+    calls = []
+    def fail_once(task, on_success, on_failure):
+        calls.append(task)
+        recovery.retry_supported = False
+        on_failure(recovery.error)
+    monkeypatch.setattr(w, "_run_state_changing_task", fail_once)
+    monkeypatch.setattr(QMessageBox, "critical", lambda *args: messages.append(args[1:]))
+    try:
+        for _ in range(2):
+            w._start_softbsl_flash_recovery(confirmed=True)
+        assert len(calls) == 1 and len(messages) == 2
+        assert all("RETRY DISABLED" in title and "can be retried" not in body
+                   for title, body in messages)
+        assert w.btn_native_recovery.isHidden()
+        error = gui.softbsl_service.SoftBSLRecoveryStateError("Unconfirmed return")
+        assert w._show_unconfirmed_finalization(error)
+        assert messages[-1][1] == "Unconfirmed return"
+        assert not w._show_unconfirmed_finalization(recovery.error)
+    finally:
+        w._softbsl_write_recovery = None
+        w.close()
+
+
 def test_softbsl_recovery_retry_with_unconfirmed_finalize_stays_disconnected(monkeypatch):
     app, w = _gui()
     shown = []
@@ -7100,7 +7847,7 @@ def test_bootloader_write_file_warning_flags_missing_patches():
 
 
 @pytest.mark.parametrize(
-    "door_id", ["door_magic_ms410", "door_magic_ms411", "door_magic"])
+    "door_id", ["door_magic_ms410", "door_magic_ms411", "door_magic", "door_magic_v3", "door_magic_v2"])
 def test_softbsl_survival_check_uses_effective_full_write_regions(door_id):
     import patch_service
 
@@ -7109,7 +7856,8 @@ def test_softbsl_survival_check_uses_effective_full_write_regions(door_id):
     def image_with(*patch_ids):
         image = bytearray(b"\xFF" * 262144)
         for patch_id in patch_ids:
-            for edit in patches[patch_id]["edits"]:
+            patch = patches[patch_id]
+            for edit in (*patch["edits"], *patch.get("match_anchors", ())):
                 start = int(edit["off"])
                 payload = bytes.fromhex(edit["data"])
                 image[start:start + len(payload)] = payload
@@ -7408,7 +8156,8 @@ def test_patches_read_routes_through_softbsl_when_available(monkeypatch):
         payload = b"\xAB" * 262144
         captured = {}
 
-        def fake_run_via_softbsl(op_fn, log_fn, progress_fn):
+        def fake_run_via_softbsl(op_fn, log_fn, progress_fn, *, entry_mode):
+            assert entry_mode == "auto"
             captured["routed"] = True
             return op_fn("COM1", progress_fn, log_fn)   # drive the op_fn just like the real helper
 
@@ -8786,7 +9535,8 @@ def test_config_full_id12_with_existing_program_gate_starts_unlocked():
 def test_config_sections_use_the_shared_groupbox_frames():
     app, w = _gui()
     try:
-        assert list(w._config_section_groups) == [
+        assert list(w._config_section_groups) == ["Calibration settings", "Program settings"]
+        assert [group.description.text() for group in w._config_section_groups.values()] == [
             "Calibration Region — Partial & Full ROM / ECU Read & Write",
             "Program Region — Full ROM write only",
         ]
@@ -8798,9 +9548,13 @@ def test_config_sections_use_the_shared_groupbox_frames():
         w.close()
 
 
-def test_config_comboboxes_share_a_text_safe_fixed_height():
+def test_config_comboboxes_share_a_text_safe_fixed_height(qtbot):
     app, w = _gui()
     try:
+        w.tabs.setCurrentIndex(w._config_tab_index)
+        w.show()
+        qtbot.waitUntil(lambda: all(combo.minimumHeight() == combo.maximumHeight()
+                                    for combo in w._config_combos.values()))
         heights = {combo.height() for combo in w._config_combos.values()}
         minimum_safe_height = max(
             combo.fontMetrics().lineSpacing() + 6
@@ -8808,8 +9562,6 @@ def test_config_comboboxes_share_a_text_safe_fixed_height():
         )
         assert len(heights) == 1
         assert next(iter(heights)) >= minimum_safe_height
-        assert all(combo.minimumHeight() == combo.maximumHeight()
-                   for combo in w._config_combos.values())
     finally:
         w.close()
 
@@ -8891,15 +9643,15 @@ def test_config_tab_scrolls_instead_of_compressing_combobox_rows():
                 "O2 Feedback Program Gate (Experimental)",
             }
         ]
-        assert all(combo.parentWidget() is calibration
-                   for combo in calibration_combos)
-        for x in {combo.x() for combo in calibration_combos}:
-            geometries = sorted((combo.y(), combo.height()) for combo in calibration_combos
-                                if combo.x() == x)
+        assert all(calibration.isAncestorOf(combo) for combo in calibration_combos)
+        positions = [(combo.mapTo(calibration, combo.rect().topLeft()), combo.height())
+                     for combo in calibration_combos]
+        for x in {point.x() for point, _ in positions}:
+            geometries = sorted((point.y(), height) for point, height in positions if point.x() == x)
             assert all(y + height <= next_y for (y, height), (next_y, _) in
                        zip(geometries, geometries[1:]))
-        canvas = w._main_scroll.widget()
-        assert canvas.width() == max(canvas.minimumSizeHint().width(), w._main_scroll.viewport().width())
+        assert w._config_scroll.horizontalScrollBar().maximum() == 0
+        assert all(combo.height() >= combo.fontMetrics().height() for combo in calibration_combos)
     finally:
         w.close()
 
@@ -8984,7 +9736,7 @@ def test_config_write_snapshots_verify_option_before_worker_task(monkeypatch, ba
         captured = {}
         original = bytes((0x55,)) * MS41ECU.FULL_ROM_SIZE
 
-        def read(which, log, progress):
+        def read(which, log, progress, **options):
             assert backup and which == "full"
             return original
 
@@ -8993,7 +9745,7 @@ def test_config_write_snapshots_verify_option_before_worker_task(monkeypatch, ba
             captured["archived"] = True
             return SimpleNamespace(filename="original.bin")
 
-        def write(image, log, progress, *, verify_write):
+        def write(image, log, progress, *, verify_write, **options):
             assert image == patched and bool(captured.get("archived")) == backup
             captured["verify_write"] = verify_write
 
@@ -9002,7 +9754,7 @@ def test_config_write_snapshots_verify_option_before_worker_task(monkeypatch, ba
         monkeypatch.setattr(w, "_run_task", lambda task, **kwargs: captured.update(task=task))
         monkeypatch.setattr(w, "_write_tune_auto", write)
 
-        w._config_write_apply(partial)
+        w._config_write_apply(partial, {"VANOS": "Enabled"})
         assert snapshot_check.calls == 1
 
         # The worker closure must use the GUI-thread snapshot, not touch the widget.
@@ -9040,6 +9792,37 @@ def _prepare_live_id12_config(w, image, *, cache=False, read_gate=True):
     if read_gate:
         result += (image[0x2DF95],)
     w._apply_live_config_read(result)
+
+
+def test_config_before_read_sends_only_explicit_edits_and_cancel_prevents_ram_read(monkeypatch, qapp):
+    _, w = _gui()
+    w._ds2 = object()
+    try:
+        w._ecu_variant = w._ecu_program_variant = "MS41.2"
+        w._ecu_cal_id = "12000000"
+        w._update_config_buttons()
+        combo = w._config_combos["VANOS"]
+        combo.setCurrentIndex(1)
+        requests = []
+        monkeypatch.setattr(w, "_auto_transfer_route", lambda: "softbsl")
+        monkeypatch.setattr(w, "_confirm_ram_read", lambda: False)
+        monkeypatch.setattr(w, "_run_task", lambda *a, **k: requests.append(k))
+        w._on_config_write_ecu()
+        assert not requests
+        monkeypatch.setattr(w, "_auto_transfer_route", lambda: "legacy_ds2")
+        w._on_config_write_ecu()
+        applied = []
+        monkeypatch.setattr(w, "_config_write_apply", lambda data, edits: applied.append(edits))
+        # A later UI edit must not change the request already in flight.
+        selected = combo.currentData()
+        combo.setCurrentIndex(0)
+        requests[0]["on_success"](bytes(0x6000))
+        assert applied == [{"VANOS": selected}]
+        w._reset_live_config_state()
+        assert not w._config_live_edits
+    finally:
+        w._ds2 = None
+        w.close()
 
 
 def test_config_live_read_populates_gate_and_decodes_experimental_o2_disable():
@@ -9227,7 +10010,7 @@ def test_config_live_program_edit_reads_and_archives_full_when_cache_missing(
             staticmethod(lambda *a, **k: QMessageBox.Yes))
         monkeypatch.setattr(
             w, "_read_image_auto",
-            lambda which, log_fn, progress_fn:
+            lambda which, log_fn, progress_fn, **options:
                 (routed.update(read=which), image)[1])
         entry = type("Entry", (), {"filename": "config-source.bin"})()
         monkeypatch.setattr(
@@ -9273,13 +10056,14 @@ def test_config_calibration_only_edit_keeps_partial_write_route(monkeypatch, rou
         vanos.setCurrentText("Disabled" if vanos.currentText() == "Enabled" else "Enabled")
         routed = {}
         partial = bytearray(b"\xFF" * gui.MS41ECU.TUNE_SIZE)
+        monkeypatch.setattr(w, "_confirm_ram_read", lambda: True)
         monkeypatch.setattr(
             w, "_read_image_auto",
-            lambda which, log_fn, progress_fn:
+            lambda which, log_fn, progress_fn, **options:
                 (routed.update(read=which), partial)[1])
         monkeypatch.setattr(
             w, "_config_write_apply",
-            lambda data: routed.update(partial=bytes(data)))
+            lambda data, changes: routed.update(partial=bytes(data), changes=changes))
 
         def sync_run_task(task, on_success=None, on_failure=None):
             result = task(lambda *a, **k: None, lambda *a, **k: None)
@@ -9291,6 +10075,7 @@ def test_config_calibration_only_edit_keeps_partial_write_route(monkeypatch, rou
         w._on_config_write_ecu()
 
         assert routed["read"] == "tune"
+        assert routed["changes"] == {"VANOS": vanos.currentData()}
         assert routed["partial"] == bytes(partial)
     finally:
         w._ds2 = None
@@ -9442,6 +10227,7 @@ def test_patches_builds_and_flashes_boot_patch_removal_only(monkeypatch):
         rollback_stamp = datetime.strptime(archived["name"], "MS41 Rollback_%Y-%m-%d_%H-%M-%S-%f.bin")
         assert rollback_stamp.microsecond % 1000 == 0
         assert archived["kwargs"]["source"] == "patched: removed cal_guard"
+        assert "CalGuard" in archived["kwargs"]["boot_patch_removals"]
         assert not flashed
         w._patch_saved_actions.review.click()
         assert flashed == {
@@ -9449,6 +10235,7 @@ def test_patches_builds_and_flashes_boot_patch_removal_only(monkeypatch):
             "name": FakeEntry.filename,
             "kwargs": {
                 "require_boot_write": True,
+                "boot_patch_removals": archived["kwargs"]["boot_patch_removals"],
                 "disconnect_after_success": True,
                 "write_notes": "Patch changes: removed cal_guard",
             },
@@ -9457,6 +10244,38 @@ def test_patches_builds_and_flashes_boot_patch_removal_only(monkeypatch):
         assert not w.btn_patches_build.isEnabled()
     finally:
         w._ds2 = None
+        w.close()
+
+
+def test_saved_rollback_survives_second_patch_until_reinstalled(tmp_path, monkeypatch):
+    import patch_service
+    from tests.test_backup_manager import _mgr
+    app, w = _gui()
+    try:
+        w._backup_mgr = _mgr(tmp_path, monkeypatch)
+        image, _ = patch_service.build_image(ref("MS41.3"), ["softbsl_loader", "door_magic"])
+        name = patch_service.definitions()["cal_guard"]["title"]
+        entry = w._backup_mgr.add_data(image, "rollback.bin", boot_patch_removals=name)
+        monkeypatch.setattr(w, "_selected_backup", lambda: entry)
+        monkeypatch.setattr(QMessageBox, "warning", lambda *_args: QMessageBox.Yes)
+        monkeypatch.setattr(gui.QInputDialog, "getText", lambda *args, **kwargs: ("next.bin", True))
+        w._on_backup_open_patches()
+        w._patch_checkboxes["alphan_failsafe"].click()
+        w._on_patches_build()
+        saved = next(row for row in w._backup_mgr.entries if row.filename != entry.filename)
+        assert saved.boot_patch_removals == name
+        assert w._patch_boot_removals == name
+        writes = []
+        monkeypatch.setattr(w, "_review_edited_bin", lambda data, filename, write, **_: write(data, filename))
+        monkeypatch.setattr(w, "_write_edited_image", lambda *a, **kw: writes.append(kw))
+        w._patch_saved_actions.review.click()
+        assert writes[-1]["boot_patch_removals"] == name and not writes[-1]["require_boot_write"]
+        w._patch_checkboxes["cal_guard"].click()
+        w._on_patches_build(temporary=True)
+        assert writes[-1]["boot_patch_removals"] == "" and writes[-1]["require_boot_write"]
+        w._set_patch_base(image, "other.bin")
+        assert not w._patch_boot_removals
+    finally:
         w.close()
 
 
@@ -9497,6 +10316,7 @@ def test_identity_ews_bin_flash_forces_file_identity_boot_write(monkeypatch, tmp
             "filename": "identity.bin",
             "file_type": "Full ROM",
             "source": gui.IDENTITY_BACKUP_SOURCE,
+            "boot_patch_removals": "",
             "path": str(path),
             "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
         })()
@@ -9519,6 +10339,7 @@ def test_identity_ews_bin_flash_forces_file_identity_boot_write(monkeypatch, tmp
         assert flashed["data"] == ref("MS41.1")
         assert flashed["kwargs"] == {
             "require_boot_write": True,
+            "boot_patch_removals": "",
             "preserve_boot_identity": False,
         }
     finally:
@@ -10459,6 +11280,31 @@ def test_top_boot_off_identity_option_explains_preservation(monkeypatch, preserv
         window.chk_bootloader_write.setChecked(False)
         assert not window.chk_boot_preserve_identity.isEnabled()
         assert window.chk_boot_preserve_identity.isChecked() is preserve_identity
+    finally:
+        window._ds2 = None
+        window.close()
+
+
+@pytest.mark.parametrize("write_boot", [False, True])
+def test_saved_boot_rollback_reopens_with_optional_boot_notice(tmp_path, monkeypatch, write_boot):
+    from tests.test_backup_manager import _mgr
+    import backup_manager
+    import patch_service
+    app, window, state = _top_full_write_gui(monkeypatch, write_boot=write_boot)
+    try:
+        base, _ = patch_service.build_image(ref("MS41.3"),
+            ["amd_flash", "top_ds2_guard", "softbsl_loader", "door_magic", "cal_guard"], marker="T")
+        removed = patch_service.revert_patch(base, "cal_guard")
+        saved = _mgr(tmp_path, monkeypatch).add_data(
+            removed, "rollback.bin", boot_patch_removals="CalGuard", folder="Patched")
+        window._backup_mgr = backup_manager.BackupManager()
+        entry = window._backup_mgr.exact_entry(saved.filename, saved.sha256)
+        monkeypatch.setattr(window, "_selected_backup", lambda: entry)
+        window._on_backup_flash()
+        assert not state["errors"]
+        assert len(state["questions"]) == 1
+        assert ("skips removal of CalGuard" in state["questions"][0][1]) is (not write_boot)
+        assert state["writes"][0][3]["write_bootloader"] is write_boot
     finally:
         window._ds2 = None
         window.close()

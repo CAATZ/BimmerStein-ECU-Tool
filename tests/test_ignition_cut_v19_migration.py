@@ -6,15 +6,15 @@ import patch_service
 from engines.patcher import patch_ms41
 from tests.conftest import ref
 
-# Preserve the historical V20 upgrade contract without adding a V21 migration.
-pytestmark = pytest.mark.usefixtures("launch_v20_catalog")
-
+# Replay the archived fixed-IPW upgrade contract.
+pytestmark = pytest.mark.usefixtures("v24_catalog")
 
 PREDECESSORS = (
     *((family, suffix, revision, "v20")
       for family, suffix in (("MS41.0", "_ms410"), ("MS41.1", "_ms411"),
                              ("MS41.2", "_ms412"), ("MS41.3", ""))
-      for revision in ("v21", "v22")),
+      for revision in ("v21", "v22", "v23")),
+    ("MS41.1", "_ms411", "v23", "v21"),
     ("MS41.0", "_ms410", "v21_r9", "v20"),
     ("MS41.1", "_ms411", "v21_r9", "v20"),
     ("MS41.2", "_ms412", "v21_r9", "v20"),
@@ -99,7 +99,8 @@ def test_current_upgrade_retains_configured_predecessor_and_removes_cleanly(
     patches = patch_ms41.load_patches()
     old_cut = f"ignition_cut_{old_cut_revision}{suffix}"
     old_launch = f"launch_control_{old_launch_revision}{suffix}"
-    cut, launch = "ignition_cut_v23" + suffix, "launch_control_v20" + suffix
+    cut = "ignition_cut_v24" + suffix
+    launch = "launch_control_v21_ms411" if suffix == "_ms411" else "launch_control_v20" + suffix
     old_ids = [old_cut] + ([old_launch] if with_launch else [])
     new_ids = [cut] + ([launch] if with_launch else [])
     previous, _ = patch_ms41.build(ref(family), old_ids, allow_deprecated=True)
@@ -114,7 +115,7 @@ def test_current_upgrade_retains_configured_predecessor_and_removes_cleanly(
     configured = bytes(checksum.correct_checksums(configured)[0])
     rows = {row["id"]: row for row in patch_service.available_patches(configured)}
     assert rows[old_cut]["deprecated"] and rows[old_cut]["installed"]
-    if old_cut_revision in ("v20", "v21", "v22") or old_cut_revision.startswith("v21_r"):
+    if old_cut_revision in ("v20", "v21", "v22", "v23") or old_cut_revision.startswith("v21_r"):
         assert rows[cut]["can_upgrade"]
     if with_launch:
         assert rows[old_launch]["deprecated"] == (old_launch != launch)
@@ -128,7 +129,7 @@ def test_current_upgrade_retains_configured_predecessor_and_removes_cleanly(
     rows = {row["id"]: row for row in patch_service.available_patches(upgraded)}
     assert rows[cut]["installed"] and rows[cut]["legacy"] == []
     assert old_cut not in rows
-    assert patches[cut]["family_id"] == "ignition_cut_v23"
+    assert patches[cut]["family_id"] == "ignition_cut_v24"
     if with_launch:
         assert rows[launch]["installed"] and rows[launch]["legacy"] == []
         assert old_launch == launch or old_launch not in rows
@@ -173,7 +174,7 @@ def test_current_rejects_partial_current_predecessor_without_modifying_input(fam
     damaged[patches[old_launch]["cave"]["base"] + 20] ^= 1
     before = bytes(damaged)
     with pytest.raises(patch_service.PatchError, match="expect|PARTIAL"):
-        patch_service.build_image(damaged, ["ignition_cut_v23" + suffix])
+        patch_service.build_image(damaged, ["ignition_cut_v24" + suffix])
     assert bytes(damaged) == before
 
 
@@ -203,7 +204,7 @@ def test_incomplete_launch_blocks_ignition_removal(family, suffix, revision):
 
 def test_build_and_remove_reject_unverifiable_rom():
     source = ref("MS41.2")
-    cut = "ignition_cut_v23_ms412"
+    cut = "ignition_cut_v24_ms412"
     installed, _ = patch_service.build_image(source, [cut])
     for base, action in ((source, lambda data: patch_service.build_image(data, [cut])),
                          (installed, lambda data: patch_service.revert_patch(data, cut))):
@@ -227,10 +228,10 @@ def test_mixed_timing_and_fuel_bodies_cannot_be_admitted_as_v21(revision):
         mixed = bytearray(image)
         mixed[offset:offset + len(payload)] = payload
         assert not patch_ms41.is_applied(mixed, current)
-        row = next(r for r in patch_service.available_patches(mixed) if r["id"] == "ignition_cut_v23")
+        row = next(r for r in patch_service.available_patches(mixed) if r["id"] == "ignition_cut_v24")
         assert not row["installed"] and not row["ok"]
         with pytest.raises(patch_service.PatchError, match="Partial or unknown"):
-            patch_service.build_image(mixed, ["ignition_cut_v23"])
+            patch_service.build_image(mixed, ["ignition_cut_v24"])
 
 
 def test_revised_v21_rejects_damaged_original_fuel_payload():
@@ -239,7 +240,7 @@ def test_revised_v21_rejects_damaged_original_fuel_payload():
     damaged = bytearray(original)
     damaged[old["cave"]["fixed_ipw"]["entry"] ^ 0x4000] ^= 1
     damaged = bytes(checksum.correct_checksums(damaged)[0])
-    row = next(r for r in patch_service.available_patches(damaged) if r["id"] == "ignition_cut_v23")
+    row = next(r for r in patch_service.available_patches(damaged) if r["id"] == "ignition_cut_v24")
     assert not row["installed"] and not row["ok"]
     with pytest.raises(patch_service.PatchError, match="Partial or unknown"):
         patch_service.build_image(damaged, [row["id"]])
@@ -281,9 +282,9 @@ def test_mixed_hook_blocks_identification_upgrade_and_removal(family, suffix, re
     assert not patch_ms41.is_applied(mixed, archive)
     rows = {row["id"]: row for row in patch_service.available_patches(mixed)}
     assert archive["id"] not in rows and current["id"] not in rows
-    assert not rows["ignition_cut_v23" + suffix]["ok"]
+    assert not rows["ignition_cut_v24" + suffix]["ok"]
     with pytest.raises(patch_service.PatchError):
-        patch_service.build_image(mixed, ["ignition_cut_v23" + suffix])
+        patch_service.build_image(mixed, ["ignition_cut_v24" + suffix])
     with pytest.raises(patch_service.PatchError):
         patch_service.revert_patch(mixed, archive["id"])
 
@@ -293,12 +294,12 @@ def test_mixed_hook_blocks_identification_upgrade_and_removal(family, suffix, re
 ))
 def test_current_rejects_a_single_retired_crank_or_launch_hook(family, suffix):
     patches = patch_ms41.load_patches()
-    cut = "ignition_cut_v23" + suffix
-    launch = "launch_control_v20" + suffix
+    cut = "ignition_cut_v24" + suffix
+    launch = "launch_control_v21_ms411" if suffix == "_ms411" else "launch_control_v20" + suffix
     original = ref(family)
     for patch_id, selection in ((cut, [cut]), (launch, [cut, launch])):
         current = patches[patch_id]
-        prior = {edit["off"]: edit for edit in patches[patch_id.replace("_v23", "_v19").replace("_v20", "_v19")]["edits"]}
+        prior = {edit["off"]: edit for edit in patches[patch_id.split("_v")[0] + "_v19" + suffix]["edits"]}
         restored = [e for e in current["edits"] if e["data"] == e["expect"] and
                     e["off"] in prior and prior[e["off"]]["data"] != e["data"]]
         expected = 15 if patch_id == cut else int(family in ("MS41.2", "MS41.3"))

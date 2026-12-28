@@ -5,6 +5,9 @@ import patch_service
 from engines.patcher import patch_ms41
 from tests.conftest import ref
 
+# Replay the archived fixed-IPW upgrade contract.
+pytestmark = pytest.mark.usefixtures("v24_catalog")
+
 
 BAD_SPLICE = 0x2F5A6
 ORIGINAL = bytes.fromhex("d633c2fd")
@@ -81,8 +84,8 @@ def test_configured_exact_v10_upgrades_without_losing_launch(with_launch):
             configured_stock[address:address + len(payload)] = payload
     configured, _ = patch_ms41.checksum.correct_checksums(configured)
     assert patch_ms41.is_applied(configured, patches["ignition_cut_v10"])
-    upgraded, _ = patch_service.build_image(configured, ["ignition_cut_v23"])
-    ids = ["ignition_cut_v23"] + (["launch_control_v20"] if with_launch else [])
+    upgraded, _ = patch_service.build_image(configured, ["ignition_cut_v24"])
+    ids = ["ignition_cut_v24"] + (["launch_control_v20"] if with_launch else [])
     direct, _ = patch_service.build_image(configured_stock, ids)
     assert upgraded == direct
     assert not patch_ms41.is_applied(upgraded, patches["ignition_cut_v10"])

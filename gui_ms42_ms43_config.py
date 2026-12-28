@@ -4,6 +4,7 @@ from operator_text import OperatorText
 import gui_language as ui_language
 from pathlib import Path
 
+from PyQt5.QtCore import QEvent, Qt
 from PyQt5.QtWidgets import (
     QAbstractItemView, QGroupBox, QHeaderView, QLabel,
     QMessageBox, QFileDialog, QTableWidget, QTableWidgetItem, QVBoxLayout,
@@ -15,6 +16,22 @@ from gui_controls import ConfigValueCombo
 
 class MS42MS43ConfigDesktop:
     def _ms42_ms43_build_config(self, layout, introduction, footnote):
+        class SettingsTable(QTableWidget):
+            def resizeEvent(table, event):
+                super().resizeEvent(event)
+                table.resizeRowsToContents()
+
+            def changeEvent(table, event):
+                super().changeEvent(event)
+                if event.type() == QEvent.LanguageChange:
+                    for row in range(table.rowCount()):
+                        item = table.item(row, 0)
+                        if item is not None and (source := item.data(Qt.UserRole)):
+                            name, note = source
+                            item.setText(ui_language.tr(name))
+                            item.setToolTip(ui_language.tr(note))
+                    table.resizeRowsToContents()
+
         self._ms42_ms43_config_file_identity = None
         self._ms42_ms43_config_combos = {}
         self._ms42_ms43_config_key = None
@@ -23,7 +40,12 @@ class MS42MS43ConfigDesktop:
             self.btn_config_read_ecu, self.btn_config_copy_ecu, self.btn_config_write_ecu)}
         self._ms42_ms43_config_group = ui_language.caption(QGroupBox("ECU settings"), "title")
         body = QVBoxLayout(self._ms42_ms43_config_group)
-        self._ms42_ms43_config_table = QTableWidget(0, 2)
+        body.setContentsMargins(12, 14, 12, 12)
+        body.setSpacing(8)
+        self._ms42_ms43_config_mode = QLabel()
+        self._ms42_ms43_config_mode.setWordWrap(True)
+        body.addWidget(self._ms42_ms43_config_mode)
+        self._ms42_ms43_config_table = SettingsTable(0, 2)
         table = self._ms42_ms43_config_table
         ui_language.headers(table, ["Setting", "Value"])
         table.verticalHeader().hide()
@@ -54,7 +76,7 @@ class MS42MS43ConfigDesktop:
         context = self._ms42_ms43_config_context()
         active = context is not None
         live_layout = self._config_live_actions.layout()
-        live_layout.setDirection(live_layout.TopToBottom if active else live_layout.LeftToRight)
+        live_layout.setDirection(live_layout.TopToBottom)
         self.chk_config_backup.setVisible(active and self._config_data is None)
         self._ms42_ms43_config_group.setVisible(active)
         layout = self._ms42_ms43_config_group.parentWidget().layout()
@@ -80,6 +102,7 @@ class MS42MS43ConfigDesktop:
             for row, feature in enumerate(features):
                 item = QTableWidgetItem(ui_language.tr(feature.name))
                 item.setToolTip(ui_language.tr(feature.note))
+                item.setData(Qt.UserRole, (feature.name, feature.note))
                 table.setItem(row, 0, item)
                 combo = ConfigValueCombo()
                 if feature.full_file_only and (
@@ -105,7 +128,8 @@ class MS42MS43ConfigDesktop:
         loaded = self._config_data is not None
         self.chk_config_fix.setVisible(loaded)
         mode = "File mode — close file for ECU operations" if loaded else "ECU settings"
-        self._ms42_ms43_config_group.setTitle(f"{family} {software} — {mode}")
+        self._ms42_ms43_config_group.setTitle(f"{family} {software}")
+        ui_language.bind(self._ms42_ms43_config_mode, "text", mode)
         connected = self._is_ms42_ms43() and not self._ms42_ms43_link_unavailable()
         same_family = connected and self._ds2.family == family
         self.btn_config_load.setEnabled(idle)
@@ -177,6 +201,8 @@ class MS42MS43ConfigDesktop:
 
         identity = images.image_identity(data)
         values = read_config(data, identity["family"], identity["software_id"])
+        if not self._confirm_discard_config():
+            return False
         self._config_source_loaded(path)
         self._config_data, self._config_path = bytes(data), str(path)
         self._ms42_ms43_config_file_identity = identity
@@ -187,6 +213,7 @@ class MS42MS43ConfigDesktop:
         self._saved_config_selection = self._config_selection()
         self.lbl_config_file.setText(f"{Path(path).name} ({identity['family']} {identity['software_id']})")
         self._log(OperatorText('Configuration loaded: {0}', Path(path).name), "ok")
+        return True
 
     def _ms42_ms43_config_read(self, copy=False):
         from ms42_ms43_config_patches import read_live_config
@@ -266,6 +293,8 @@ class MS42MS43ConfigDesktop:
         force_slow = self.chk_force_slow_ds2.isChecked()
         keep_copy = self.chk_config_keep.isChecked()
         correct_checksum = self.chk_correct_cksum.isChecked()
+        if not self._confirm_family_ram_read(force_slow):
+            return
 
         def task(log_fn, progress_fn):
             with ecu.read_transfer(force_slow=force_slow, log_fn=log_fn, use_agent=True) as reader:
@@ -308,7 +337,9 @@ class MS42MS43ConfigDesktop:
             if not capture.is_current(ecu):
                 self._log("Configuration write cancelled because the ECU session changed. Read the settings again.", "warn")
                 return
-            if keep_copy and not self._keep_config_image(target, family, original, checksum_context=context):
+            if keep_copy and not self._keep_config_image(
+                    target, family, original, checksum_context=context,
+                    diagnostic=len(target) == images.FULL_SIZE and capture.source == "diagnostic-ds2"):
                 return
             mode = "full" if len(target) == images.FULL_SIZE else "tune"
             self._ms42_ms43_write(target, "ECU configuration", mode,

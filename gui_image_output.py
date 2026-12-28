@@ -7,13 +7,13 @@ from pathlib import Path
 
 from PyQt5.QtCore import QEvent, QIODevice, QSaveFile, Qt
 from PyQt5.QtWidgets import (
-    QBoxLayout, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
+    QBoxLayout, QDialog, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
     QMessageBox, QPushButton, QScrollArea, QSizePolicy, QStyle, QStyleOptionButton,
     QStylePainter, QVBoxLayout, QWidget,
 )
 
 from backup_manager import BackupIndexError
-from gui_controls import ElidedLabel, fit_window_to_screen
+from gui_controls import AdaptiveDialogActions, ElidedLabel, fit_window_to_screen
 
 
 def timestamped_bin_name(stem):
@@ -158,6 +158,14 @@ class EditedImageOutputMixin:
             self._on_backup_refresh()
             return entry
 
+    def _write_external_copy(self, path, image, *, before_output=None):
+        path = Path(path)
+        if path.resolve().is_relative_to(Path(self._backup_mgr.folder_path("")).resolve()):
+            raise ValueError("Choose an export location outside the Bins library.")
+        if before_output is not None:
+            before_output()
+        write_bin(path, image)
+
     def _export_edited_bin(self, image, filename, *, temporary=False, before_output=None, parent=None):
         parent = parent or self
         settings = self._live_settings()
@@ -170,11 +178,7 @@ class EditedImageOutputMixin:
             return False
         try:
             path = Path(destination)
-            if path.resolve().is_relative_to(Path(self._backup_mgr.folder_path("")).resolve()):
-                raise ValueError("Choose an export location outside the Bins library.")
-            if before_output is not None:
-                before_output()
-            write_bin(path, image)
+            self._write_external_copy(path, image, before_output=before_output)
         except (OSError, ValueError, BackupIndexError) as exc:
             QMessageBox.warning(parent, ui_language.tr("Export BIN"), ui_language.operator_message(exc))
             return False
@@ -186,8 +190,10 @@ class EditedImageOutputMixin:
         """Offer export inside the live writer's existing Yes/No confirmation."""
         image = bytes(image)
         dialog = QDialog(self)
-        dialog.setWindowTitle(ui_language.tr(title))
+        dialog.setObjectName("edited_write_confirmation")
+        ui_language.bind(dialog, "windowTitle", title)
         layout = QVBoxLayout(dialog)
+        layout.setSpacing(12)
         body = QHBoxLayout()
         icon = QLabel()
         kind = QStyle.SP_MessageBoxWarning if warning else QStyle.SP_MessageBoxQuestion
@@ -195,23 +201,33 @@ class EditedImageOutputMixin:
         icon.setPixmap(self.style().standardIcon(kind).pixmap(size, size))
         body.addWidget(icon, 0, Qt.AlignTop)
         message = QLabel(ui_language.operator_message(text))
+        message.setObjectName("edited_write_message")
         message.setTextFormat(Qt.PlainText)
         message.setWordWrap(True)
         message.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         area = QScrollArea()
+        area.setObjectName("edited_write_scroll")
         area.setFrameShape(QScrollArea.NoFrame)
         area.setWidgetResizable(True)
         area.setWidget(message)
         body.addWidget(area, 1)
         layout.addLayout(body, 1)
-        buttons = QDialogButtonBox(QDialogButtonBox.Yes | QDialogButtonBox.No)
-        export = buttons.addButton("Export BIN…", QDialogButtonBox.ActionRole)
+        decline = ui_language.caption(QPushButton("No"))
+        decline.setObjectName("edited_write_decline")
+        export = ui_language.caption(QPushButton("Export BIN…"))
+        export.setObjectName("edited_write_export")
+        accept = ui_language.caption(QPushButton("Yes"))
+        accept.setObjectName("edited_write_accept")
+        for button in (decline, export, accept):
+            button.setAutoDefault(False)
+        buttons = AdaptiveDialogActions([decline, export, accept])
+        buttons.setObjectName("edited_write_actions")
         export.clicked.connect(lambda: self._export_edited_bin(image, filename, temporary=True, parent=dialog))
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
+        accept.clicked.connect(dialog.accept)
+        decline.clicked.connect(dialog.reject)
         layout.addWidget(buttons)
-        buttons.button(QDialogButtonBox.No).setDefault(True)
-        buttons.button(QDialogButtonBox.No).setFocus()
+        decline.setDefault(True)
+        decline.setFocus()
         height = max(size, message.heightForWidth(440)) + buttons.sizeHint().height() + 42
         fit_window_to_screen(dialog, 540, height)
         accepted = dialog.exec_() == QDialog.Accepted
@@ -223,38 +239,61 @@ class EditedImageOutputMixin:
         image = bytes(image)
         filename = Path(filename).name
         dialog = QDialog(self)
-        dialog.setWindowTitle("Flash without saving" if temporary else "Review flash")
+        dialog.setObjectName("edited_image_review")
+        ui_language.bind(dialog, "windowTitle", "Flash without saving" if temporary else "Review flash")
         layout = QVBoxLayout(dialog)
+        layout.setSpacing(12)
+        area = QScrollArea()
+        area.setObjectName("edited_image_review_scroll")
+        area.setFrameShape(QScrollArea.NoFrame)
+        area.setWidgetResizable(True)
+        body = QWidget()
+        content = QVBoxLayout(body)
+        content.setContentsMargins(0, 0, 0, 0)
+        content.setSpacing(8)
         name = ElidedLabel(filename, elide=Qt.ElideMiddle)
-        layout.addWidget(name)
-        description = f"{len(image):,} bytes"
-        if temporary:
-            description += " · Temporary image"
-        layout.addWidget(QLabel(description))
+        name.setObjectName("edited_image_review_filename")
+        content.addWidget(name)
+        description = ui_language.bind(QLabel(), "text", OperatorText(
+            "{0}{1}", OperatorText("{0} bytes", f"{len(image):,}"),
+            OperatorText(" · Temporary image") if temporary else ""))
+        description.setObjectName("edited_image_review_description")
+        description.setWordWrap(True)
+        content.addWidget(description)
 
         reason = flash_reason()
-        hint = QLabel(reason or "Continue to review the ECU write.")
+        hint = QLabel(ui_language.operator_message(reason or "Continue to review the ECU write."))
+        hint.setObjectName("edited_image_review_hint")
         hint.setTextFormat(Qt.PlainText)
         hint.setWordWrap(True)
-        layout.addWidget(hint)
-        buttons = QDialogButtonBox()
-        export = buttons.addButton("Export BIN…", QDialogButtonBox.ActionRole)
-        proceed = buttons.addButton("Continue to flash", QDialogButtonBox.AcceptRole)
-        cancel = buttons.addButton(QDialogButtonBox.Cancel)
+        content.addWidget(hint)
+        content.addStretch()
+        area.setWidget(body)
+        layout.addWidget(area, 1)
+        export = ui_language.caption(QPushButton("Export BIN…"))
+        export.setObjectName("edited_image_review_export")
+        proceed = ui_language.caption(QPushButton("Continue to flash"))
+        proceed.setObjectName("edited_image_review_proceed")
+        cancel = ui_language.caption(QPushButton("Cancel"))
+        cancel.setObjectName("edited_image_review_cancel")
+        for button in (cancel, export, proceed):
+            button.setAutoDefault(False)
+        buttons = AdaptiveDialogActions([cancel, export, proceed])
+        buttons.setObjectName("edited_image_review_actions")
         proceed.setEnabled(reason is None)
-        proceed.setAutoDefault(False)
 
         def export_copy():
             if self._export_edited_bin(image, filename, temporary=temporary,
                                        before_output=before_output, parent=dialog):
                 reason = flash_reason()
-                hint.setText("BIN exported. " + (reason or "Continue when ready."))
+                hint.setText(ui_language.tr("BIN exported.") + " "
+                             + ui_language.operator_message(reason or "Continue when ready."))
                 proceed.setEnabled(reason is None)
 
         def accept():
             reason = flash_reason()
             if reason:
-                hint.setText(reason)
+                hint.setText(ui_language.operator_message(reason))
                 proceed.setEnabled(False)
                 return
             try:
@@ -271,7 +310,8 @@ class EditedImageOutputMixin:
         layout.addWidget(buttons)
         cancel.setDefault(True)
         cancel.setFocus()
-        fit_window_to_screen(dialog, max(400, dialog.sizeHint().width()), dialog.sizeHint().height())
+        height = content.heightForWidth(520) + buttons.sizeHint().height() + 42
+        fit_window_to_screen(dialog, 540, height)
         accepted = dialog.exec_() == QDialog.Accepted
         dialog.deleteLater()
         if accepted:

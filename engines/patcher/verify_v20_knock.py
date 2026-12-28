@@ -26,7 +26,8 @@ def enable_cc6(emu, family):
 
 def _capture(gate, image, layout, phase, window, *, high=False, second=None, edges=(),
              reply=None, charge=None, cc6_at=None, omitted=True, timer_phase=0,
-             read_times=None, overwritten=False, launch_armed=None, prior_request=None):
+             read_times=None, overwritten=False, launch_armed=None, prior_request=None,
+             timed_reply=None, observe=None):
     """Compare the actual CC15 vector, port transitions and optional ASC1 PEC preemption."""
     emu = k._seed(gate, image, layout)
     raw = layout["raw"]
@@ -51,10 +52,15 @@ def _capture(gate, image, layout, phase, window, *, high=False, second=None, edg
         emu.write(ptr, 0x00CC)
     emu.write(0xE600, 0x00FA)
     emu.write(0xE602, 0xE000)
-    if reply is not None:
+    if reply is not None or timed_reply is not None:
         prior = layout["snapshots"][-1]
         k._run(emu, prior, prior + 14)
         k._run(emu, layout["request"], layout["request"] + 0x1C)
+        if timed_reply is not None:
+            assert reply is None and prior_request is not None and not timer_phase
+            assert emu.read(0xFDE2) == raw and emu.read(0xFEC0) == 0x302
+            emu.cpu._advance_state_times(1700)
+            first_byte = emu.cpu.state_times
         emu.asc1.rx_inject([0x56])
         emu.interrupts.request("ASC1_RX")
         assert emu.interrupts.pec.service_request(0xFF74)
@@ -104,6 +110,12 @@ def _capture(gate, image, layout, phase, window, *, high=False, second=None, edg
         # Start the matched capture clock after each image has run its own
         # initialization, so the first tooth has the same timer and prescaler.
         assert emu.read(0xFE52) == 0
+        if timed_reply is not None:
+            # Match both PEC arrivals to the input tooth. The first byte
+            # precedes it, with 64 us between words at the modeled clock.
+            wait = first_byte + 768 - timed_reply - emu.cpu.state_times
+            assert wait > 0
+            emu.cpu._advance_state_times(wait)
         emu.write(0xFF50, 0x4340)
     if timer_phase:
         emu.cpu._advance_state_times(timer_phase)
@@ -122,6 +134,9 @@ def _capture(gate, image, layout, phase, window, *, high=False, second=None, edg
         emu.mem._window_read = record_read
     edge_times = (second,) if second is not None else edges
     events = [(instant, "CC15") for instant in edge_times]
+    if timed_reply is not None:
+        events.append((timed_reply, "ASC1_RX"))
+        events.sort()
     if cc6_at is not None:
         assert charge
         events.append((cc6_at, "CC6"))
@@ -139,6 +154,10 @@ def _capture(gate, image, layout, phase, window, *, high=False, second=None, edg
                 advance(remaining)
             if source == "CC15":
                 tooth()
+            elif source == "ASC1_RX":
+                assert emu.cpu.state_times - first_byte == 768
+                emu.asc1.rx_inject([3])
+                emu.interrupts.request("ASC1_RX")
             else:
                 emu.interrupts.request("CC6")
                 cc6_requested = True
@@ -197,7 +216,12 @@ def _capture(gate, image, layout, phase, window, *, high=False, second=None, edg
         assert (emu.read_byte(0xFF04) == 0xFF) == omitted, "coil charge output"
         if omitted:
             assert emu.read(0xD806) == 0x0300 and emu.read(0xD80A) == 0
-    return _Capture(vectors, changes, software_clears, emu.read(raw), emu.read(raw + 2))
+    result = _Capture(vectors, changes, software_clears, emu.read(raw), emu.read(raw + 2))
+    if observe is not None:
+        emu.cpu._advance_state_times = advance
+        emu.interrupts.enabled = False
+        observe(emu, layout)
+    return result
 
 
 def _match_window(family, case, observed, expected):

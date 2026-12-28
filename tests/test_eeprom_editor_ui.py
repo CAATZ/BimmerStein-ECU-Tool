@@ -61,8 +61,7 @@ def test_decoded_edit_shares_exact_draft_history_and_filters(editor, variant):
     assert editor.image() == before
     editor.redo_button.click()
     assert editor.image() == expected
-    assert editor.font().family() == 'Segoe UI'
-    assert editor.font().pointSize() == 10
+    assert editor.font() == editor.parentWidget().font()
 
 
 def test_advanced_choice_ascii_validation_and_reset(editor, monkeypatch):

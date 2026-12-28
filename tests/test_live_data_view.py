@@ -105,6 +105,50 @@ def test_graph_and_instrument_keep_the_same_channel_color_after_filtering(qt_app
     view.close()
 
 
+@pytest.mark.parametrize("font_size", [9, 14])
+def test_catalog_refresh_preserves_channel_colors_and_unavailable_metadata(qt_app, tmp_path, font_size):
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtGui import QFont, QFontInfo, QImage
+    from live_data_view import COLORS, LiveDataView
+
+    view = LiveDataView()
+    view.setFont(QFont("Segoe UI", font_size))
+    rows = [("Engine RPM", "RPM"), ("Coolant Temp", "°C"), ("AFR Target", "AFR")]
+    reasons = {"AFR Target": "Wideband disabled"}
+    try:
+        view.clear(rows)
+        view.append_samples(rows[:2], [(1, 0., ("900", "85")), (2, 1., ("950", "85"))])
+        view.set_unavailable_channels(reasons)
+        view.set_selected_channels(["Coolant Temp"])
+        # Runtime admission can reorder a catalog without starting a new capture.
+        view.set_channels([rows[1], rows[2], rows[0]])
+        view.set_unavailable_channels(reasons)
+        assert view.selected_channels() == ["Coolant Temp"]
+        assert view.series["Coolant Temp"]["values"] == [85., 85.]
+        unavailable = view.channels.item(1)
+        assert unavailable.toolTip() == reasons["AFR Target"]
+        assert unavailable.data(Qt.AccessibleDescriptionRole) == reasons["AFR Target"]
+        assert view.sample_text("AFR Target") == reasons["AFR Target"]
+        font = view.table.item(0, 1).font()
+        assert QFontInfo(font).family() == "Consolas"
+        assert font.pointSize() == font_size
+        view.resize(980, 740)
+        view.show()
+        for index, widget in ((1, view.plot), (2, view.gauges)):
+            view.tabs.setCurrentIndex(index)
+            qt_app.processEvents()
+            image = QImage(widget.size() * 2, QImage.Format_RGBA8888)
+            image.setDevicePixelRatio(2.0)
+            image.fill(Qt.transparent)
+            widget.render(image)
+            pixels = image.constBits().asstring(image.sizeInBytes())
+            assert bytes.fromhex(COLORS[1][1:] + "ff") in pixels
+            assert bytes.fromhex(COLORS[0][1:] + "ff") not in pixels
+            assert view.grab().save(str(tmp_path / f"catalog-refresh-{font_size}-{index}.png"))
+    finally:
+        view.close()
+
+
 def test_plot_reduction_keeps_spikes_and_missing_sample_breaks():
     from live_data_view import plot_segments, nearest_sample
     values = [0.] * 100
@@ -119,6 +163,7 @@ def test_plot_reduction_keeps_spikes_and_missing_sample_breaks():
 
 def test_view_cursor_zoom_states_gauges_and_bounded_history(qt_app, monkeypatch):
     from PyQt5.QtCore import Qt
+    from PyQt5.QtGui import QFontInfo
     import live_data_view
     view = live_data_view.LiveDataView()
     rows = [("Engine RPM", "RPM"), ("Closed Throttle", ""), ("Custom", "")]
@@ -146,7 +191,7 @@ def test_view_cursor_zoom_states_gauges_and_bounded_history(qt_app, monkeypatch)
             qt_app.processEvents()
             assert not view.grab().isNull()
     assert view.font().family() == "Segoe UI"
-    assert view.table.item(0, 1).font().family() == "Consolas"
+    assert QFontInfo(view.table.item(0, 1).font()).family() == "Consolas"
     monkeypatch.setattr(live_data_view, "MAX_LIVE_SAMPLES", 3)
     view.follow.setChecked(True)
     assert view.time_range() == (0., 30.)

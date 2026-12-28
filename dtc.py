@@ -42,6 +42,8 @@ def format_dtc_table(dtcs: list, translate=str) -> str:
         qualifiers = getattr(d, "qualifiers", ())
         if qualifiers:
             lines.append(f"{'':<21}{translate('Conditions')}: {'; '.join(map(translate, qualifiers))}")
+        if isinstance(d, DS2DTCRecord) and d.debounce_counter is not None:
+            lines.append(f"{'':<21}{translate('Debounce counter')}: {d.debounce_counter}")
         for attribute, label in (("memory", "Memory"), ("frequency", "Frequency"),
                                  ("occurred_hours_ago", "Occurred hours ago"),
                                  ("operating_hours", "Operating hours")):
@@ -234,7 +236,7 @@ DS2_DTC_DB: dict = {
     204: ("Idle Control System - Idle Speed Not Plausible", "Idle Control"),
     208: ("EWS RPM Signal Error",                       "Immobiliser"),
     209: ("EWS Message Error",                          "Immobiliser"),
-    210: ("Ignition Feedback Resistor (ZSR)",           "Ignition"),
+    210: ("Ignition-current measurement on more than two cylinders", "Ignition"),
     211: ("Idle Speed Actuator - Mechanical",           "Idle Control"),
     212: ("VANOS Bank 1 - Mechanical",                  "VANOS"),
     214: ("Vehicle Speed Signal (VSS)",                 "Speed"),
@@ -512,7 +514,15 @@ class DS2DTCRecord:
             return "Active"
         if self.status_raw & (_DS2_FLAG_RECORDED | _DS2_FLAG_HISTORY):
             return "Stored"
+        if self.memory == "shadow":
+            return "Unconfirmed"
         return f"0x{self.status_raw:02X}"
+
+    @property
+    def debounce_counter(self) -> int | None:
+        if self.memory == "shadow" and len(self.raw_record) == 11:
+            return self.raw_record[2]
+        return None
 
     @property
     def description(self) -> str:

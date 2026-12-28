@@ -933,5 +933,7 @@
     "ignition_cut_v21_r9_ms412",
     "ignition_cut_v21_ms412",
     "ignition_cut_v22_ms412"
-  ]
+  ],
+  "deprecated": true,
+  "superseded_by": "ignition_cut_v24_ms412"
 }

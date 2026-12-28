@@ -104,6 +104,17 @@ def test_config_write_uses_selected_reader_then_existing_tune_writer(
     assert writes == [(bytes(expected), "ECU configuration", "tune")]
 
 
+def test_config_cancel_prevents_ram_handoff(window, worker_runner, monkeypatch):
+    ecu = connect(window, "MS43")
+    ecu.transport._ser = SimpleNamespace(parity="E")
+    monkeypatch.setattr(window, "_ms42_ms43_config_changes", lambda: {"Electrical cooling fan": "Enabled"})
+    confirmations = []
+    monkeypatch.setattr(window, "_confirm_ram_read", lambda: confirmations.append(True) or False)
+    window._on_config_write_ecu()
+    assert confirmations == [True]
+    assert not worker_runner.results
+
+
 def test_ms42_paired_crc_has_one_control_and_partial_files_cannot_change_it(window, monkeypatch, tmp_path):
     from ms42_ms43_config_patches import read_config
     from tests.test_ms42_ms43_config_patches import patch_image
@@ -244,12 +255,13 @@ def test_live_config_reviews_actual_changes_and_archives_the_selected_files(
     assert reads == expected_reads
     assert bool(events) == (answer == QMessageBox.Yes)
     entries = window._backup_mgr.entries
-    copies = [e for e in entries if e.source == "ECU Config"]
+    copies = [e for e in entries if e.source.startswith("ECU Config")]
     backups = [e for e in entries if e.source.startswith("Before ")]
     assert len(copies) == int(keep)
     assert len(backups) == int(backup and answer == QMessageBox.Yes)
     assert len(entries) == len(copies) + len(backups)
     for entry in copies:
+        assert window._family_boot_incomplete(edited, entry.source) == (mode == "full")
         assert window._backup_mgr.read_data(entry.filename, entry.sha256) == edited
     for entry in backups:
         assert "diagnostic DS2" in entry.source

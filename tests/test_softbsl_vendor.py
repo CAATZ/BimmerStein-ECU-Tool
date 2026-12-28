@@ -201,6 +201,7 @@ def test_calguard_mismatch_selects_direct_entry_without_marker_one(monkeypatch, 
         lambda _ds2: ("0960", "0960", b"909", True))
 
     assert sb.calguard_direct_entry_ready() is True
+    assert sb.probe_ms41_entry() == "direct"
     assert any("without 0x2A" in line for line in logs)
 
 
@@ -246,6 +247,55 @@ def test_consistent_calguard_image_keeps_normal_entry_without_patch_reads(monkey
         lambda _ds2: ("0960", "0960", b"909", True))
 
     assert sb.calguard_direct_entry_ready() is False
+    assert sb.probe_ms41_entry() == "normal"
+
+
+@pytest.mark.parametrize("marker", [b"\x01", b"\x02", b"", b"\x03\x00", None])
+def test_calguard_unconfirmed_entry_never_counts_as_normal(monkeypatch, marker):
+    from engines.softbsl import softbsl_host as sh
+    import softbsl_service
+
+    def read(address, length):
+        if marker is None:
+            raise TimeoutError
+        return marker if address == 0xE740 else b"\x00"
+
+    interface = types.SimpleNamespace(read_mem=read)
+    monkeypatch.setattr(sh, "_detect_ecu_variant", lambda *_a, **_k: ("MS41.3", "MS41.3", True))
+    monkeypatch.setattr(sh, "_detect_firmware_compatibility", lambda _: ("0912", "0912", b"909", True))
+    assert softbsl_service.probe_ms41_entry(interface, lambda *_: None) is None
+    assert not softbsl_service.calguard_recovery_ready(interface, lambda *_: None)
+
+
+@pytest.mark.parametrize("variant", ["MS41.2", "MS41.3"])
+@pytest.mark.parametrize("patch_id,revision,count", [
+    ("door_magic", "V4", 6), ("door_magic_v3", "V3", 6), ("door_magic_v2", "V2", 5),
+])
+def test_live_persistent_door_reads_once_per_range_and_pass(variant, patch_id, revision, count):
+    from engines.patcher.patch_ms41 import load_patches
+    from engines.softbsl import softbsl_host as sh
+
+    door = load_patches()[patch_id]
+    memory = {(e["off"] ^ sh.DESCR, len(bytes.fromhex(e["data"]))): bytes.fromhex(e["data"])
+              for e in (*door["edits"], *door.get("match_anchors", ()))}
+    reads = []
+
+    def reader(address, length):
+        reads.append((address, length))
+        return memory[address, length]
+
+    assert sh.live_persistent_door_version(reader, variant) == revision
+    assert len(reads) == count and set(reads) == set(memory)
+    # Even the same reader must recheck the splice on a subsequent probe.
+    first = reads[0]
+    reads.clear()
+    memory[first] = b"\0" * first[1]
+    assert sh.live_persistent_door_version(reader, variant) is None
+    assert reads == [first]
+    memory[first] = b"\0"
+    with pytest.raises(ValueError, match="short"):
+        sh.live_persistent_door_version(reader, variant)
+    assert reads == [first, first]
 
 
 @pytest.mark.parametrize("version", ["MS41.0", "MS41.1", "MS41.2", "MS41.3"])
@@ -695,6 +745,45 @@ def test_select_half_uses_single_device_label_for_28f200(monkeypatch):
     logs.clear()
     sb.select_half("B", lambda _message: None, chip="29f400")
     assert logs == ["visible half: 'B' (bottom/working)"]
+
+
+@pytest.mark.parametrize("chip,label", [("28f200", "param2"), ("29f400", "SA2")])
+def test_program_confirmation_shows_effective_checksum_sector(monkeypatch, tmp_path, chip, label):
+    sh, _ = _fake_softbsl(monkeypatch)
+    path = tmp_path / "reference.bin"
+    path.write_bytes(bytes(sh.IMAGE_SIZE))
+    monkeypatch.setattr(sh, "_resolve_chip", lambda _args: chip)
+    monkeypatch.setattr(sh, "_select_agent_for_chip", lambda *_args: None)
+    monkeypatch.setattr(sh, "_check_image_checksums", lambda _image: (True, []))
+    prompts = []
+    monkeypatch.setattr("builtins.input", lambda prompt: prompts.append(prompt) or "no")
+    args = types.SimpleNamespace(image=path, scope="program", dry_run=False, yes=False)
+    with pytest.raises(sh.SoftBSLError, match="aborted"):
+        sh.cmd_flash(args)
+    assert len(prompts) == 1 and label in prompts[0]
+
+
+@pytest.mark.parametrize("already_installed", [False, True])
+def test_program_only_requires_matching_retained_routine(monkeypatch, already_installed):
+    sh, sb = _fake_softbsl(monkeypatch)
+    target = bytearray(b"\xFF" * sh.IMAGE_SIZE)
+    target[0x7200 ^ sh.DESCR] = 0x55  # MS41.1 V33 routine, outside the erased blocks
+    live = bytearray(target)
+    if not already_installed:
+        live[0x7200 ^ sh.DESCR] = 0xFF
+    erases = []
+    monkeypatch.setattr(sb, "erase", lambda address: erases.append(address) or 1)
+    monkeypatch.setattr(sb, "crc_read",
+                        lambda cpu, n: bytes(live[cpu ^ sh.DESCR:(cpu ^ sh.DESCR) + n]))
+    options = dict(scope="program", chip="28f200", baud="low", do_verify=False,
+                   progress_cb=lambda *_args: None)
+    if already_installed:
+        sb.flash_image(bytes(target), **options)
+        assert erases == [0x20000, 0x2000]
+    else:
+        with pytest.raises(sh.SoftBSLError, match="omit changes"):
+            sb.flash_image(bytes(target), **options)
+        assert erases == []
 
 
 def test_flash_image_calls_progress_cb_program_and_verify(monkeypatch):

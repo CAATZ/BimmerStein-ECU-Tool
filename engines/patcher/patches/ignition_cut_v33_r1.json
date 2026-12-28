@@ -1,0 +1,835 @@
+{
+  "id": "ignition_cut_v33_r1",
+  "version": "V33",
+  "status": "Superseded timing build - detection and removal only",
+  "tested": false,
+  "maturity": "Experimental",
+  "validation": "Needs testing",
+  "verification": "Focused offline checks only. Bench and vehicle validation are pending.",
+  "title": "Ignition Cut",
+  "user_description": "Progressive or hard spark cut with independent timing. Fuel correction is uncapped during hard cut. Check injector duty cycle. Optional maximum coolant temperature for ignition cut.",
+  "description": "Progressive or hard spark cut with independent timing. Fuel correction is uncapped during hard cut. Check injector duty cycle. Optional maximum coolant temperature for ignition cut.",
+  "target": "MS41.3",
+  "recompute": [
+    "program",
+    "cal"
+  ],
+  "requires": [],
+  "conflicts": [
+    "ignition_cut",
+    "ignition_cut_v2",
+    "ignition_cut_v3",
+    "ignition_cut_v4",
+    "ignition_cut_v5",
+    "ignition_cut_v6",
+    "ignition_cut_v7",
+    "ignition_cut_v8",
+    "ignition_cut_v9",
+    "ignition_cut_v10",
+    "ignition_cut_v11",
+    "ignition_cut_v12",
+    "ignition_cut_v13",
+    "ignition_cut_v14",
+    "ignition_cut_v16",
+    "ignition_cut_v17",
+    "ignition_cut_v18",
+    "ignition_cut_v19",
+    "ignition_cut_v20",
+    "ignition_cut_v21_r1",
+    "ignition_cut_v21_r2",
+    "ignition_cut_v21_r3",
+    "ignition_cut_v21_r4",
+    "ignition_cut_v21_r5",
+    "ignition_cut_v21_r6",
+    "ignition_cut_v21_r7",
+    "ignition_cut_v21_r8",
+    "ignition_cut_v21_r9",
+    "ignition_cut_v21",
+    "ignition_cut_v22",
+    "ignition_cut_v23",
+    "ignition_cut_v24",
+    "ignition_cut_v25",
+    "ignition_cut_v26",
+    "ignition_cut_v27",
+    "ignition_cut_v28",
+    "ignition_cut_v29",
+    "ignition_cut_v30",
+    "ignition_cut_v31",
+    "ignition_cut_v32"
+  ],
+  "supersedes": [
+    "ignition_cut",
+    "ignition_cut_v2",
+    "ignition_cut_v3",
+    "ignition_cut_v4",
+    "ignition_cut_v5",
+    "ignition_cut_v6",
+    "ignition_cut_v7",
+    "ignition_cut_v8",
+    "ignition_cut_v9",
+    "ignition_cut_v10",
+    "ignition_cut_v11",
+    "ignition_cut_v12",
+    "ignition_cut_v13",
+    "ignition_cut_v14",
+    "ignition_cut_v16",
+    "ignition_cut_v17",
+    "ignition_cut_v18",
+    "ignition_cut_v19",
+    "ignition_cut_v20",
+    "ignition_cut_v21_r1",
+    "ignition_cut_v21_r2",
+    "ignition_cut_v21_r3",
+    "ignition_cut_v21_r4",
+    "ignition_cut_v21_r5",
+    "ignition_cut_v21_r6",
+    "ignition_cut_v21_r7",
+    "ignition_cut_v21_r8",
+    "ignition_cut_v21_r9",
+    "ignition_cut_v21",
+    "ignition_cut_v22",
+    "ignition_cut_v23",
+    "ignition_cut_v24",
+    "ignition_cut_v25",
+    "ignition_cut_v26",
+    "ignition_cut_v27",
+    "ignition_cut_v28",
+    "ignition_cut_v29",
+    "ignition_cut_v30",
+    "ignition_cut_v31",
+    "ignition_cut_v32"
+  ],
+  "cave": {
+    "region": "proghigh",
+    "base": 236656,
+    "splice_off": 235818,
+    "splice_op": "calls",
+    "relocatable": false,
+    "splices": [
+      {
+        "off": 235818,
+        "base": 243712,
+        "op": "calls"
+      },
+      {
+        "off": 235918,
+        "base": 243712,
+        "op": "calls"
+      },
+      {
+        "off": 144730,
+        "base": 239104,
+        "op": "calls"
+      },
+      {
+        "off": 196368,
+        "base": 238096,
+        "op": "jmps"
+      },
+      {
+        "off": 165180,
+        "base": 238126,
+        "op": "jmps"
+      },
+      {
+        "off": 195890,
+        "base": 238160,
+        "op": "jmps"
+      },
+      {
+        "off": 164020,
+        "base": 238190,
+        "op": "jmps"
+      },
+      {
+        "off": 164618,
+        "base": 238220,
+        "op": "jmps"
+      },
+      {
+        "off": 192604,
+        "base": 238310,
+        "op": "jmps"
+      },
+      {
+        "off": 192798,
+        "base": 238334,
+        "op": "jmps"
+      },
+      {
+        "off": 213534,
+        "base": 238572,
+        "op": "jmps"
+      },
+      {
+        "off": 214120,
+        "base": 238576,
+        "op": "jmps"
+      },
+      {
+        "off": 193112,
+        "base": 238442,
+        "op": "jmps"
+      },
+      {
+        "off": 192596,
+        "base": 238848,
+        "op": "calls"
+      },
+      {
+        "off": 192706,
+        "base": 238848,
+        "op": "calls"
+      },
+      {
+        "off": 192790,
+        "base": 238894,
+        "op": "calls"
+      },
+      {
+        "off": 192904,
+        "base": 238894,
+        "op": "calls"
+      },
+      {
+        "off": 184802,
+        "base": 238940,
+        "op": "jmps"
+      },
+      {
+        "off": 7512,
+        "base": 239360,
+        "op": "calls"
+      },
+      {
+        "off": 7724,
+        "base": 239360,
+        "op": "calls"
+      },
+      {
+        "off": 234856,
+        "base": 241910,
+        "op": "calls"
+      },
+      {
+        "off": 200446,
+        "base": 241980,
+        "op": "jmps"
+      },
+      {
+        "off": 190392,
+        "base": 242186,
+        "op": "jmps"
+      },
+      {
+        "off": 188952,
+        "base": 242286,
+        "op": "jmps"
+      },
+      {
+        "off": 214258,
+        "base": 238580,
+        "op": "jmps"
+      },
+      {
+        "off": 236092,
+        "base": 239688,
+        "op": "jmps"
+      },
+      {
+        "off": 202094,
+        "base": 239692,
+        "op": "jmps"
+      },
+      {
+        "off": 202256,
+        "base": 239696,
+        "op": "jmps"
+      },
+      {
+        "off": 203626,
+        "base": 244236,
+        "op": "calls"
+      }
+    ],
+    "cals": {
+      "CUTSW": 92773,
+      "CUTRPM": 92774,
+      "CUT_HYST": 92775,
+      "CUT_RETARD_RANGE": 92778,
+      "CUT_IGN_ANGLE": 92779,
+      "CUT_FUEL_PCT": 92776,
+      "CUT_MODE": 67568,
+      "CUT_REL": 67569,
+      "CUT_TRANSITION": 67570,
+      "CUT_PROGRESSIVE_RANGE": 72305,
+      "CUT_PROGRESSIVE_MAX": 72306,
+      "CUT_MAX_ECT": 72309
+    },
+    "retard_entries": {
+      "state": 239616,
+      "timing": 239360,
+      "qualification": 239424,
+      "ram": 55299,
+      "check": 239626,
+      "state_body": 240128,
+      "source_ram": 55300
+    },
+    "knock_entries": {
+      "dirty": 258048,
+      "timing_dirty": 258102,
+      "timing_release": 258126,
+      "initialize": 258166,
+      "active": 258210,
+      "request": 258294,
+      "ingress": 258364,
+      "prefilter": 258570,
+      "global_gate": 258670
+    },
+    "knock_layout": {
+      "base": 258048,
+      "raw": 63198,
+      "sample": 64630,
+      "phase": 64671,
+      "request": 251240,
+      "ingress": 216830,
+      "telemetry": 62611,
+      "prefilter": 174008,
+      "fault": 175104,
+      "output": 175436,
+      "global_gate": 172568,
+      "global_skip": 172716,
+      "sync": 64862,
+      "windows": [
+        17210,
+        20832
+      ],
+      "snapshots": [
+        17364,
+        17548,
+        17730,
+        18466,
+        18650,
+        18832,
+        20914,
+        21064,
+        21214,
+        21386,
+        21536,
+        21684
+      ],
+      "caller": 217050,
+      "enabled": 64860,
+      "rpm": 64572,
+      "coolant": 63124,
+      "derivative": 64573
+    },
+    "knock_marker_abi": {
+      "initialized": 167,
+      "timing_episode_latched": 231
+    },
+    "charge_event": 260096,
+    "timing_register_bank": {
+      "base": 64952,
+      "bytes": 32,
+      "angle_word": 64956
+    },
+    "coil_observation": {
+      "entry": 256064,
+      "capture_hook": 252476,
+      "aggregate_hook": 218478,
+      "individual_hook": 218640,
+      "omitted_charge_mask": 55348,
+      "previous_fire_omission": 55349,
+      "expected_record": 55350,
+      "omitted_capture_mask": 55352,
+      "sampled_duration": 55354,
+      "sampled_status": 55356
+    },
+    "fuel_correction": {
+      "entry": 259072,
+      "hook": 161114,
+      "continuation": 161126,
+      "state_ram": 55308,
+      "foreground_save_r0_bytes": 16,
+      "delta_r0_bytes": 12
+    },
+    "progressive_curve": 72272,
+    "progressive_guard": 260018,
+    "coolant_guard": {
+      "init": 260608,
+      "sample": 260620,
+      "hook": 220010,
+      "ect": 63124,
+      "pending": 60003,
+      "status": 55326
+    }
+  },
+  "edits": [
+    {
+      "off": 235818,
+      "expect": "65f204ff",
+      "data": "da0300f8"
+    },
+    {
+      "off": 235918,
+      "expect": "65f204ff",
+      "data": "da0300f8"
+    },
+    {
+      "off": 144730,
+      "expect": "f2f47ceff6f482efc2f5a0fc",
+      "data": "da0300e6fa0300f4cc00cc00"
+    },
+    {
+      "off": 237216,
+      "expect": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "data": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    },
+    {
+      "off": 196368,
+      "expect": "88d08880",
+      "data": "fa0310e2"
+    },
+    {
+      "off": 165998,
+      "expect": "c4861800",
+      "data": "c4861800"
+    },
+    {
+      "off": 166044,
+      "expect": "c4471000",
+      "data": "c4471000"
+    },
+    {
+      "off": 202046,
+      "expect": "f3fa34fc",
+      "data": "f3fa34fc"
+    },
+    {
+      "off": 192604,
+      "expect": "e6f4c4f0",
+      "data": "fa03e6e2"
+    },
+    {
+      "off": 192798,
+      "expect": "e6f418f0",
+      "data": "fa03fee2"
+    },
+    {
+      "off": 205384,
+      "expect": "e6fc46ee",
+      "data": "e6fc46ee"
+    },
+    {
+      "off": 205428,
+      "expect": "e6fc52ee",
+      "data": "e6fc52ee"
+    },
+    {
+      "off": 213596,
+      "expect": "f3f83cfc",
+      "data": "f3f83cfc"
+    },
+    {
+      "off": 237984,
+      "expect": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "data": "fa03e8e367f8f00047f8a0003d08f3f801d869872d03e1f875f802d8db00e004db00da03a2e33d0ff3f801d867f8f00047f8a0003df4f3f802d846f518f03d0269810d016982db00da03a2e33d10f3f801d867f8f00047f8a0003de1f3f802d846f518f03d0269850d0267f80a00db00ecf4ecf5f05eda03c2e12d03fcf5fcf4db00fcf5fcf488d08880fa0214bf8a180b10ecf4ecf5f05cda03c2e12d03fcf5fcf4db00fcf5fcf488608880fa0240c5ecf4ecf5f05cda03c2e12d03fcf5fcf4db00fcf5fcf488608890fa0236bdecf4ecf5f05cda03c2e12d03fcf5fcf4db00fcf5fcf488608890fa02b8c0ecf4ecf5f05cda03c2e12d03fcf5fcf4db00fcf5fcf488808890fa020ec3ecf4da03a0e12d03fcf4fa032e58fcf4f3fa34fcfa0342558a180c10ecf4ecf5f059da03c2e12d04fcf5fcf4fa02a8b6fcf5fcf4f4893300fa02aab5ecf4da03a2e32d03fcf4fa02bcb0fcf4e6f4c4f0fa0260b0ecf4da03a2e32d03fcf4fa027eb1fcf4e6f418f0fa0222b1ecf4da03bae72d0fe6f40202f6f43af5f6f43cf5f6f43ef5e7f8ef0065f802d8fcf4fa037003fcf4f489d4abfa032202ecf4da03bae73d0bf489f2abc084f4843af53d05fcf4c2f45af5fa036c04fcf4fa03da048a181410ecf4ecf5f059da03c2e12d0cd4490200f6f40efdd4490400f6f410fdfcf5fcf4fa0222b4fcf5fcf48a0a0200fa025cb2fa029ab2da03a0e13d12f3f801d867f8f00047f8a0003d0cda03d2e33d09da030ae847f8c3003d04e1f875f802d8db00e004db00f3f803d847f8c3003d04f3f805d847f8e700db00"
+    },
+    {
+      "off": 165180,
+      "expect": "88608880",
+      "data": "fa032ee2"
+    },
+    {
+      "off": 195890,
+      "expect": "88608890",
+      "data": "fa0350e2"
+    },
+    {
+      "off": 164020,
+      "expect": "88608890",
+      "data": "fa036ee2"
+    },
+    {
+      "off": 164618,
+      "expect": "88808890",
+      "data": "fa038ce2"
+    },
+    {
+      "off": 193958,
+      "expect": "d633c2fd",
+      "data": "d633c2fd"
+    },
+    {
+      "off": 213534,
+      "expect": "f489d4ab",
+      "data": "fa03ece3"
+    },
+    {
+      "off": 214120,
+      "expect": "c2f45af5",
+      "data": "fa03f0e3"
+    },
+    {
+      "off": 193112,
+      "expect": "8a0a1f00",
+      "data": "fa036ae3"
+    },
+    {
+      "off": 192596,
+      "expect": "e4c92b00",
+      "data": "da0300e5"
+    },
+    {
+      "off": 192706,
+      "expect": "e4c92b00",
+      "data": "da0300e5"
+    },
+    {
+      "off": 192790,
+      "expect": "e4894200",
+      "data": "da032ee5"
+    },
+    {
+      "off": 192904,
+      "expect": "e4894200",
+      "data": "da032ee5"
+    },
+    {
+      "off": 184802,
+      "expect": "8a080220",
+      "data": "fa035ce5"
+    },
+    {
+      "off": 238848,
+      "expect": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "data": "ec88be88ecf4da0390e73d0ee7f8fe0046f918f02d02e7f8fd0065f802d8fcf4fc88e4c92b00db00fcf4fc88db00ec88be88ecf4da0390e73d0ee7f8fb0046f918f02d02e7f8f70065f802d8fcf4fc88e4894200db00fcf4fc88db00ecf4ecf5f059da03e8e12d23e004e4894000c4495e00c4496000c4496200c4496400d4496e0042f46800ed0fe004c4496600c4496800c4496a00c4496c00c4496e00fcf5fcf4fa027694fcf5fcf4fa02e093fcf5fcf48a080220fa02da93fa02ea91"
+    },
+    {
+      "off": 239504,
+      "expect": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "data": "da03a0e13d0df3f801d867f8f00047f8a0003d09da03d2e33d06e1f875f802d8db00cc00cc00e004db00da03a2e33d0bf3f801d867f8f00047f8a0003df4f3f802d867f81000db00"
+    },
+    {
+      "off": 7512,
+      "expect": "f00267f00f00",
+      "data": "da0300e7cc00"
+    },
+    {
+      "off": 7724,
+      "expect": "f00267f00f00",
+      "data": "da0300e7cc00"
+    },
+    {
+      "off": 239104,
+      "expect": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "data": "ec88be88ec00ecf5e6000400da03b0dccc00cc00cc00cc00cc00cc00cc00fcf5fc00fc88f2f47cefdb00cc00cc00cc00cc00cc00cc00cc00cc00cc00cc00cc00cc00cc00cc00cc00cc00cc00cc00cc00cc00cc00cc00cc00cc00cc00cc00cc00ec00ecf5ecf6e6000400f3fa652a47faff002d3849a02d1549a13d05f3fa61fd69a22d300d0e49a23d05f3fa61fd69a12d290d0749a43d26f3fa60fd67fa80002d21f3fa01d869a12d14f3fa672a47faff002d07f3fc662a41ca8d032d0221ca0d03f3fc662a0d00f3fa3cfc41ac8d0a0d05f3fa3cfc43fa662a8d04e11a75fa01d80d04e7fafe0065fa01d8fcf6fcf5fc00db00"
+    },
+    {
+      "off": 239360,
+      "expect": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "data": "f6f0b8fdf6f2bcfdc608b8fdda0300e8fa03c0f6cc00cc0040249d0af024da0336f0e7f81f0075f802d80d02da034ef0fc08cc00f2f2bcfdf00267f00f00db00"
+    },
+    {
+      "off": 239424,
+      "expect": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "data": "ec88ecf447fdc1003d0cf2f430fd66f47f003d07f2f432fd66f400c03d02e7fdc300fcf4fc88db00ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    },
+    {
+      "off": 239616,
+      "expect": "ffffffffffffffffffffffffffff",
+      "data": "fa0300eacc00cc00cc00fa030aea"
+    },
+    {
+      "off": 240128,
+      "expect": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "data": "ec88ecf7e0070d04cc00ec88ecf7e017ec00ecf4ecf5ecf6ecf3e6000400f3fc03d8e7fdc000e6f3ff00f3f801d867f8f80047f8a000ea3040ecf3fa3cfc43fa87dbea9040ece6000800f2f4e80746f4fa03ea30acebf2f4ea0746f400ddea30acebe6000400f3f8b6fd67f84000ea20b0ebf3f89af143f8e547ea90b0ebf3f8d0e843f8e647ea80b0ebf3f8e0474980ea20e2ea4981ea30a4eaf3f861fd6982ea00c2ea4982ea30b4eaf3f861fd6981ea00c2ea4984ea30b0ebf3f860fd67f88000f3fae24749a0ea20dcea49a1ea30b0eb4980ea30b0ebea00e2ea4980ea20b0ebf3f8e1474980ea2024eb4981ea30b0ebf3f81fd86d5cf3f6f3474961ed582d04f3f8ef476d540d06f3f8f4472d5047f84000ed4df3f8e347f3faee47e127ea0014ecf3f6f6474961ed422d04f3f8ed476d3e0d06f3f8f7472d3a47f84000ed37f3fa3cfcf3f8e34743f814f0ed302d0343fa14f09d2cf3fae74747faff003d09f3fae34747fafd008d03e7faff000d0109a343fa87db8d02f3fa87db41a89d01f18af3fa3cfc41a89d0e67fcfd0047fcc1003d0df3f804d849813d09f3f813fd67f880002d04e1170d43e6000400e6f3ff00f3f81ed86d43f3f8652a49802d1549813d05f3f861fd69822d390d0e49823d05f3f861fd69812d320d0749843d2ff3f860fd67f880002d2af3f6f0474961ed262d04f3f86b2a6d220d06f3f8f1472d1e47f84000ed1bf3f8662af3fa6a2ae13749a02d1041a89d0e43f83cfcfd0b218af3fa3cfc41a88d0643fa14f09d03e7fdc1000d0449722dbae6f3ff00da0340e749e12d0ce7ffff0047fdc3003d01f1f6be88f7f704d8f7fd03d80d10e7ffc00047fdc3003d0bf3f803d847f8c3003d06f3f804d841873d02e7ffc300fcf3fcf6fcf5fcf4fc00f18ffcf7fc88db00ffffffff",
+      "name": "ignition_cut_v33_ms413_state"
+    },
+    {
+      "off": 236656,
+      "expect": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "data": "fa0300f801d867f8f00047f8a0003d06da0360e6f3f801d869833d04fcf465f204ffdb00da0300f0e7f81f0075f802d8fcf4db00cc00cc00cc00cc00cc00cc00f3fa01d867faf00047faa0002d0ee6f500c0f6f502d8f7fa04d8da0300fae6f5a000f6f50cd8f7fa01d8db00"
+    },
+    {
+      "off": 241664,
+      "expect": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "data": "ec88be88ecf4e004f6f406d8f6f408d8f6f40ad8f3f805d847f8e7003d05f3f803d847f8c3002d04e7f8a700f7f805d8fcf4fc88db00ec88be88da0300f0ecf4e7f8e700f7f805d8fcf4fc88db00ec88be88ecf4f3f803d847f8c3002d09f3f805d847f8e7003d04e7f8a700f7f805d8fcf4fc88db00f3f805d867f8bf0047f8a7002d0ef3f807d849832d06e7f83f00f7f806d8f7f80bd8e7f8a700f7f805d8db00ec88be88da0376f0f3f801d867f8f00047f8a0003d17f3f802d867f820003d0ef3f801d869843d0af3f803d847f8c3003d09f3f805d847f8e7003d08da0300f0e0140d05e7f8a700f7f805d8e004fc884840db00ec88ecf4f3f80bd847f83f002d17ec88be88da03a2f03d0bf3f8dff647f80c003d06f2f4e0f6f6f408d8e1180d01e108f7f807d8e108f7f80ad8fc88fcf4fc88e6f1def6db00ec88ecf4f3f80bd847f83f003d06fcf4fc88c2f1e1f6fa03024fbe88ecf5f2f4e0f6c091f7f293f44815ed3df148e44176fcec88c2f507d848523d0442f408d82d310d2b48513d2942f408d82d26f3f8dff647f80c003d21f041084148463d01e00443f89ffc3d19f2f4e0f6f6f408d8e128f7f807d8e118f7f80ad8f3f806d847f83f002d05e0154c5175fa06d80d0ae0154c5175fa0bd80d05e0154c51915065fa0bd8fc88ec88fcf466f4fff7f2f512fed455040066f500087045f2f512fec4450400fcf5fcf4fc88fa03124fecf4ecf5da03a2f03d0ce0154c56f3f80bd8618a2d06fcf5fcf4f0465c14fa02bca7f2f41cfd68442d0d8a1917e08a1915f08a2f13808a2f11a0f2f40cea66f400103d0cfcf5fcf4e6f4fffb64f41cfdf4e6cce9c0e75c87fa024cadfcf5fcf4fa0200acec88ecf4da03a2f03d0ef3f80bd847f83f003d09f2f41cfd66f400042d04fcf4fc88fa021ca2fcf4fc88fa02aca2",
+      "name": "knock recovery from completed native 0102 replies"
+    },
+    {
+      "off": 826,
+      "expect": "43f090fa",
+      "data": "43f090fa",
+      "name": "unchanged native crank capture"
+    },
+    {
+      "off": 4448,
+      "expect": "43f090fa",
+      "data": "43f090fa",
+      "name": "unchanged native crank capture"
+    },
+    {
+      "off": 234856,
+      "expect": "e6f1def6",
+      "data": "da03f6f0",
+      "name": "knock request"
+    },
+    {
+      "off": 980,
+      "expect": "f2f6def6",
+      "data": "f2f6def6",
+      "name": "unchanged native crank capture"
+    },
+    {
+      "off": 1164,
+      "expect": "f2f6def6",
+      "data": "f2f6def6",
+      "name": "unchanged native crank capture"
+    },
+    {
+      "off": 1346,
+      "expect": "f2f6def6",
+      "data": "f2f6def6",
+      "name": "unchanged native crank capture"
+    },
+    {
+      "off": 2082,
+      "expect": "f2f6def6",
+      "data": "f2f6def6",
+      "name": "unchanged native crank capture"
+    },
+    {
+      "off": 2266,
+      "expect": "f2f6def6",
+      "data": "f2f6def6",
+      "name": "unchanged native crank capture"
+    },
+    {
+      "off": 2448,
+      "expect": "f2f6def6",
+      "data": "f2f6def6",
+      "name": "unchanged native crank capture"
+    },
+    {
+      "off": 4530,
+      "expect": "f2f6def6",
+      "data": "f2f6def6",
+      "name": "unchanged native crank capture"
+    },
+    {
+      "off": 4680,
+      "expect": "f2f6def6",
+      "data": "f2f6def6",
+      "name": "unchanged native crank capture"
+    },
+    {
+      "off": 4830,
+      "expect": "f2f6def6",
+      "data": "f2f6def6",
+      "name": "unchanged native crank capture"
+    },
+    {
+      "off": 5002,
+      "expect": "f2f6def6",
+      "data": "f2f6def6",
+      "name": "unchanged native crank capture"
+    },
+    {
+      "off": 5152,
+      "expect": "f2f6def6",
+      "data": "f2f6def6",
+      "name": "unchanged native crank capture"
+    },
+    {
+      "off": 5300,
+      "expect": "f2f6def6",
+      "data": "f2f6def6",
+      "name": "unchanged native crank capture"
+    },
+    {
+      "off": 200446,
+      "expect": "c2f1e1f6",
+      "data": "fa033cf1",
+      "name": "knock ingress"
+    },
+    {
+      "off": 190392,
+      "expect": "f0465c14",
+      "data": "fa030af2",
+      "name": "knock prefilter"
+    },
+    {
+      "off": 188952,
+      "expect": "9a0e48a0",
+      "data": "fa036ef2",
+      "name": "knock global_gate"
+    },
+    {
+      "name": "Committed combustion and private recovery",
+      "off": 238568,
+      "expect": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "data": "ea00f8e3ea0024e4ea00dae4ea00ece4f3f801d867f8f00047f8a0003d0df3f802d867f820003d04f3f801d869842d03e1f875f802d8db00e004db00f3f801d867f8f00047f8a0003d35f3f802d867f810002d11e7f8ef0065f802d8e6f40202f6f40ed8f6f410d8f6f412d8e7f8800075f802d80d10da03a2e33d0df3f802d867f880002d1748969d15f4890ed82d122981e4890ed8f489d4abc08462f460fd3d09f4893af53d06f489daab65f85cf5fa033003f489d4abfa032202f3f801d867f8f00047f8a0003db7da03a2e33db3f3f802d867f810003daef3f802d867f880002da9f2f40ed872f410d872f412d8db00da03a4e43d04c2f45af5fa036c04fa03da04da03a4e43d04f3f85cf5fa03f604fa03ce06"
+    },
+    {
+      "off": 214258,
+      "expect": "f3f85cf5",
+      "data": "fa03f4e3"
+    },
+    {
+      "name": "ignition_cut_v33_ms413_charge",
+      "off": 243712,
+      "expect": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "data": "ecf4f3f801d867f8f000c600040047f8a0003d6fe7f31100f3f81ed86d2ff3f8652a2d0f6d2b49813d039a3027900d0949823d039a3022800d0449843d1f9a301d70f3f9662af18923f83cfcfd0f41839d01f138f3f801d89af41000f3f8672a41899d0c219843f93cfced08e11875f801d8f3f802d89af42b600d08f3f802d89af42f60e7f8fe0065f801d8f3f81fd86d1f8a181d409a5b1b60f3f9e347f18923f83cfcfd1141839d03f13807f31100f3f801d89af40c10f3f8e84741899d08219843f93cfced04e12875f801d80d0fe7f8fd0065f801d8f3f801d88af407000d04e7f8fc0065f801d8fa032ef6fa0330f6fc00fcf465f204fffa0340e8"
+    },
+    {
+      "name": "ignition_cut_v28_ms413_coil",
+      "off": 239680,
+      "expect": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "data": "ea0054e8ea005ee8ea0072e8ea00e4e8ea005ae9ec8865f234d8fc88db004805ed06f182914067f87d0075f834d8fcf4db00ce011f01f2f134d8712373f238d82d2fc2f180fa4815ed29ecf0f00226f084fc7c20e0114c1042f236d83d06f3f035d82d0375f238d80d03911065f238d8c2f080faf0105c2106f184fcf6f136d8f420b2ad911067f27d0063f234d8f7f235d8911065f234d8fcf00d02f68e34d8fa0340daf3f49ffc49433d37ec88be88f3f838d83d31f3f884fc43f89803fd1bf3f888fc43f89803fd16f3f88cfc43f89803fd11f3f890fc43f89803fd0cf3f894fc43f89803fd07f3f898fc43f89803fd02ff040d01fe04f3f885fc73f889fc73f88dfc73f891fc73f895fc73f899fc3d03fc88fa03dc55fc884895ed17ec88be88c2f438d86c498af40f00f0495c24d45482fcf6f53ad8f4a485fcf7fa3cd8fc88f3f894f6fa031456fc88fa033658"
+    },
+    {
+      "off": 236092,
+      "expect": "ce011f01",
+      "data": "fa0348e8"
+    },
+    {
+      "off": 202094,
+      "expect": "f3f49ffc",
+      "data": "fa034ce8"
+    },
+    {
+      "off": 202256,
+      "expect": "f3f894f6",
+      "data": "fa0350e8"
+    },
+    {
+      "off": 202282,
+      "expect": "f46485fc",
+      "data": "f3f63cd8"
+    },
+    {
+      "off": 202308,
+      "expect": "d45482fc",
+      "data": "f2f53ad8"
+    },
+    {
+      "off": 202366,
+      "expect": "d42582fc",
+      "data": "f2f23ad8"
+    },
+    {
+      "off": 232086,
+      "expect": "f7f0b6fa",
+      "data": "cc00cc00"
+    },
+    {
+      "off": 232016,
+      "expect": "f7f0b6fa",
+      "data": "cc00cc00"
+    },
+    {
+      "off": 242688,
+      "expect": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "data": "f2f47ceff6f482eff3f801d869833d06f3f80cd847f8a100ea3002f6ecf1ecf2886088708880889088a088b088e088f0ec00e6000400c2f101d868172d168af114209af10510f3fce947f3fdea470d04f3fc682af3fd692a46f633038d0646f6cd1ced0346f600103d08f3f80cd847f8a100ea30ecf5e6f60010f2fe7eeff2ff80eff2f28ef6f2f828fc72f82afc72f82cfc72f82efc72f830fc72f832fce6f7fffff2f428dc46f480803d0642f42adc3d0342f42cdc2d01e01846f600102d12f0ceca000af6f0e4f0cfca000af6f0f4207240e7edca40f7edc8e6fba10048802d310d04e6fba00048802d22e005f0ce9af50100f0cff48528dcc08d06fd80001bcdf2f40cfe46f400018d03e6f4ffff0d055c84f2fd0efe7c8d704d4047fd03000500050da2204c8840085148568ddff09e00929d02e6f9fffff0af00a29d02e6fafffff05e7c15f04f7c140054c68800f046fba0002d25c2f401d8684740143d3d42f28ef63d3a46f600108d12f2f45efd66f475b546f404103d30f2f424fc72f426fc3d2b8a0029c08a0127208a012530f6f57ceff6fe7eeff6ff80ef48802d18f6f920fcf6fa22fc48802d129840f6f432fc9840f6f430fc9840f6f42efc9840f6f42cfc9840f6f42afc9840f6f428fcf04bf7f80cd8fc880d08fc884880ea206af406f00c00ea006af4fc0098f098e098b098a09890988098709860fcf2fcf1c2f5a0fcfa026675f04c48c02d0ef0d6da03dc4646f600109d0842f456019d05f2f4560140c49d01f04ccb00"
+    },
+    {
+      "off": 243392,
+      "expect": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "data": "8af45b70f2ff00fee6000400c2f304d848333d0bc2f56b2ac2f6f147c2f7f247c2f8662ac2f96a2a0d1248323d0bc2f5ef47c2f6f447c2f7f547c2f8e347c2f9ee470d05c2f5ed47c2f6f747e00749803d06e6f4ff0020454042fd2b0d0af04246f64000ed26004646f4ff00fd02e6f4ff0048713d1e4891fd1c2089c2f53cfc2058fd16289140599d142042f2fa0efff2fb0cfef2fc0efe1b457b99f2f40efef6fc0efef6fb0cfef6fa0eff00420d01f042f6ff00fefa0318e7fa032ce7"
+    },
+    {
+      "off": 235988,
+      "expect": "c2f080faf44072b1",
+      "data": "c2f280faf44272b1"
+    },
+    {
+      "off": 236008,
+      "expect": "f2f052fe22f060fa46f0f22b",
+      "data": "f2f152fe22f160fa46f1f22b"
+    },
+    {
+      "off": 236034,
+      "expect": "c2f068fc02f052fef6f08cfe",
+      "data": "c2f168fc02f152fef6f18cfe"
+    },
+    {
+      "off": 236058,
+      "expect": "c2f080fa0000d42066b1",
+      "data": "c2f180fa0011d42166b1"
+    },
+    {
+      "off": 236072,
+      "expect": "f2f09afc9a0102a076f000010822b802",
+      "data": "f2f19afc9a0102a076f100010822b812"
+    },
+    {
+      "off": 243246,
+      "name": "ignition_cut_v31_ms413_progressive",
+      "expect": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "data": "0d010d32e0144c408a0121c0b18065f82fd88a2f1f8047f311002d1cc034f4344f5a2d18fa03b2f7c2f42ed886f410008d01e004e6000f00f7f82ed8f494a03741939d08e0144c4075f82fd80d1463f82fd83d11e7f8df0065f802d8fc00fcf465f204fffa0340e88a0105c0e0144c40b18065f82fd8fc00e6f40003f6f406d8f68e0ad8e7f83f0075f802d8fa0344e8"
+    },
+    {
+      "off": 243616,
+      "name": "ignition_cut_v29_ms413_ranks",
+      "expect": "ffffffffffffffffffffffffffffffffff",
+      "data": "00060e01070c02080f03090d040a0b0510"
+    },
+    {
+      "off": 243634,
+      "name": "ignition_cut_v31_ms413_progressive_guard",
+      "expect": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "data": "47f81100fd0c27f81100f3f9735a47f91000ed154189ed13f3f9745a0d09f3f9715a47f91000ed0b4189ed09f3f9725a47f91000ed044139ed02fa0356f6fa0382f6"
+    },
+    {
+      "off": 203626,
+      "expect": "f3f894f6",
+      "data": "da030cfa"
+    },
+    {
+      "name": "ignition_cut_v33_ms413_coolant",
+      "off": 244224,
+      "expect": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "data": "f68e2ed8ec88ecf7e0070d03ec88ecf7e017ec00ecf4ecf5ecf6e00548702d1a8a1818608a2816708a0314c0f3f863ea3d11f2f492f646f441008d0c46f4f403ed09f3f894f647f80c008d0447f8fa00ed01e027e6000500f3fd751a47fdff002d59e7fa830047fd40008d5447fdf400ed5148712d4fe7fa860048702d4bf3fc94f6e7fa820041cd9d45f3f81ed849812d4047f887002d3de7fa870047f886002d39e7fa850047f883002d3447f882008d3147f88500ed2ee7fa840029d441cded29f3fd711a47fd1000ed06f3f8721a2d0347f81000fd01e10de6000400f3fc662af19c23fc3cfcfd1543f9672afd0343fc672afd0f41cdfd0df3fd6a2a41d99d08e6000500f3f8f0074981ed0241cdfd01e11ae6000800f2f4e80746f4fa033d6bf2f4ea0746f400dd3d66e6000500f3f8e10749813d60e6000500f3fd761a47fdff002d59e7fb830047fd40008d5447fdf400ed5148712d4fe7fb860048702d4bf3fc94f6e7fb820041cd9d45f3f81fd849812d4047f887002d3de7fb870047f886002d39e7fb850047f883002d3447f882008d3147f88500ed2ee7fb840029d441cded29f3fd731a47fd1000ed06f3f8741a2d0347f81000fd01e10de6000500f3fce307f19c23fc3cfcfd1543f9e807fd0343fce807fd0f41cdfd0df3fdee0741d99d08e6000500f3f8f3074981ed0241cdfd01e11bbe88f6f51ed848702d18f3f801d867f8f00047f8a0003d119af50470e7f8fe0065f801d89af509f06e5be7f8bf0065f802d8e7f8fd0065f801d8fcf6fcf5fcf4fc0048702d05fcf7fc88f3f894f6db00fcf7fc88db00"
+    }
+  ],
+  "family_id": "ignition_cut_v33",
+  "revert_superseded": true,
+  "cal_defaults": {
+    "CUT_RETARD_RANGE": 6,
+    "CUT_MODE": 255,
+    "CUT_REL": 20,
+    "CUT_TRANSITION": 1,
+    "CUT_FUEL_PCT": 4096,
+    "CUT_PROGRESSIVE_RANGE": 0,
+    "CUT_PROGRESSIVE_MAX": 6,
+    "CUT_MAX_ECT": 255
+  },
+  "allow_direct_upgrade": [
+    "ignition_cut_v20",
+    "ignition_cut_v21_r1",
+    "ignition_cut_v21_r2",
+    "ignition_cut_v21_r3",
+    "ignition_cut_v21_r4",
+    "ignition_cut_v21_r5",
+    "ignition_cut_v21_r6",
+    "ignition_cut_v21_r7",
+    "ignition_cut_v21_r8",
+    "ignition_cut_v21_r9",
+    "ignition_cut_v21",
+    "ignition_cut_v22",
+    "ignition_cut_v23",
+    "ignition_cut_v24",
+    "ignition_cut_v25",
+    "ignition_cut_v26",
+    "ignition_cut_v27",
+    "ignition_cut_v28",
+    "ignition_cut_v29",
+    "ignition_cut_v30",
+    "ignition_cut_v31",
+    "ignition_cut_v32"
+  ],
+  "deprecated": true,
+  "superseded_by": "ignition_cut_v33"
+}

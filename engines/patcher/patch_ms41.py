@@ -33,6 +33,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FLASHER = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, FLASHER)
 import checksum  # noqa: E402  (boot-CRC + cal recompute)
+from ms41 import MS41ECU  # noqa: E402
 
 PATCH_DIR = os.path.join(HERE, "patches")
 FULL = 262144
@@ -117,7 +118,7 @@ def _add_v21_hook_anchors(patches):
         # native hooks must still be stock even if an older cave matches.
         native = {}
         for patch in cuts:
-            if patch["version"] not in ("V21", "V22", "V23"):
+            if patch["version"] not in ("V21", "V22", "V23", "V24", "V25", "V26", "V27", "V28", "V29", "V30", "V31", "V32", "V33"):
                 continue
             for edit in patch["edits"]:
                 original = bytes.fromhex(edit["expect"])
@@ -352,8 +353,62 @@ def _restore_edit_bytes(data, patch):
     return restored
 
 
+def progressive_curve(width, peak):
+    """Nearest seventeenth, ties up. Index zero is one bin below hard cut."""
+    if not 0 <= width <= 16 or not 1 <= peak <= 16:
+        raise PatchError("Invalid progressive cut range or maximum")
+    return bytes(max(1, (2 * peak * j + width) // (2 * width))
+                 for j in range(width, 0, -1)).ljust(16, bytes(1))
+
+
+def progressive_erased(data, patch):
+    """A pre-progressive tune has no settings or curve for this owner."""
+    cave = patch.get("cave") or {}
+    start = cave.get("progressive_curve")
+    return (start is not None and data[start:start + 16] == b"\xff" * 16
+            and all(data[a] == 255 for k, a in cave["cals"].items() if "_PROGRESSIVE_" in k))
+
+
+def progressive_payload(data, patch):
+    cave = patch["cave"]
+    prefix = "CUT" if "CUTRPM" in cave["cals"] else "LC"
+    width, peak = (data[cave["cals"][prefix + "_PROGRESSIVE_" + key]]
+                   for key in ("RANGE", "MAX"))
+    # Preserve V29 calibration layout. V30 bypasses index 17 in code.
+    curve = progressive_curve(width, peak) + (bytes(1) if prefix == "CUT" else b"")
+    return cave["progressive_curve"], curve
+
+
+def _retained_progressive(data, patch):
+    """Recognize complete curve/settings left after removing this feature."""
+    try:
+        start, curve = progressive_payload(data, patch)
+    except PatchError:
+        return False
+    return data[start:start + len(curve)] == curve
+
+
 def direct_upgrade_error(image, current, patches):
     """Accept a clean install, an intact current revision, or an exact migration."""
+    release = (current.get("cave") or {}).get("cals", {}).get("LC_RELEASE")
+    if release is not None and image[release] not in (0, 255) and not is_applied(image, current):
+        return f"Launch release calibration space at 0x{release:05X} is already in use."
+    cave = current.get("cave") or {}
+    if "progressive_curve" in cave and not is_applied(image, current):
+        start = cave["progressive_curve"]
+        size = 17 if "CUTRPM" in cave["cals"] else 16
+        fields = [image[a] for k, a in cave["cals"].items() if "_PROGRESSIVE_" in k]
+        # An installed progressive predecessor already owns these bytes.
+        # Let the editor diagnose or repair its curve after migration.
+        owned = any((patches[pid].get("cave") or {}).get("progressive_curve") == start
+                    and is_applied(image, patches[pid]) for pid in current["supersedes"])
+        if not owned and any(x != 255 for x in [*image[start:start + size], *fields]):
+            try:
+                _, expected = progressive_payload(image, current)
+            except PatchError:
+                expected = None
+            if image[start:start + size] != expected:
+                return f"Progressive cut calibration space at 0x{start:05X} is already in use."
     if is_absent(image, current) or is_applied(image, current):
         return None
     for old_id in current["supersedes"]:
@@ -478,6 +533,14 @@ def check_base(data, target):
     return None
 
 
+def base_version(data):
+    """Use the same complete program/calibration identity for browsing and composition."""
+    if MS41ECU.check_hybrid(data):
+        return None
+    matches = [version for version in FINGERPRINTS if check_base(data, version) is None]
+    return matches[0] if len(matches) == 1 else None
+
+
 def cmd_list(patches, args):
     print(f"MS41 patch library ({len(patches)} patches):\n")
     for pid, p in patches.items():
@@ -595,6 +658,21 @@ def with_startup_wait(data, patch_ids, patches):
     return selected
 
 
+_TIMING_ANGLES = {"CUT_MODE": "CUT_IGN_ANGLE", "LC_MODE": "LC_CUT_IGN_ANGLE",
+                  "LC_FUEL_MODE": "LC_IGN_ANGLE"}
+
+
+def _retained_timing(source, cals):
+    """Recognize the separate V25/V22 timing controls left after code removal."""
+    for mode, angle in _TIMING_ANGLES.items():
+        if mode not in cals:
+            continue
+        if (source[cals[mode]] not in (0, 1, 255) or source[cals[angle]] > 127
+                or not 1 <= source[cals[mode.replace("_MODE", "_REL")]] <= 64):
+            return False
+    return all(source[addr] in (0, 1) for name, addr in cals.items() if name.endswith("_TRANSITION"))
+
+
 def initialize_calibration_defaults(data, patch, source, patches):
     defaults = patch.get("cal_defaults")
     if not defaults:
@@ -605,12 +683,84 @@ def initialize_calibration_defaults(data, patch, source, patches):
     prior_cals = [patches[pid].get("cave", {}).get("cals", {}) for pid in prior_ids
                   if pid in patches and is_applied(source, patches[pid])]
     changed = False
+    current = patch.get("family_id") in ("ignition_cut_v26", "launch_control_v23",
+                                          "ignition_cut_v27", "ignition_cut_v28", "ignition_cut_v29", "ignition_cut_v30", "ignition_cut_v31", "ignition_cut_v32", "ignition_cut_v33",
+                                          "launch_control_v24", "launch_control_v25", "launch_control_v26", "launch_control_v27", "launch_control_v28", "launch_control_v29", "launch_control_v30")
+    if current:
+        cals = patch["cave"]["cals"]
+        if cals in prior_cals:
+            return False
+        # Only a live installation owns these opt-in bytes. A detached
+        # calibration or predecessor must never enable protection implicitly.
+        legacy = dict(cals)
+        for name in ("CUT_MAX_ECT", "LC_MAX_ECT"):
+            if name in legacy:
+                address = legacy.pop(name)
+                changed |= data[address] != defaults[name]
+                data[address] = defaults[name]
+        if legacy in prior_cals:
+            return changed
+        previous = {k: a for k, a in legacy.items() if "_PROGRESSIVE_" not in k}
+        if ("progressive_curve" in patch["cave"]
+                and not (not prior_cals and _retained_progressive(source, patch))):
+            for key in legacy.keys() - previous.keys():
+                data[cals[key]] = defaults[key]
+            start, curve = progressive_payload(data, patch)
+            data[start:start + len(curve)] = curve
+            changed = True
+        if "LC_RELEASE" in previous and previous not in prior_cals:
+            address = previous.pop("LC_RELEASE")
+            if prior_cals or source[address] not in (0, 255):
+                changed |= data[address] != defaults["LC_RELEASE"]
+                data[address] = defaults["LC_RELEASE"]
+        if previous in prior_cals:
+            return changed
+        if not prior_cals and _retained_timing(source, cals):
+            # A fixed width can look like a Q12 percentage. Require both the separate
+            # timing block and an exact 1% encoding before keeping a detached word.
+            pct = next(key for key in defaults if key.endswith("_FUEL_PCT"))
+            address = cals[pct]
+            word = int.from_bytes(source[address:address + 2], "little")
+            if any(word == (factor * 4096 + 50) // 100 for factor in range(20, 181)):
+                return changed
+            data[address:address + 2] = defaults[pct].to_bytes(2, "little")
+            return True
+    if current or patch.get("family_id") in ("ignition_cut_v25", "launch_control_v22"):
+        # Only called for a new revision. A legacy zero is an enabled 0 ms
+        # override. Neither it nor FFFF encodes a valid percentage.
+        cals = patch["cave"]["cals"]
+        for name, value in defaults.items():
+            address = cals[name]
+            if name.endswith("_FUEL_PCT"):
+                data[address:address+2] = value.to_bytes(2, "little")
+            elif name.endswith(("_MODE", "_TRANSITION")):
+                mode = name.replace("_TRANSITION", "_MODE")
+                angle = _TIMING_ANGLES[mode]
+                old = next((cal[angle] for cal in prior_cals if angle in cal), None)
+                enabled = old is not None and source[old] <= 63
+                data[address] = 0 if enabled else value
+                if name == mode:
+                    data[cals[angle]] = source[old] if enabled else 63
+            elif name.endswith("_REL"):
+                data[address] = value
+            elif current and not prior_cals and name.endswith("_RETARD_RANGE") and source[address] != 255:
+                continue  # The range uses the same units before and after removal.
+            elif not any(old.get(name) == address for old in prior_cals):
+                data[address] = value
+        return True
     for name, value in defaults.items():
         address = patch["cave"]["cals"][name]
         if data[address] == 0xFF and not any(cals.get(name) == address for cals in prior_cals):
             data[address] = value
             changed = True
     return changed
+
+
+def retains_launch_settings(successor, old):
+    """The builder and upgrade preview must agree on implicit Launch retention."""
+    cals = successor["cave"]["cals"]
+    return all(cals.get("LC_FUEL_PCT" if name == "LC_IPW" and "LC_FUEL_PCT" in cals else name)
+               == address for name, address in old["cave"]["cals"].items())
 
 
 def compatible_requirements(patch, required_id):
@@ -654,31 +804,36 @@ def build(base_data, patch_ids, patches=None, marker=None, *, allow_deprecated=F
         raise PatchError("no patches selected")
     # Identify the actual base first. Shared descriptors can then support .2 and .3 without
     # duplicating IDs, while a version-specific patch still fails closed on the wrong firmware.
-    matches = [version for version in FINGERPRINTS
-               if check_base(data, version) is None]
-    if len(matches) != 1:
-        raise PatchError("BASE REJECTED: could not identify exactly one supported firmware version")
-    target = matches[0]
+    target = base_version(data)
+    if target is None:
+        reason = MS41ECU.check_hybrid(data) or "could not identify exactly one supported firmware version"
+        raise PatchError(f"BASE REJECTED: {reason}")
     resolved = list(patch_ids)
     # Updating the shared ignition engine must retain an already installed
     # launch feature. Migrate only exact predecessors with identical existing
     # calibration addresses; relocated historical controls need explicit review.
     for successor in patches.values():
-        if (successor.get("family_id") not in ("launch_control_v12", "launch_control_v14", "launch_control_v15", "launch_control_v16", "launch_control_v17", "launch_control_v18", "launch_control_v19", "launch_control_v20")
+        if (successor.get("family_id") not in ("launch_control_v12", "launch_control_v14", "launch_control_v15", "launch_control_v16", "launch_control_v17", "launch_control_v18", "launch_control_v19", "launch_control_v20", "launch_control_v21", "launch_control_v22", "launch_control_v23", "launch_control_v24", "launch_control_v25", "launch_control_v26", "launch_control_v27", "launch_control_v28", "launch_control_v29", "launch_control_v30")
                 or (successor.get("deprecated") and not allow_deprecated)
                 or successor["id"] in resolved
                 or not supports_target(successor, target)
                 or not any(pid in resolved for req in successor.get("requires", ())
                            for pid in installable_requirements(successor, req, patches))):
             continue
+        # V27 accepts two Launch revisions. Retain an installed V24 when
+        # reapplying V27 alone. An engine upgrade selects only its current companion.
+        if successor.get("family_id") == "launch_control_v25" and (
+                is_applied(data, patches[successor["requires"][0]])
+                or successor["supersedes"][-1] in resolved):
+            continue
+        if successor.get("family_id") == "launch_control_v24" and successor.get("deprecated"):
+            continue
         if is_applied(data, successor):
             resolved.append(successor["id"])
             continue
         for old_id in successor.get("supersedes", []):
             old = patches[old_id]
-            if (is_applied(data, old)
-                    and all(successor["cave"]["cals"].get(name) == address
-                            for name, address in old["cave"]["cals"].items())):
+            if is_applied(data, old) and retains_launch_settings(successor, old):
                 resolved.append(successor["id"])
                 break
     resolved = with_startup_wait(data, resolved, patches)
@@ -751,13 +906,12 @@ def build(base_data, patch_ids, patches=None, marker=None, *, allow_deprecated=F
             old = _all.get(old_id)
             if old and old_id not in patch_ids and is_applied(data, old):
                 dependents = [dependent for dependent in _all.values()
-                              if dependent["id"] not in patch_ids
+                              if (dependent["id"] not in patch_ids or dependent["id"].startswith("launch_control_"))
                               and supports_target(dependent, target)
                               and any(req == old_id or old_id in compatible_requirements(dependent, req)
                                       for req in dependent.get("requires", []))]
-                # Restore exact installed dependents before checking historical
-                # revisions which share their hooks. Otherwise a valid successor
-                # looks like a partial older dependency during an engine upgrade.
+                # Restore even a retained Launch before checking older revisions
+                # with shared hooks. The selection reapplies it with its original tune.
                 installed_dependents = [dependent for dependent in dependents
                                         if is_applied(data, dependent)]
                 for dependent in installed_dependents:
@@ -883,6 +1037,11 @@ def build(base_data, patch_ids, patches=None, marker=None, *, allow_deprecated=F
         log.append(f"recomputed checksums: {','.join(sorted(recompute))}")
         log.extend("  " + d.replace("→", "->") for d in details)
 
+    if base_version(data) != target:
+        raise PatchError("The patched image no longer matches the base firmware version.")
+    missing = [p["id"] for p in chosen if not is_applied(data, p)]
+    if missing:
+        raise PatchError("Patch verification failed after composition: " + ", ".join(missing))
     return bytes(data), log
 
 

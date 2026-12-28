@@ -23,6 +23,6 @@ def test_installed_launch_retard_state(family, variant, suffix):
     Emulator = pytest.importorskip("ms41emu").Emulator
     patch_id = "launch_control_v21_ms411" if suffix == "_ms411" else "launch_control_v20" + suffix
     patch = patch_ms41.load_patches()[patch_id]
-    image, _ = patch_ms41.build(ref(family), [*patch["requires"], patch["id"]])
+    image, _ = patch_ms41.build(ref(family), [*patch["requires"], patch["id"]], allow_deprecated=True)
     assert verify_launch_retard_state(image, variant, Emulator.load,
                                      lambda value, _variant: value) == 75

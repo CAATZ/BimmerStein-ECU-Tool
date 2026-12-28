@@ -1443,6 +1443,105 @@ def test_installer_composes_relocated_loader_for_both_flash_families(
             shutil.rmtree(Path(args.target).parent, ignore_errors=True)
 
 
+def test_persistent_door_candidates_remain_firmware_specific():
+    candidates = softbsl_install._sb.persistent_door_candidates
+    assert candidates("MS41.0") == ("door_magic_ms410",)
+    assert candidates("MS41.1") == ("door_magic_ms411",)
+    assert candidates("MS41.2") == candidates("MS41.3") == ("door_magic", "door_magic_v3", "door_magic_v2")
+    assert candidates(None) == candidates("unknown") == ()
+
+
+@pytest.mark.parametrize("version,marker", [("MS41.2", "B"), ("MS41.3", "T")])
+@pytest.mark.parametrize("installed", ["door_magic_v2", "door_magic_v3", "door_magic"])
+def test_door_magic_reinstall_stages_only_temporary_door(version, marker, installed):
+    from engines.patcher import patch_ms41
+    from tests.conftest import ref
+
+    patches = patch_ms41.load_patches()
+    stock = ref(version)
+    old, _ = patch_ms41.build(
+        stock, ["softbsl_loader", installed, "cal_guard", "amd_flash"],
+        allow_deprecated=True, marker=marker)
+    expected, ids, _ = softbsl_install.compose_persistent_target(stock, marker=marker)
+    assert "door_magic" in ids and not {"door_magic_v2", "door_magic_v3"}.intersection(ids)
+    assert softbsl_install.compose_persistent_target(old, marker=marker)[0] == expected
+
+    prompts = []
+    args = softbsl_install._sb.InstallRequest(
+        port="offline", prompt=lambda _: None, base=old, chip="29f400",
+        with_calguard=True, confirm_reinstall=lambda msg: prompts.append(msg) or True)
+    try:
+        softbsl_install._sb._install_resolve_images(args)
+        bootstrap = Path(args.bootstrap).read_bytes()
+        assert len(prompts) == 1 and installed in prompts[0]
+        assert patch_ms41.is_applied(bootstrap, patches["door_0x43"])
+        assert softbsl_install._sb.image_marker(bootstrap) == marker
+        for pid in ("door_magic", "door_magic_v3", "door_magic_v2"):
+            assert patch_ms41.is_absent(bootstrap, patches[pid])
+        assert patch_ms41.checksum.checksum_status(bootstrap)["program"]
+        assert Path(args.target).read_bytes() == expected
+        assert patch_ms41.is_applied(expected, patches["door_magic"])
+        assert not patch_ms41.is_applied(expected, patches["door_magic_v3"])
+        assert not patch_ms41.is_applied(expected, patches["door_magic_v2"])
+    finally:
+        if args.target:
+            shutil.rmtree(Path(args.target).parent, ignore_errors=True)
+
+
+@pytest.mark.parametrize("damage", ["old_body", "new_body", "mixed_hook", "extra_splice", "occupied_cave"])
+def test_door_magic_partial_or_mixed_install_stops_before_staging(damage):
+    from engines.patcher import patch_ms41
+    from tests.conftest import ref
+
+    patches = patch_ms41.load_patches()
+    old, _ = patch_ms41.build(ref("MS41.3"), ["softbsl_loader", "door_magic_v2"],
+                              allow_deprecated=True)
+    current = patches["door_magic"]
+    corrupt = bytearray(old)
+    if damage == "old_body":
+        corrupt[patches["door_magic_v2"]["cave"]["base"]] ^= 1
+    elif damage in ("new_body", "occupied_cave"):
+        if damage == "new_body":
+            corrupt = bytearray(softbsl_install.compose_persistent_target(old, marker="B")[0])
+        corrupt[current["cave"]["base"]] ^= 1
+    else:
+        offset = current["cave"]["splice_off"] if damage == "mixed_hook" else 0x27358
+        edit = next(edit for edit in current["edits"] if edit["off"] == offset)
+        payload = bytes.fromhex(edit["data"])
+        corrupt[offset:offset + len(payload)] = payload
+
+    args = softbsl_install._sb.InstallRequest(
+        port="offline", prompt=lambda _: None, base=corrupt, chip="29f400",
+        confirm_reinstall=lambda _: pytest.fail("unsafe reinstall offered"))
+    with pytest.raises(softbsl_install._sb.SoftBSLError, match="Door Magic"):
+        softbsl_install._sb._install_resolve_images(args)
+    assert not args.target and not args.bootstrap
+
+
+def test_door_magic_v2_live_detection_checks_all_stock_anchors():
+    from engines.patcher import patch_ms41
+
+    host = softbsl_install._sb
+    patch = patch_ms41.load_patches()["door_magic_v2"]
+    image = bytearray(host.IMAGE_SIZE)
+    for edit in (*patch["edits"], *patch["match_anchors"]):
+        payload = bytes.fromhex(edit["data"])
+        image[edit["off"]:edit["off"] + len(payload)] = payload
+
+    def read(address, size):
+        start = address ^ host.DESCR
+        return bytes(image[start:start + size])
+
+    ds2 = SimpleNamespace(read_memory_range=read)
+    assert host._live_patch_applied(ds2, "door_magic_v2")
+    assert host._patch_state(image, patch) == "applied"
+    for anchor in patch["match_anchors"]:
+        image[anchor["off"]] ^= 1
+        assert not host._live_patch_applied(ds2, "door_magic_v2")
+        assert host._patch_state(image, patch) == "partial"
+        image[anchor["off"]] ^= 1
+
+
 def test_reinstall_displaces_shared_alpha_n_cave_only_in_bootstrap():
     """A stock 0x43 slot plus an existing AlphaN/legacy install is recoverable."""
     from engines.patcher import patch_ms41
@@ -1513,11 +1612,42 @@ def test_final_install_verifier_reads_every_relocated_loader_component(
     bootstrap_door_id, persistent_door_id = softbsl_install._sb._door_patch_ids(
         version)
     patches = patch_ms41.load_patches()
+    if persistent_door_id == "door_magic":
+        assert {(edit["off"], len(bytes.fromhex(edit["data"])))
+                for edit in patches[persistent_door_id]["edits"]} <= {
+                    (address ^ softbsl_install._sb.DESCR, length) for address, length in reads}
     assert {
         (patches[bootstrap_door_id]["cave"]["splice_off"], 4),
         (patches[persistent_door_id]["cave"]["splice_off"], 4),
     } <= {(address ^ softbsl_install._sb.DESCR, length)
           for address, length in reads}
+
+
+@pytest.mark.parametrize("offset", [0x27358, 0x3AE00 + 189])
+def test_v4_clear_hook_mismatch_never_reports_install_done(monkeypatch, offset):
+    from tests.conftest import ref
+
+    host = softbsl_install._sb
+    target, _, _ = softbsl_install.compose_persistent_target(
+        ref("MS41.3"), with_calguard=True, marker="B", chip="29f400")
+    actual = bytearray(target)
+    actual[offset] ^= 1
+    messages = []
+
+    class Reader:
+        def read_mem(self, address, length):
+            start = address ^ host.DESCR
+            return bytes(actual[start:start + length])
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(host, "_open", lambda args: Reader())
+    monkeypatch.setattr(host, "_emit", lambda *parts: messages.append(" ".join(parts)))
+    with pytest.raises(host.SoftBSLError, match="Final Soft-BSL readback"):
+        host._finish_install(object(), target)
+    assert any("MISMATCH" in message for message in messages)
+    assert not any("INSTALL DONE" in message for message in messages)
 
 
 def test_live_variant_gate_uses_program_signature_and_either_cal_marker(monkeypatch):

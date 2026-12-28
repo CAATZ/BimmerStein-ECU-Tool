@@ -43,7 +43,14 @@ def _seed(gate, image, layout, phase=0, sample=64):
                     layout["sync"], 0xEA0C):
         emu.write(address, 0)
     emu.write(layout["enabled"], 0x1000)
-    values = {layout["rpm"]:93, layout["coolant"]:200, layout["derivative"]:0,
+    coolant = layout["coolant"]
+    if coolant == 0xF6B8:
+        # Archived 1437806 layouts are still used by the mailbox controls.
+        # Bind the correction to the native MOVBZ at CPU 0x2A8F4.
+        assert gate._bound_variant(image) == "1437806"
+        assert image[0x2E8F4:0x2E8F8] == bytes.fromhex("c2fd8af6")
+        coolant = 0xF68A
+    values = {layout["rpm"]:93, coolant:200, layout["derivative"]:0,
               layout["phase"]:phase, 0xE8E5:80, 0xE9B6:93, 0xE9B7:80,
               0xE9B8:0, 0xE9DE:0, 0xE9DF:0, 0xE9D8:0, 0xE9D9:128,
               0xE9D2:128, 0xE98D:112, 0xE987:128, 0xD801:0xA0,

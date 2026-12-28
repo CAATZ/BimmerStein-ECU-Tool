@@ -83,6 +83,19 @@ def test_parse_ds2_dtc_response_validates_count_framing():
     )
 
 
+def test_ms413_ignition_current_fault_is_distinct_from_open_feedback_resistor():
+    stored = parse_ds2_dtc_response(
+        b"\x02" + b"\x38\x20" + bytes(8) + b"\xD2\x40" + bytes(8),
+        variant="MS41.3",
+    )
+    assert [(record.code, record.description) for record in stored] == [
+        (56, "Ignition Current Feedback Resistor Open"),
+        (210, "Ignition-current measurement on more than two cylinders"),
+    ]
+    shadow = parse_ds2_shadow_response(b"\x01\xD2\x40" + bytes(9), variant="MS41.3")
+    assert shadow[0].description == stored[1].description
+
+
 def test_rich_fault_decode_uses_exact_bmw_status_and_environment_scaling():
     raw = bytes.fromhex("08 B4 03 04 17 0B 30 05 AB 57")
     record = parse_ds2_dtc_response(

@@ -1,26 +1,52 @@
-# BimmerStein ECU Tool — Beta 22
+# BimmerStein ECU Tool — Beta 23
 
-Version 0.1.0b22
+Version 0.1.0b23
 
-## Changes since Beta 21
+## What changed since Beta 22
 
-- **MS41.1 program writes.** Earlier versions could skip part of Ignition Cut V23 or Launch Control on firmware 1437806, even when the checksum passed. Beta 22 writes the extended program area. If you used an earlier version to flash either patch, review your BIN and repeat the full write with verification enabled.
-- **MS41.1 Launch Control V21.** Save your settings, remove the older Launch Control patch, install V21 and check your settings before writing. V20 remains available for detection and removal on MS41.1. MS41.0, MS41.2 and MS41.3 continue to use V20. Ignition Cut remains V23.
-- **MS41 write verification.** Optional readback now checks both complete program regions, including bytes that should remain erased. The app stops before erasing if the selected write cannot reproduce the image.
-- **Consecutive high-speed reads.** Starting a read soon after switching on the ignition could make the next read time out. The app now waits for the ECU to be ready before switching speed. If it is already ready, the read starts immediately.
-- **Windows updates.** Install Beta 22 manually. For future releases, open **Settings → Software updates**. Daily checks and automatic downloads are optional. The app verifies the signed update list and checks the download. You decide when to install. Portable users receive a ZIP to extract into a new folder.
+On MS41 you can now tune how the engine approaches the rev limit, set up Launch separately and select the logging channels for both limiters in one click. Dual-bank 29F400 owners can also recover the working bank from Golden TOP.
 
-## Before using it
+> **Ignition Cut and Launch Control are HIGHLY EXPERIMENTAL.** Vehicle testing is incomplete. Neither feature replaces engine protection. Do not use ignition cut with catalytic converters fitted. Unburned fuel can damage the exhaust.
+>
+> **Coding and guided transmission conversion are HIGHLY EXPERIMENTAL. We do not recommend either feature.** Testing is incomplete. If you proceed, save the original coding and a full backup. Have spare modules or a way to recover the ones you plan to code.
 
-**Coding and guided transmission conversion are HIGHLY EXPERIMENTAL. We do not recommend either feature because testing is incomplete.** If you use either one, save the original coding and a full backup. Have spare modules or a way to recover the modules you plan to code.
+## MS41 · Ignition Cut V33 and Launch Control V30
 
-**Ignition Cut and Launch Control are HIGHLY EXPERIMENTAL.** Vehicle validation is incomplete. Do not rely on these features for engine protection or use ignition cut with catalytic converters fitted. Unburned fuel can damage the exhaust. Check the validation status shown for the exact patch and firmware.
+- **Progressive spark cut.** Choose where to start skipping sparks and how many to skip. With a 6,816 RPM limit and a 192 RPM ramp, partial cut starts at 6,624 RPM. Set the range to zero for hard cut only.
+- **Fuel.** Each limiter now uses a percentage correction (−80% to +80%) instead of a fixed injector pulse width. It applies only during full spark cut. Check injector duty cycle before adding fuel.
+- **Timing.** Retard timing by a set number of degrees or cap advance at a specific angle. In ignition mode, apply the change immediately or ramp it in with RPM.
+- **Launch release.** Choose whether Launch ends when you release the switch or stays armed through rollout (default).
+- **Coolant limits.** Each spark limiter has its own temperature cutoff. If Launch disarms at its cutoff, **RPM can rise above the Launch target**. Fuel-cut Launch ignores this setting.
+- **Live Data.** The new **Limiter** preset groups RPM, Launch status, cut requests, fuel correction, timing source and coolant protection. Available channels depend on the installed patches.
 
-Use stable power during ECU operations. Follow the recovery instructions shown by the app if a write is interrupted.
+**Upgrading a tune from Beta 22?** Save your full BIN and settings first. Selecting Launch also selects the required Ignition Cut patch. Old fixed pulse widths reset to 0% correction, so the ECU calculates fuel as usual. Progressive cut and coolant limits default to off when upgrading from versions without those controls. Edit progressive cut in the app so it rebuilds the curve. Review both limiters before a full write with verification enabled.
 
-## Windows downloads
+## MS41 · Flashing and recovery
 
-Installers and complete portable ZIPs are available for Windows 10/11 and Windows 7 SP1, each in x64 and x86. Choose the package for your operating system and architecture. Extract the entire portable ZIP before starting the application. Verify the file against `SHA256SUMS.txt`. Testing on Windows 7 SP1 itself remains pending.
+- **Recover BOTTOM bank** is new for switched 29F400 ECUs. Start on Golden TOP to restore an erased working bank from TOP or a compatible full BIN. The file keeps its own ECU identity unless you choose the one from TOP.
+- **Write TOP backup bank** starts on the working BOTTOM bank. The app checks the switch position, verifies the write and confirms the return to BOTTOM.
+- **BSL-Unbricker** records the chip, bank and region in partial backups. Checksum verification now includes the program data that stays on the ECU.
+
+Keep power stable and move the switch only when prompted. **End recovery** abandons the retry and releases the adapter. Your backups and logs remain available, but the write may be incomplete.
+
+## MS41 · Faults and adaptations
+
+- **Shadow faults.** The app shows both fault counts and opens Shadow automatically when Stored is empty and Shadow has entries. Shadow can include faults the ECU hasn’t confirmed yet. You can now see their debounce counter. Clearing engine faults clears both memories and reads them back.
+- **Ignition faults.** BMW 210 refers to ignition-current measurement on more than two cylinders. BMW 56 is the open feedback resistor fault.
+- **Fuel trims.** After a fuel or full adaptation reset, the app reads the trims again and warns if they’re still nonzero. If a reading fails, the app clears the old value from the screen. After clearing faults or adaptations, switch off the ignition and wait for full ECU shutdown. Switch on and read again before starting or flashing.
+- **Door Magic V4 is experimental on MS41.2 and MS41.3.** Normal Soft-BSL entry (0x2A) saves and verifies pending fuel-trim and fault clears in EEPROM before restarting. Direct loader entry bypasses this step. Other adaptations still need a full shutdown. Bench and vehicle testing are pending.
+
+Updating the Windows app alone leaves the ECU unchanged. For a complete V2 or V3 installation, save a verified full backup and use the guided Soft-BSL installer to upgrade. A partial or mixed installation needs a known-good full BIN.
+
+## Other fixes
+
+- **MS41.** ECU Config writes only the fields you edit. The app warns if keeping the boot sector would skip a patch removal. If a checksum fails, you get a warning and keep the original read.
+- **MS42/MS43.** Storage backups reopen with their recorded software revision. Diagnostic reads with missing boot data still work for program and calibration writes. Boot replacement requires a raw RAM or hardware BSL read.
+- **Windows.** Patch and XDF editors keep pending changes during validation. Diagnostics, Live Data, EEPROM and recovery screens fit smaller windows more reliably.
+
+## Updating the Windows app
+
+Back up your files first. In Beta 22, open **Settings → Software updates**. For a manual update, choose the x64 or x86 package for Windows 10/11 or Windows 7 SP1. Verify your download against `SHA256SUMS.txt`, then run the installer or extract the entire portable ZIP into a new folder. Testing on Windows 7 SP1 itself remains pending.
 
 The packages include the user manuals and place `BimmerStein MS41 Patch Definitions.xml` beside the executable. Compatible community XDF lists are supplied separately.
 

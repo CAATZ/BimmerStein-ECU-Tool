@@ -2,9 +2,9 @@
 
 **BMW MS41, MS42 and MS43 programming and diagnostics**
 
-Version 0.1.0b22 - Windows x64/x86 and Windows 7 x64/x86
+Version 0.1.0b23 - Windows x64/x86 and Windows 7 x64/x86
 
-Documentation updated 5 December 2026.
+Documentation updated 28 December 2026.
 
 BimmerStein ECU Tool combines flashing, diagnostics, live data, ECU configuration
 and offline files in one desktop application. MS42/MS43 use temporary RAM agents
@@ -113,12 +113,21 @@ The application folder and shortcuts are named **BimmerStein ECU Tool**.
 An update keeps the existing installation location.
 
 The executable may not be code-signed. Windows can show an unknown-publisher warning.
-Verify the exact downloaded installer against its corresponding `.exe.sha256`
-file, or its entry in `SHA256SUMS.txt`, before continuing.
+Verify the installer against its matching `.exe.sha256` file or the entry in
+`SHA256SUMS.txt` before running it.
+
+### Portable Windows package
+
+Verify the ZIP against its matching `.zip.sha256` file. Extract the whole
+archive to a short, writable path. Keep the files together and launch
+`BimmerStein ECU Tool.exe` from the extracted folder.
 
 ### Windows updates
 
-Install Beta 22 manually. For future releases, open **Settings → Software updates**. Daily checks and automatic downloads are optional. The app verifies the signed update list and checks the download. You decide when to install. Portable users receive a ZIP to extract into a new folder.
+From Beta 22 onward, open **Settings → Software updates**. For older versions,
+download the matching installer or portable ZIP from the release page. Daily checks
+and automatic downloads are optional. The app verifies the signed update list
+and checks the download. You decide when to install.
 
 Finish ECU operations, save your edits and close other copies before installing. Keep your original portable folder and data until you have checked the new copy. If online checks are unavailable, use the release page and verify the checksum manually. Windows 7 SP1 compatibility still needs testing on that operating system.
 
@@ -332,6 +341,10 @@ Follow the red recovery message exactly. Keep ignition ON while a session is ret
 **Retry Flash Recovery** only when it is offered; do not independently change baud or reconnect.
 Use the app's controlled ignition-cycle instructions when it reports that a cycle is required.
 
+To give up a live retry, select **End recovery** after the transfer stops. Confirming
+releases the adapter and keeps the failure record and saved backups. It does not repair
+the ECU. On a dual-bank MS41 with a working Golden TOP, see **Recover BOTTOM** below.
+
 ### When hardware BSL is required
 
 Use the BSL-Unbricker workflow when normal DS2 no longer starts and no retained
@@ -385,15 +398,17 @@ the actuator target. Both views retain the application's normal font and display
    selected-fault detail. The first fault is selected automatically; its **Freeze Frame**
    appears first in the detail pane, followed by fault details. Select another row to
    inspect it, and scroll inside the pane or drag its divider for more space.
-   For the DME, choose **Stored** or **Shadow** memory. The same fault can appear in both;
-   shadow memory also includes faults before they meet the ECU's logging threshold.
+   For the DME, choose **Stored** or **Shadow** memory. The same fault can appear in both.
+   On MS41, the tool opens Shadow automatically when only that memory has entries.
+   **Unconfirmed** means the entry has yet to meet the ECU's logging threshold.
+   Check its debounce counter in the fault details or text report.
    Supported records include frequency, conditions and decoded freeze-frame values.
 5. Select **Export to Text** when a service record is required.
-6. Save the fault report and correct the cause before **Clear Faults**. On MS42/MS43,
-   clearing engine faults reads back both stored and shadow memory and reports how
-   many faults remain in each. On MS41, the confirmation read checks stored memory.
-   An unsuccessful confirmation read leaves the result unverified. For other modules,
-   read faults again to confirm clearing.
+6. Save the fault report and correct the cause before **Clear Faults**. On MS41, MS42 and
+   MS43, clearing engine faults immediately reads both memories and reports the count in
+   each. A failed read leaves the result unverified. For other modules, read faults again
+   to confirm clearing. To verify an MS41 clear after shutdown, follow the steps under
+   **Adaptations**.
 
 **Copy ECU Info** and **Export ECU Info…** in the ECU Info tab export the displayed identity
 fields and raw identification response with a UTC report timestamp.
@@ -549,13 +564,25 @@ it exposes standalone calibration settings, physical
 inputs and independent requests. Launch Control settings and launch-arm state
 also require an installed Launch Control program hook. The Launch settings include
 clutch polarity, soft and hard cut RPM,
-arm and maximum speed, minimum TPS, ignition hysteresis, and fixed IPW. When
-the program identity is absent or unavailable, these patch-specific rows stay hidden.
-The runtime marker remains a separate selectable status rather than proof of installation.
-Current revisions also expose their timing-band and angle settings, pending recovery flags, and
-last published timing state/source. **Off** and invalid angle settings remain
-labels rather than being plotted as real angles. Published timing state describes
-the firmware decision; it is not measured physical spark timing.
+arm and maximum speed, minimum TPS, ignition hysteresis and spark-cut fuel correction.
+The **Limiter** shortcut in the bundled MS41 channel picker groups RPM, Launch
+inputs and requests, timing decisions, fuel stages and correction settings.
+Only detected features supply readings. Use the speed, throttle and armed
+readings together when checking Launch eligibility.
+
+On Ignition Cut V33, **Limiter Coolant Temperature** uses the same scale as
+the editor. The standard logger temperature may differ slightly. Read
+**Ignition Cut Coolant Protection** and **Launch Coolant Protection** alongside
+it. A held or substitute reading can look normal. **Available** means the
+temperature check passed. The limiter still needs its usual inputs.
+
+On Ignition Cut V25 through V33, **Spark Fuel Publication** shows the last
+foreground calculation. **Native** means no percentage correction was published.
+**Correction published** identifies a calculation, without confirming a specific
+injector pulse or fuel quantity. Unrecognized status bytes appear as raw values.
+Timing status reports the ECU decision. Actual spark timing and individual
+missed combustion events cannot be established from these samples.
+
 Native fuel trims, lambda state, stock-limiter state and supported heater channels
 remain available with stock firmware. Selected native and patch channels share the same
 read plan and completed CSV sample. `O2 Heater Front/Rear` values are commanded heater
@@ -657,6 +684,20 @@ mapping remain shown as `-`. The knock tables use load columns, RPM rows, and de
 **Knock adaptation**, **Lambda / fuel trim adaptation**, or **Throttle adaptation**. The ECU
 relearns the selected values during subsequent operation. After reset, the tool rereads the values.
 If that refresh fails, it clears the old display and reports that refreshed values are unavailable.
+After a fuel or all-adaptations reset, the tool flags any nonzero fuel trim it can still read.
+
+**Verifying an MS41 reset or fault clear.** The immediate read shows the current values.
+Switch off the ignition, wait for the ECU to shut down completely, then switch the ignition
+back on. Reconnect and read again before starting the engine or flashing.
+
+Before a normal operation that can restart the ECU, the **Recent MS41 reset** reminder
+lets you **Cancel** to check first. **Continue** dismisses the reminder for this software ID.
+The tool cannot detect a full shutdown, so the reminder can survive a reconnect or appear
+on another vehicle with the same software ID. It does not interrupt active recovery.
+
+The reminder can be skipped for a verified normal V4 entry into Soft-BSL after
+an engine fault clear or a **Lambda / fuel trim adaptation** reset. An
+**All adaptations** reset includes other groups. See **Soft-BSL** below.
 
 <!-- pagebreak -->
 
@@ -904,82 +945,67 @@ and **Details** stay in the same position in every row; unavailable actions are 
   removal. Deprecated descriptors are not offered for a new installation.
 - **Untested / Needs testing** marks incomplete vehicle testing or required
   physical validation. **Tested** records confirmed testing within the scope in **Details**.
-- **Emulator verified**, **Bench tested**, and **Vehicle tested** identify the recorded test scope.
-  Emulator or bench results do not imply vehicle validation; **Details** retains the full proof notes.
+- Read **Details** for the test scope. Offline and bench checks cannot confirm
+  how a patch will behave on a vehicle.
 - Boot-region patches require a transfer path that can actually deliver their bytes.
 
-New installations use Ignition Cut V23 on all four supported MS41 targets.
-Launch Control uses V21 on MS41.1 and V20 on MS41.0, MS41.2 and MS41.3.
-Selecting Launch on a clean image also selects its shared Ignition Cut engine.
-The standalone limiter can remain off. Remove Launch before removing Ignition Cut.
+New installations use **Ignition Cut V33** and **Launch Control V30** on
+MS41.0, MS41.1, MS41.2 and MS41.3 SS1v2.
+Selecting Launch also selects its shared Ignition Cut
+engine. The standalone limiter can remain off. Remove Launch before removing
+Ignition Cut. On MS41.1 use a flasher that writes the extended low program area.
+An older writer can omit code even when the standard checksum passes.
 
-On MS41.1, remove an older Launch patch before installing V21. Save your settings
-and check them after installation. V21 moves the revision marker so stock DS2 can
-write the complete image. Use a flasher that writes the extended low program area
-for MS41.1 Ignition Cut and Launch. An older writer can omit code even when the
-standard checksum passes.
+V33 ignores an invalid active absolute cap or relative retard before choosing
+the timing source. A valid standalone request can still apply if Launch has
+an invalid timing target. Launch V30 disarms if the cut type is invalid.
+Check imported settings before use. Invalid timing targets can delay recovery
+until RPM drops below the configured timing band. When a fuel multiplier falls
+between whole percentages, select zero explicitly to restore native fuel.
 
-V23 preserves the battery-voltage sample count when the ADC scan restarts.
-It retains V22's injector behavior during spark cut and the V21 crank-register
-fix. After release, a pulse already open finishes on its scheduled deadline.
-A new primary injection uses its ordinary cylinder width.
+The current pair retains native injector scheduling without adding a patch
+limit on pulse duration. Check injector capacity and duty cycle when
+reviewing positive corrections, even if the percentage has stayed the same.
 
-**Earlier revision behavior and test history**
+**Coolant protection**
 
-V21 gives both final-angle calculations their own register bank so a crank
-interrupt can update the tooth count while the ECU calculates ignition timing.
-The revised V21 checks fixed injector pulse width against the time between
-starts on the same injector. In steady sequential operation that interval is
-two crankshaft revolutions. Different injectors can be open at the same time.
-If an early repeat reaches an injector during its fixed pulse, V21 skips that
-repeat and closes the injector at the original time.
-After spark cut releases, the next injector start uses its ECU-calculated width,
-even if the next fuel calculation is still pending. If that corrected duration
-is zero, V21 skips the start and lets any pulse already in progress finish.
-On the normal crank path V21 saves the tooth timestamp at interrupt entry.
-A second tooth can then remain pending while the ECU schedules fuel and
-ignition for the first.
-A supplemental pulse keeps its native crank-tooth shutoff.
-The coil diagnostic also tracks which cylinder's
-burn-time sample came from an omitted spark, so other cylinders can still report faults.
-The original V21 limited a pulse to the time between adjacent cylinders.
-Both patches are **HIGHLY EXPERIMENTAL**. The V20 coil-charge interrupt could
-delay crank capture at closely spaced edges. V21 still evaluates cut in that interrupt.
-In the emulator tests, V21 matched the stock knock-window pin on isolated
-opening and closing teeth. When several interrupts coincided with fuel publication,
-the window opened later than stock. Timing under load remains an open issue.
-During acquisition, the cam and crank interrupts can request a group of three
-injectors. V21 skips a zero-duration group request and closes a newly started
-injector if its deadline has already passed. A second ordinary request extends
-the pulse at the stock timer phase. This held across all 64 tested offsets on
-MS41.0, MS41.1, MS41.2 and SS1v2. When a valid group pulse is still
-running, a coincident fixed primary lets it finish at its original deadline.
-The separate T6 fallback can still overwrite an active injector deadline or
-use the previous fixed width after release in a forced timing test.
-In the 4,000 RPM emulator replay, removing and restoring crank teeth
-exposed a V21 crank-phase error. The corrected V21 preserves the recovered
-tooth number and resumes ignition and injection. With longer crank loss and
-cam still present, all 21 fallback injector pulses used ordinary widths.
-Physical timing and on-car behavior remain unverified.
+Each ignition limiter has its own **Maximum coolant temperature**. Both
+settings start **Off** on a new installation or an upgrade from a revision without those limits. Set each limit separately
+in °C, from 0 to 135 in steps of 0.75. Fuel Launch ignores the Launch setting.
+Changing the Launch mode retains the saved limit.
+
+At or above the limit, the ECU stops new spark cuts, associated timing
+changes and fuel correction for that source. An invalid setting, pending
+sensor fault, held sample or detected substitution also blocks it. A blocked
+ignition Launch disarms even during held rollout. The other limiter can still
+act if eligible. When neither acts, the ECU follows the native limiter in
+the current tune. **RPM can rise past the Launch target.** This feature
+does not add a lower fuel limit or replace overheat diagnosis.
+
+At startup the guard waits for two clean coolant samples. After a trip,
+coolant must be at least 3 °C below the limit and RPM below the cut,
+hysteresis, progressive and active timing ranges. Sensor faults require
+two clean samples. Launch must meet its original arming conditions again.
+Stored fault history alone does not prevent recovery. A sensor stuck at a
+plausible value can escape detection.
 
 AlphaN MAF-failsafe V4 is available for MS41.3. During a confirmed MAF fault,
 the engine uses modeled load while the diagnostic continues to evaluate the
-MAF measurement. V4 also uses the TPS-fault curve's own RPM axis. V4 has focused emulator coverage. Bench and
+MAF measurement. V4 also uses the TPS-fault curve's own RPM axis. V4 has passed focused software checks. Bench and
 on-car validation remain open. Exact V1, V2 and V3 installations can upgrade
 to V4. The patcher rejects partial or mixed installations.
 
-AMD 29F Flash Driver V5, CalGuard V6,
-Soft-BSL entry V2 and loader V12 have **Tested** validation status following owner
-confirmation. This status applies to the recorded configurations; check **Details**
-for the test scope. Ignition Cut V23 and Launch Control still require vehicle validation.
-Bench results are specific to the tested ECU, flash device and bank; **Details**
-records that scope. Removing CalGuard also removes its startup wait while
-preserving Soft-BSL and the flash driver.
+Check **Details** for the tested ECU, flash type and bank. The recorded
+tests of Soft-BSL entry V2 do not cover entry V4. Ignition Cut V33 and
+Launch Control V30 still require vehicle validation. Removing CalGuard also
+removes its startup delay and preserves Soft-BSL and the flash driver.
 
 ### Upgrading existing patches
 
 Compatible, exactly recognized predecessors can upgrade to the matching current
-ignition/launch pair while retaining their configured settings. Review both
+ignition/launch pair. Existing percentage fuel corrections carry over.
+Earlier fixed widths reset to 0% in the upgrade preview. Review any retained
+positive correction because upgrading from a capped revision can allow longer pulses. Review both
 configurations, new controls and dependencies before flashing. A partial or
 mismatched installation must follow the application's removal or recovery
 instructions; do not combine incompatible revisions.
@@ -998,7 +1024,7 @@ safe behavior on an engine.
 
 > [!DANGER]
 > **IGNITION CUT HAZARD.** Ignition Cut remains experimental. It may suppress spark while
-> injection continues at the stock or configured fixed pulse width. Unburned fuel can damage
+> injection continues at the native or adjusted pulse width. Unburned fuel can damage
 > catalytic converters and exhaust components; never use it on a car with catalytic converters.
 > Its fuel-adaptation and diagnostic guards are offline exact-byte verified but not vehicle-validated.
 
@@ -1013,10 +1039,20 @@ mismatched definition can expose incorrect tables or write to the wrong calibrat
 
 **Always (no switch)** treats the input as active while retaining the
 speed and throttle gates. It arms only below Arm Speed with TPS at or above Min TPS.
-An armed latch remains active during rollout until speed reaches Max Speed or TPS
-drops below Min TPS; releasing the clutch preserves this latch for the rollout.
-Releasing a physical switch ends optional fixed timing even while the limiter
-latch remains active.
+Speed at or above Max Speed or throttle below Min TPS disarms Launch.
+
+**Launch release** applies to physical switches in both fuel and ignition modes.
+**Hold through rollout** keeps Launch armed when you release the switch. This is
+the default on new installations and upgrades. **Release with switch** disarms
+Launch at the next input check. MS41.0 and MS41.1 check during limiter and speed
+updates. MS41.2 and MS41.3 check during speed updates. A short pulse between
+checks can be missed. In either mode optional Launch timing can end on switch
+release. Native fuel recovery and standalone Ignition Cut can remain active.
+
+Upgrading an installed pair updates both patches together. Standalone upgrades
+stay standalone. The saved Launch release setting carries over. Older revisions
+without that setting start with **Hold through rollout**.
+
 After release, it can rearm only below Arm Speed. Arm Speed must be at least
 1 km/h; set it to 1 to allow arming at a reported speed of zero. Clutch polarity
 applies only to physical switch modes. An invalid polarity disarms those modes.
@@ -1043,10 +1079,15 @@ Two fuel-only settings default to **Follow stock**:
   strictly below effective soft RPM minus this value. Staged restoration may
   finish before this threshold is crossed.
 
+For example, if Launch sets the effective soft limit at 4,000 RPM, A of
+160 RPM clears remaining stages below 3,840 RPM and B of 64 RPM starts
+gradual recovery below 3,936 RPM. When A is less than or equal to B, full
+clearing takes priority and there is no separate gradual band.
+
 Both settings use 32 RPM steps, accept 0-8128 RPM, and remain independent.
 Subtraction saturates at zero. **Follow stock** reads the current corresponding
 stock calibration. At least one of A or B must be below the launch soft RPM.
-If neither permits recovery, V20 releases Launch and returns control to the native limiter.
+If neither permits recovery, the ECU releases Launch and returns control to the native limiter.
 When stock soft governs, either stock RPM threshold is reached,
 or launch disengages during an active cut, stock hysteresis remains selected
 until that cut episode ends. Rearming during that episode does not reset the
@@ -1055,52 +1096,79 @@ ignored in fuel mode.
 
 ### Ignition-cut mode and fueling
 
-In launch ignition mode, hard RPM is ignored. Spark cut starts at or above launch soft
+In launch ignition mode, hard RPM is ignored. Full spark cut starts at or above launch soft
 RPM and releases strictly below soft RPM minus Ignition RPM hysteresis, unless
-the speed or throttle gates release launch first. All RPM values use 32 RPM steps.
+Launch disarms first. All RPM values use 32 RPM steps.
 The current MS41.3 Launch Control uses dedicated calibration storage and can be
 configured with boost control. Follow any removal prompt for a historical
 installation that overlaps other calibration data.
 
-Standalone Ignition Cut and Launch ignition mode have separate RPM hysteresis
-and fixed injector-pulse-width settings. Fixed width applies while the respective
-spark-cut request is active; selecting an ignition retard range does not enable it.
-**Preserve stock injection** uses the ECU's calculated injection. A custom **0 ms**
-is a valid zero base pulse, not a guaranteed injector shutoff. Native cylinder
-and battery corrections, scheduling and fuel shutoffs still apply. The revised
-V21 returns to the ECU-calculated width during crank reacquisition, grouped
-injection and supplemental injection, or when a corrected pulse is too long for
-its cylinder. Launch fuel mode ignores these ignition-only settings and uses the
-native staged fuel limiter.
+Standalone and Launch spark cut each have independent hysteresis and **Spark-cut
+fuel correction** from −80% to +80%. Zero keeps native fuel. The ECU applies
+the correction to each bank before injector latency during full spark cut. Launch
+spark takes priority. Active Launch fuel cut suspends both corrections.
+A short cut can begin and end between fuel calculations. Entry and release may
+therefore leave the previous command in effect until the next calculation.
+
+### Progressive spark cut
+
+Each spark limiter has two independent settings. **Progressive cut range**
+starts at 0 RPM (off) on a new installation or when upgrading a limiter
+that lacked progressive cut. Upgrading a recognized pair preserves both
+curves. Removing and reinstalling a patch also preserves its valid progressive
+settings. Select 32 to 512 RPM
+in steps of 32 to start omitting sparks below the full cut. **Maximum
+progressive cut** selects 1 to 16 omissions per 17 eligible firings
+(5.9% to 94.1%). The default is 6/17 (35.3%). Setting the range to zero
+keeps the selected maximum. Launch shows these controls in ignition mode.
+
+With a 6,816 RPM limit and a 192 RPM range, the default ramp requests 1/17
+at 6,624 RPM, then 2/17 through 6/17 at successive 32 RPM steps. The last
+partial step is 6,784 RPM. Full cut starts at 6,816 RPM. A 32 RPM range has
+one partial step. The lower eligible spark limit controls the ramp, with
+standalone winning a tie. Full-cut hysteresis still controls release.
+
+Partial omissions alone leave fuel correction inactive. Timing has its own
+range and transition. Frequent omissions can suspend fresh knock history
+updates until clean firing resumes. Short bursts can favor some cylinders.
+Sampled live status cannot measure the actual omission percentage.
+
+Use the app to edit these settings so it can rebuild the curve. The bundled
+XML omits them. A tune from before progressive cut shows the defaults until
+you edit that limiter's progressive settings. If a curve mismatch appears,
+you can keep the same range and maximum. On Windows, choose **Review
+Changes** without editing other fields and confirm the curve repair. Review and save the
+configured image before use.
+
+The current version also checks the selected limiter's range and maximum before using a
+nonzero curve entry. Zero range disables progressive cut even when an imported
+tune retains an old curve. Out-of-range settings, entries outside the selected
+band, and entries above the selected maximum skip progressive intervention;
+the hard limiter still operates. This does not rebuild a mismatched curve.
+An entry within those bounds can still differ from the intended ramp, so repair
+any mismatch reported by the editor before using the tune.
 
 ### Optional ignition timing
 
-Standalone Ignition Cut and Launch ignition mode each have **Ignition retard
-range** and **Ignition-cut fixed angle** settings. The range defines an RPM
-region below the corresponding spark-cut threshold; it is separate from RPM
-hysteresis and does not set fueling. Its initial value is **192 RPM**. An enabled
-angle requires a positive range smaller than the cut RPM.
+Choose **Off**, **Relative** to subtract 0.375° to 24° from protected timing,
+or **Absolute** to cap advance at −23.625° to +24° BTDC. A negative cap is
+after top dead center. Later native timing always wins. Native fault and
+knock protection retain priority.
 
-**Ignition-cut fixed angle** defaults to **Off**. A custom angle is absolute,
-from -23.625 to 0 degrees BTDC in 0.375-degree steps. Negative values mean after
-top dead center. Zero selects top dead center; it is not the same as Off.
+For spark cut, **Immediate** requests the full correction at the start of
+the range. **Progressive** reaches it one 32 RPM step before cut. A 32 RPM
+range gives full correction immediately. A 64 RPM range has no intermediate
+step. The preview uses the first eligible RPM bin on descent. The engine
+can skip bins between samples.
 
-Launch fuel mode has its own **Fuel-cut ignition angle**, default **Off**, with
-the same absolute-angle range and steps described above.
-The override begins when an eligible fuel-mode launch reaches its first soft or hard threshold.
-It continues through fuel restoration until all fuel returns and RPM is below that threshold.
-Releasing the selected physical switch, leaving the speed/throttle gates or
-native limiter intervention ends the optional fuel-mode timing request. Arming
-alone does not change timing. Ignition-cut mode ignores this fuel-mode setting;
-normal dwell and injection remain under their existing controls.
+For example, at 4,000 RPM with a 192 RPM range and 96 RPM hysteresis, the
+full request starts at 3,968 RPM. The first possible return bin is 3,872 RPM.
+A progressive 7.5° relative setting requests 3° there.
 
-For active optional timing, V21 uses the later of the selected angle and the
-ECU's native protected timing: it does not advance timing past that protection.
-Native input and knock-sensor faults retain their veto. Learned knock
-corrections are preserved; affected learning waits through actual spark cuts or
-timing changes and the required fresh-sample recovery.
-When native timing already meets the requested angle, that setting alone leaves
-oxygen sampling and short-term fuel trims active.
+Launch fuel timing applies immediately at the first eligible soft or hard
+threshold. Release of the switch, leaving the speed or throttle range, or
+native limiter intervention ends the optional timing request. Arming alone
+leaves timing unchanged.
 
 Ordinary requested-angle telemetry does not show this final scheduling
 override. Software checks do not replace bench and vehicle validation.
@@ -1239,10 +1307,31 @@ and asks for an ignition cycle followed by **Retry** or **Cancel**. No authoriza
 erase or programming request has been sent. Retry opens a fresh native-fast session;
 each repeated timeout requires a new decision.
 
+### Persistent entry on MS41.2 and MS41.3
+
+The guided installation uses a temporary 0x43 entry. The **DS2 0x2A Soft-BSL
+entry** stays installed with the resident loader. To update a complete V2 or V3
+entry, save a full backup and use the guided installer. For a file-based upgrade,
+open the full image in **Patches**, select V4, review and write the updated program.
+Keep the resident loader installed.
+If another program replaces the entry, reapply the patch. Updating the app
+alone leaves the ECU unchanged.
+
+During normal 0x2A entry, V4 writes and checks pending fuel-trim and fault
+records in EEPROM before starting the loader. This covers clears made since
+the last ECU startup. A flash image does not include these EEPROM records.
+Direct loader entry bypasses this step. Other adaptation groups still need a
+full shutdown. V4 has passed focused software checks. Bench and vehicle
+validation are pending.
+
 ### Cross-bank and boot writes
 
-Dual-bank support for the 29F400BB is tested and working. The tool can write both
-halves and manage each bank's patches and Soft-BSL.
+Both cross-bank operations require a dual-bank 29F400BB with a physical switch and a working
+source bank with Soft-BSL. The AMD driver signature alone cannot establish the wiring.
+An ordinary **Write full ROM** on TOP targets TOP, even with a BOTTOM file.
+Use the dedicated cross-bank controls. Keep ignition ON and move the switch only
+at the prompts. The app checks the bank between commands. Moving the switch during
+a command can damage the wrong bank.
 
 New AMD TOP images automatically include a resident DS2 guard. It rejects full/program writes
 before erase while allowing normal 24 KB calibration writes. Soft-BSL full and partial writes
@@ -1252,8 +1341,32 @@ does not modify the ECU. Installation, cold recovery and normal startup were
 tested on one MS41.0 / AM29F400BB bench ECU. The DS2 guard has offline coverage;
 destructive stock-DS2 writes against it were not tested on hardware.
 
-For advanced golden-bank or boot writes, follow the displayed A17/bank instructions
-and verify the physical half. Keep normal tune/program writes on their usual route.
+### Write TOP backup bank
+
+1. Start on the working BOTTOM bank (LOWER). In **Soft-BSL**, choose **Load MS41 Base**
+   for a compatible full 256 KiB BIN or follow **Read TOP bank** to use the existing TOP.
+2. A file preserves the connected ECU's identity and programming history by default.
+   A read from TOP retains that bank's identity. Review the source, identity and target.
+3. Choose **Write TOP backup bank**. Type **FLASH TOP** to confirm replacement of the
+   whole TOP bank, including its bootloader.
+4. Select UPPER when prompted. Keep UPPER selected for programming, verification
+   and any live retry. Return to LOWER at the prompt for restart. If recovery ends
+   without confirmation, select the working BOTTOM before restarting.
+
+### Recover BOTTOM from Golden TOP
+
+1. Start on Golden TOP (UPPER). In **Soft-BSL**, choose **Use Golden TOP** or load
+   a compatible full 256 KiB BIN. A file uses its own identity and programming history
+   unless you select **Use Golden TOP identity for file**. If TOP changed, identify
+   the ECU and read TOP again.
+2. Review the destination, select **Recover BOTTOM bank** and type **FLASH BOTTOM**.
+   The app can restore an erased BOTTOM and replaces its boot sector if needed.
+3. At the prompt, select LOWER and confirm. Keep LOWER selected for writing,
+   verification, any live retry and normal restart. The app checks the boot sector
+   and looks for the BOTTOM marker again after restart.
+
+If the connection is lost, restart is unconfirmed or you end recovery, treat
+BOTTOM as unverified. Select Golden TOP before restarting.
 
 <!-- pagebreak -->
 
@@ -1286,6 +1399,8 @@ Intel 28F200 erase/program requires the correct 12 V VPP/RP# supply. AMD/JEDEC p
 VPP control remains disabled until the Intel chip family is selected.
 
 ### MS41 read and write workflow
+
+A 256 KiB **region backup** contains one region. Select the original chip, bank and region to review it. Older backups without enough identification need a matching full image. For partial program recovery, the app checks the resulting program checksum against the retained bytes before erase. It never adds a sector to the plan to store a correction.
 
 1. Select the dedicated BSL COM port, chip, physical half, region, and rate. The application uses
    the DTR reset line for the supported entry circuit.
@@ -1383,16 +1498,16 @@ the value through an independent path before writing anything.
 
 ### Exporting a support bundle
 
-Choose the build label at the lower-right of the main window, then **Export Support Bundle**.
-The ZIP contains build information plus, when available, privacy-scoped metadata and SHA-256 for
-the single selected Bin, the latest Live Data CSV, and the latest native-fast journal.
-It also includes the available MS42/MS43 write journals for flash, storage, identity and
-hardware BSL operations. These retain diagnostic fields such as the phase, command, status
-and outcome. The exporter omits raw ROMs, storage backups and programming payloads.
+Click the build label at the lower right and choose **Export Support Bundle**.
+The ZIP includes build details. When available, it includes metadata and SHA-256
+hashes for the selected Bin, latest Live Data CSV and latest native-fast journal.
+MS42/MS43 write journals report the phase, command, status and outcome for flash,
+storage, identity and hardware BSL operations. Raw ROMs, backups and programming
+payloads stay out of the ZIP.
 
-A session log is optional because it may contain VIN, ISN, ECU identifiers, local paths, and
-detailed errors. The application asks before including it. Bin filenames, VIN, ISN, notes, and ECU
-identifiers are excluded from the default metadata, and generic ZIP member names are used.
+The default export uses generic filenames and omits VIN, ISN, notes and ECU IDs.
+The app asks before adding a session log, which can reveal these identifiers,
+local paths and detailed errors.
 
 <!-- pagebreak -->
 

@@ -100,7 +100,7 @@ def test_launch_feedback_explains_strict_rearming_and_continuous_release_gates(m
     assert "Releases at 10 km/h or below that throttle" in result
     assert "rearming requires speed below 1 km/h" in result
     assert ("Always skips the switch only" in result) == (mode == "always")
-    assert ("ends optional fixed timing" in result) == (mode != "always")
+    assert ("ends optional Launch timing" in result) == (mode != "always")
     assert specs == before
 
 
@@ -118,16 +118,16 @@ def test_launch_feedback_handles_disabled_unknown_and_incomplete_drafts(draft, e
     assert "Arms below" not in result
 
 
-def test_launch_feedback_uses_family_specific_units_from_mobile_schema():
+def test_launch_feedback_uses_family_specific_units_from_numeric_schema():
     specs = parameters("LC")
     for spec in specs:
         if spec["id"] == "LC_MINTPS":
             spec.update(units="° throttle", maximum="119.5", step="0.46862745098039")
-    # The serialized fields omit internal codec and choice definitions.
-    mobile_specs = [{key: spec.get(key) for key in (
+    # Check the numeric fields without codec or choice definitions.
+    numeric_specs = [{key: spec.get(key) for key in (
         "id", "kind", "current", "minimum", "maximum", "step", "decimals", "units",
     )} for spec in specs]
-    text = patch_service.parameter_feedback(mobile_specs)["LC_ARMSPEED"]
+    text = patch_service.parameter_feedback(numeric_specs)["LC_ARMSPEED"]
     assert "throttle at least 50.14 ° throttle" in text
 
 
@@ -143,3 +143,68 @@ def test_fixed_ipw_feedback_distinguishes_base_pulse_and_native_output_gates():
 def test_current_fuel_fallback_is_not_claimed_for_older_patches(revision, expected):
     result = patch_service.parameter_feedback(parameters(), {"CUT_IPW": "0"}, revision=revision)
     assert ("cannot fit the validated timing interval" in result["CUT_IPW"]) == expected
+
+
+def _current(prefix="CUT"):
+    key = "ignition_cut_v33" if prefix == "CUT" else "launch_control_v30"
+    return [{**s, "current": "0"} for s in patch_service._EDITABLE_PARAMETER_FAMILIES[key]]
+
+
+@pytest.mark.parametrize("prefix", ("CUT", "LC"))
+def test_coolant_feedback_explains_independent_fallback_and_fault_recovery(prefix):
+    specs = _current(prefix)
+    key = prefix + "_MAX_ECT"
+    for spec in specs:
+        spec.pop("description", None)
+    values = {key: "105", "LC_CUTTYPE": "ignition"}
+    hint = patch_service.parameter_feedback(specs, values)[key]
+    assert "stock limiter" in hint and "3 °C" in hint and "two valid samples" in hint
+    assert ("lower RPM limit" in hint) == (prefix == "LC")
+    assert key not in patch_service.parameter_feedback(specs, values | {key: "@off"})
+    assert "Invalid coolant limit" in patch_service.parameter_feedback(specs, values | {key: "@raw:FE"})[key]
+    if prefix == "LC":
+        assert patch_service.parameter_feedback(specs, values | {"LC_CUTTYPE": "fuel"})[key] == "Ignition mode only."
+
+
+@pytest.mark.parametrize("prefix", ("CUT", "LC"))
+@pytest.mark.parametrize("width,retard", [(32, None), (64, None), (96, None), (192, "3.000")])
+def test_progressive_recovery_bins(prefix, width, retard):
+    specs = _current(prefix)
+    draft = {"LC_CUTTYPE": "ignition", "LC_MAXRPM": "4000", "CUTRPM": "4000",
+             prefix + "_HYST": "96", prefix + "_MODE": "relative", prefix + "_REL": "7.5",
+             prefix + "_TRANSITION": "progressive", prefix + "_RETARD_RANGE": str(width)}
+    result = patch_service.parameter_feedback(specs, draft)[prefix + "_RETARD_RANGE"]
+    assert "First eligible spark at 3872 RPM" in result and "Full request at 3968 RPM" in result
+    assert ("spark stays cut through this range" in result if retard is None else retard + "°" in result)
+    if width > 32:
+        assert f"Intermediate steps {width // 32 - 2}" in result
+
+
+@pytest.mark.parametrize("revision", ["V27", "V28", "V29", "V30", "V31", "V32", "V33"])
+def test_native_cap_and_uncapped_fuel_advice(revision):
+    specs = _current()
+    draft = dict(CUTRPM="4000", CUT_HYST="96", CUT_MODE="absolute", CUT_TRANSITION="progressive",
+                 CUT_RETARD_RANGE="192", CUT_IGN_ANGLE="6", CUT_FUEL_PCT="20")
+    result = patch_service.parameter_feedback(specs, draft, revision=revision)
+    assert "2/5 of the gap" in result["CUT_RETARD_RANGE"]
+    assert "No pulse duration cap" in result["CUT_FUEL_PCT"]
+    draft.update(CUT_TRANSITION="immediate", CUT_FUEL_PCT="-20")
+    result = patch_service.parameter_feedback(specs, draft, revision=revision)
+    assert "Full request at 3808 RPM" in result["CUT_RETARD_RANGE"]
+    assert "No pulse duration cap" not in result["CUT_FUEL_PCT"]
+    draft.update(CUT_MODE="off")
+    assert "First eligible spark at 3872 RPM" in patch_service.parameter_feedback(specs, draft)["CUT_HYST"]
+    draft.update(CUT_MODE="relative", CUT_TRANSITION="progressive", CUT_HYST="160", CUT_REL="7.5")
+    assert "return 0.000°" in patch_service.parameter_feedback(specs, draft)["CUT_RETARD_RANGE"]
+
+
+def test_launch_recovery_preview_uses_loaded_stock_and_keeps_independent_offsets():
+    specs = _current("LC")
+    for item in specs:
+        if item["id"] == "LC_FUEL_HYST_B":
+            item["specials"] = [{"value": "@stock", "display_value": "64"}]
+    draft = dict(LC_CUTTYPE="fuel", LC_MAXRPM="4000", LC_FUEL_HYST_A="160", LC_FUEL_HYST_B="@stock")
+    text = patch_service.parameter_feedback(specs, draft)["LC_FUEL_HYST_A"]
+    assert "below 3936 RPM" in text and "below 3840 RPM" in text
+    draft["LC_FUEL_HYST_A"] = "64"
+    assert "No separate gradual" in patch_service.parameter_feedback(specs, draft)["LC_FUEL_HYST_A"]

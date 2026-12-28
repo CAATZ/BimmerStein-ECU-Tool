@@ -5,17 +5,18 @@ from bisect import bisect_left
 import math
 from pathlib import Path
 
-from PyQt5.QtCore import Qt, QRectF, QPointF, QSize, pyqtSignal
-from PyQt5.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
+from PyQt5.QtCore import QEvent, Qt, QRectF, QPointF, QSize, pyqtSignal
+from PyQt5.QtGui import QColor, QPainter, QPainterPath, QPen
 from PyQt5.QtWidgets import (
-    QAbstractItemView, QCheckBox, QDialog, QHBoxLayout, QHeaderView, QLabel,
+    QAbstractItemView, QCheckBox, QDialog, QHeaderView, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
     QScrollArea, QSizePolicy, QSlider, QSplitter, QTabWidget, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
 
-from gui_controls import fit_window_to_screen
-from live_log import display_specs, parse_log, parse_log_stream, sample_value, selected_log_definition
+from gui_controls import (AdaptiveDialogActions, DataPageLayout, ResponsiveRow,
+                          fit_window_to_screen, monospace_font)
+from live_log import display_specs, parse_log as parse_log, parse_log_stream, sample_value, selected_log_definition
 from live_instruments import LiveInstruments
 from live_statistics import BoxSummary, box_summary
 
@@ -35,9 +36,10 @@ class _LiveStatusLabel(QLabel):
         ui_language.bind(self, "text", "Not polling")
 
     def setText(self, text):
+        text = ui_language.operator_message(text)
         super().setText(text)
         self.setToolTip(
-            text + "\nLive history keeps 5,000 samples; CSV retains every recorded sample.")
+            text + "\n" + ui_language.tr("Live history keeps 5,000 samples; CSV retains every recorded sample."))
         self.setAccessibleDescription(text)
 
     def sizeHint(self):
@@ -48,6 +50,7 @@ class _LiveStatusLabel(QLabel):
 
     def paintEvent(self, event):
         painter = QPainter(self)
+        painter.setRenderHint(QPainter.TextAntialiasing)
         painter.setPen(self.palette().windowText().color())
         painter.drawText(
             self.contentsRect(), Qt.AlignLeft | Qt.AlignVCenter,
@@ -102,9 +105,22 @@ class _HistoryPlot(QWidget):
         ui_language.bind(self, "toolTip", "Wheel: zoom time. Drag: sample cursor. Shift-drag: pan time.")
         self._drag = None
 
+    def row_height(self):
+        return max(120, self.fontMetrics().lineSpacing() * 5 + 16)
+
+    def plot_margins(self):
+        metrics = self.fontMetrics()
+        return metrics.horizontalAdvance("-0.000e+000") + 8, 12
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.FontChange:
+            self.setMinimumHeight(max(260, len(self.view.selected_channels()) * self.row_height()))
+
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
+        painter.setRenderHint(QPainter.TextAntialiasing)
         painter.fillRect(self.rect(), QColor("#1e1e1e"))
         view = self.view
         names = view.selected_channels()
@@ -119,8 +135,10 @@ class _HistoryPlot(QWidget):
         left, right = view.time_range()
         start = max(0, bisect_left(view.times, left) - 1)
         stop = min(len(view.times), bisect_left(view.times, right) + 1)
-        chart_width = max(1, self.width() - 88)
-        row_height = max(120, self.height() // len(names))
+        line = self.fontMetrics().lineSpacing()
+        left_margin, right_margin = self.plot_margins()
+        chart_width = max(1, self.width() - left_margin - right_margin)
+        row_height = max(self.row_height(), self.height() // len(names))
         dirty = QRectF(event.rect())
         for order, name in enumerate(names):
             top = order * row_height
@@ -133,8 +151,8 @@ class _HistoryPlot(QWidget):
                                  f"{name}\n{view.unavailable_reasons[name]}")
                 continue
             series = view.series[name]
-            color = QColor(COLORS[view.table_rows[name] % len(COLORS)])
-            rect = QRectF(65, top + 28, chart_width, row_height - 52)
+            color = QColor(COLORS[view.channel_colors[name] % len(COLORS)])
+            rect = QRectF(left_margin, top + line + 12, chart_width, row_height - line * 2 - 24)
             numeric = [v for v in series["values"][start:stop] if v is not None]
             low, high = (min(numeric), max(numeric)) if numeric else (0, 1)
             margin = (high - low) * .05 if high > low else max(1, abs(low) * .05)
@@ -144,13 +162,15 @@ class _HistoryPlot(QWidget):
             painter.drawLine(QPointF(rect.left(), rect.center().y()),
                              QPointF(rect.right(), rect.center().y()))
             painter.setPen(self.palette().windowText().color())
-            painter.drawText(QRectF(8, top + 4, self.width() - 16, 20),
-                             Qt.AlignLeft, f"{name}  {view.sample_text(name)} {series['unit']}")
-            painter.drawText(QRectF(0, rect.top(), 59, 18), Qt.AlignRight, f"{high:.4g}")
-            painter.drawText(QRectF(0, rect.bottom() - 18, 59, 18), Qt.AlignRight, f"{low:.4g}")
-            painter.drawText(QRectF(rect.left(), rect.bottom() + 3, 100, 18),
+            heading = f"{name}  {view.sample_text(name)} {series['unit']}"
+            painter.drawText(QRectF(8, top + 4, self.width() - 16, line),
+                             Qt.AlignLeft, self.fontMetrics().elidedText(heading, Qt.ElideRight, self.width() - 16))
+            painter.drawText(QRectF(0, rect.top(), left_margin - 8, line), Qt.AlignRight, f"{high:.4g}")
+            painter.drawText(QRectF(0, rect.bottom() - line, left_margin - 8, line), Qt.AlignRight, f"{low:.4g}")
+            time_width = max(self.fontMetrics().horizontalAdvance(f"{value:.2f} s") for value in (left, right)) + 8
+            painter.drawText(QRectF(rect.left(), rect.bottom() + 3, time_width, line),
                              Qt.AlignLeft, f"{left:.2f} s")
-            painter.drawText(QRectF(rect.right() - 100, rect.bottom() + 3, 100, 18),
+            painter.drawText(QRectF(rect.right() - time_width, rect.bottom() + 3, time_width, line),
                              Qt.AlignRight, f"{right:.2f} s")
             painter.save()
             painter.setClipRect(rect)
@@ -176,7 +196,8 @@ class _HistoryPlot(QWidget):
 
     def _time_at(self, x):
         left, right = self.view.time_range()
-        fraction = max(0., min(1., (x - 65) / max(1, self.width() - 88)))
+        left_margin, right_margin = self.plot_margins()
+        fraction = max(0., min(1., (x - left_margin) / max(1, self.width() - left_margin - right_margin)))
         return left + fraction * (right - left)
 
     def wheelEvent(self, event):
@@ -199,7 +220,7 @@ class _HistoryPlot(QWidget):
             return
         if event.modifiers() & Qt.ShiftModifier:
             x, (left, right) = self._drag
-            offset = (x - event.pos().x()) * (right - left) / max(1, self.width() - 88)
+            offset = (x - event.pos().x()) * (right - left) / max(1, self.width() - sum(self.plot_margins()))
             self.view.set_time_range(left + offset, right + offset)
         else:
             self.view.set_cursor(nearest_sample(self.view.times, self._time_at(event.pos().x())))
@@ -228,6 +249,7 @@ class LiveDataView(QWidget):
         self.live = live
         self.times = []
         self.series = {}
+        self.channel_colors = {}
         self.unavailable_reasons = {}
         self.specs = {}
         self.cursor = 0
@@ -242,21 +264,25 @@ class LiveDataView(QWidget):
         self._card_cache = {}
         self._window_cache = {}
         self._bounds_cache = {}
-        layout = QVBoxLayout(self)
+        layout = DataPageLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        toolbar = QHBoxLayout()
+        layout.setSpacing(12)
+        toolbar = ResponsiveRow()
         self.follow = ui_language.caption(QCheckBox("Follow latest", self))
         self.follow.setChecked(live)
         self.follow.setVisible(live)
         self.follow.toggled.connect(self._follow_changed)
         toolbar.addWidget(self.follow)
+        time_actions = ResponsiveRow()
         self.time_buttons = []
         for text, callback in (("Time +", lambda: self.zoom(.5)),
                                ("Time −", lambda: self.zoom(2)), ("Fit time", self.fit)):
             button = ui_language.caption(QPushButton(text))
             button.clicked.connect(callback)
-            toolbar.addWidget(button)
+            time_actions.addWidget(button)
             self.time_buttons.append(button)
+        toolbar.addLayout(time_actions)
+        card_size_actions = ResponsiveRow()
         self.card_buttons = []
         for text, callback in (("Smaller", lambda: self.gauges.set_size(self.gauges.size_level - 1)),
                                ("Larger", lambda: self.gauges.set_size(self.gauges.size_level + 1)),
@@ -264,17 +290,23 @@ class LiveDataView(QWidget):
                                ("Reset min/max", self.reset_extrema)):
             button = ui_language.caption(QPushButton(text))
             button.clicked.connect(callback)
-            toolbar.addWidget(button)
+            if text == "Reset min/max":
+                toolbar.addWidget(button)
+            else:
+                card_size_actions.addWidget(button)
             self.card_buttons.append(button)
+        toolbar.insertLayout(toolbar.count() - 1, card_size_actions)
         ui_language.bind(self.card_buttons[-1], "toolTip", "Reset instrument min/max at the latest sample. Captured data and 30-second box plots stay intact.")
         toolbar.addStretch()
         self.position = ui_language.caption(QLabel("No samples"))
+        self.position.setWordWrap(True)
         toolbar.addWidget(self.position)
         layout.addLayout(toolbar)
         splitter = splitter if splitter is not None else QSplitter()
         channels = QWidget()
         channels_layout = QVBoxLayout(channels)
         channels_layout.setContentsMargins(0, 0, 0, 0)
+        channels_layout.setSpacing(8)
         channels_layout.addWidget(ui_language.caption(QLabel("Channels")))
         self.search = QLineEdit()
         ui_language.bind(self.search, "placeholderText", "Find channel…")
@@ -282,18 +314,23 @@ class LiveDataView(QWidget):
         channels_layout.addWidget(self.search)
         self.channels = QListWidget()
         self.channels.setMinimumWidth(160)
-        self.channels.setAccessibleName(
+        ui_language.bind(self.channels, "accessibleName",
             "Channels to read, log and display" if live else "Channels to display")
         self.channels.itemChanged.connect(self._selection_changed)
-        channels_layout.addWidget(self.channels)
-        buttons = QHBoxLayout()
+        channels_layout.addWidget(self.channels, 1)
         self.selection_buttons = []
         for text, state in (("All", Qt.Checked), ("None", Qt.Unchecked)):
             button = ui_language.caption(QPushButton(text))
             button.clicked.connect(lambda checked=False, value=state: self._select_all(value))
-            buttons.addWidget(button)
             self.selection_buttons.append(button)
-        channels_layout.addLayout(buttons)
+        buttons = AdaptiveDialogActions(self.selection_buttons)
+        self.limiter_channels = []
+        self.limiter_button = ui_language.caption(QPushButton("Limiter"))
+        self.limiter_button.hide()
+        self.limiter_button.clicked.connect(lambda: self.set_selected_channels(self.limiter_channels))
+        self.selection_buttons.append(self.limiter_button)
+        channels_layout.addWidget(buttons)
+        channels_layout.addWidget(self.limiter_button)
         splitter.addWidget(channels)
         self.tabs = QTabWidget()
         self.table = QTableWidget(0, 3)
@@ -496,6 +533,7 @@ class LiveDataView(QWidget):
         previous = self.series
         self.series = {}
         for name, unit in rows:
+            self.channel_colors.setdefault(name, len(self.channel_colors))
             item = previous.get(name)
             if item is None or item["unit"] != unit:
                 self._numeric_channels.discard(name)
@@ -512,14 +550,15 @@ class LiveDataView(QWidget):
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
             item.setCheckState(Qt.Checked if (name in selected if had_channels else index < 3)
                                else Qt.Unchecked)
+            reason = self.unavailable_reasons.get(name, "")
+            item.setToolTip(reason)
+            item.setData(Qt.AccessibleDescriptionRole, reason)
             self.channels.addItem(item)
             self.table_rows[name] = index
             for column, text in enumerate((name, "—", unit)):
                 cell = QTableWidgetItem(text)
                 if column == 1:
-                    font = QFont(self.font())
-                    font.setFamily("Consolas")
-                    cell.setFont(font)
+                    cell.setFont(monospace_font(self))
                     cell.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 self.table.setItem(index, column, cell)
         self.channels.blockSignals(False)
@@ -659,7 +698,7 @@ class LiveDataView(QWidget):
         selected = set(self.selected_channels())
         for name, index in getattr(self, "table_rows", {}).items():
             self.table.setRowHidden(index, name not in selected)
-        self.plot.setMinimumHeight(max(260, len(selected) * 120))
+        self.plot.setMinimumHeight(max(260, len(selected) * self.plot.row_height()))
         self.gauges.update_geometry()
         self._refresh()
         self.selection_changed.emit()
@@ -717,7 +756,7 @@ def show_log(parent, path, definition_path=None, family=None):
         layout.addWidget(view)
         close = ui_language.caption(QPushButton("Close"))
         close.clicked.connect(dialog.close)
-        footer = QHBoxLayout()
+        footer = ResponsiveRow()
         if payload["has_next"]:
             previous, following = ui_language.caption(QPushButton("Previous page")), ui_language.caption(QPushButton("Next page"))
             position = QLabel()

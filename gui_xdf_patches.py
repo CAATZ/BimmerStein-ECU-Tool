@@ -4,50 +4,171 @@ import gui_language as ui_language
 from html import escape
 from pathlib import Path
 
-from PyQt5.QtCore import QEvent, Qt, pyqtSignal
+from PyQt5.QtCore import QEvent, QSize, Qt, QTimer, pyqtSignal
+from PyQt5.QtGui import QColor, QBrush
 from PyQt5.QtWidgets import (
-    QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout,
-    QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QTableWidget, QTableWidgetItem,
+    QCheckBox, QDialog, QFileDialog, QFrame, QGridLayout, QLabel, QMenu, QMessageBox, QPushButton, QScrollArea, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
 
-from gui_controls import ConfigComboBox, fit_window_to_screen
+from gui_controls import (AdaptiveDialogActions, ConfigComboBox, ConfigLineEdit, ResponsiveRow,
+                          WrapCheckBox, fit_window_to_screen)
+
+
+class FieldValidationError(ValueError):
+    """A configuration error attached to its original field/axis/cell key."""
+
+    def __init__(self, message, key):
+        super().__init__(message)
+        self.key = key
+
+
+class _FieldBody(QWidget):
+    """Content-sized settings rows with full-width tables and adaptive labels."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.form = QVBoxLayout(self)
+        self.form.setContentsMargins(0, 0, 0, 0)
+        self.form.setSpacing(12)
+        self.form.setAlignment(Qt.AlignTop)
+        self.entries, self.headings = [], []
+        self._reflowing = False
+
+    def minimumSizeHint(self):
+        return QSize(0, self.form.minimumSize().height())
+
+    def reflow(self):
+        if self._reflowing:
+            return
+        self._reflowing = True
+        try:
+            width = max(1, self.width() - 26)
+            label_width = min(240, max((label.fontMetrics().horizontalAdvance(label.text())
+                                       for _, label, _, grid in self.entries if grid is None), default=0))
+            stacked = width < label_width + 12 + 180
+            for heading in self.headings:
+                heading.setFixedWidth(width)
+                heading.setMinimumHeight(0)
+                heading.setMaximumHeight(16777215)
+                heading.setFixedHeight(max(heading.fontMetrics().height(), heading.heightForWidth(width)))
+            for row, label, controls, grid in self.entries:
+                row_layout = row.layout()
+                row_layout.removeWidget(label)
+                row_layout.removeWidget(controls)
+                full = stacked or grid is not None
+                field_width = width if full else max(1, width - label_width - 12)
+                label.setFixedWidth(width if full else label_width)
+                label.setMinimumHeight(0)
+                label.setMaximumHeight(16777215)
+                label.setFixedHeight(max(label.fontMetrics().height() if full else 28,
+                                         label.heightForWidth(label.width())))
+                controls.setFixedWidth(field_width)
+                total, visible = 0, 0
+                for index in range(controls.layout().count()):
+                    widget = controls.layout().itemAt(index).widget()
+                    if widget.isHidden():
+                        continue
+                    if isinstance(widget, QLabel):
+                        widget.setFixedWidth(field_width)
+                        widget.setMinimumHeight(0)
+                        widget.setMaximumHeight(16777215)
+                        widget.setFixedHeight(max(widget.fontMetrics().height(), widget.heightForWidth(field_width)))
+                    elif isinstance(widget, QTableWidget):
+                        widget.resizeRowsToContents()
+                        header = widget.horizontalHeader().height()
+                        rows = sum(widget.rowHeight(r) for r in range(widget.rowCount()))
+                        horizontal = widget.horizontalHeader().length() + widget.verticalHeader().width() > field_width - 2
+                        scroll_height = widget.horizontalScrollBar().sizeHint().height() if horizontal else 0
+                        widget.setFixedHeight(min(300, header + rows + scroll_height + 2 * widget.frameWidth()))
+                    else:
+                        widget.setFixedHeight(max(28, widget.sizeHint().height()))
+                    total += widget.height()
+                    visible += 1
+                total += max(0, visible - 1) * 4
+                controls.setFixedHeight(total)
+                row_layout.addWidget(label, 0, 0, Qt.AlignTop)
+                row_layout.addWidget(controls, 1 if full else 0, 0 if full else 1, Qt.AlignTop)
+                row.setFixedHeight(label.height() + 4 + total if full else max(label.height(), total))
+            self.form.invalidate()
+            self.updateGeometry()
+        finally:
+            self._reflowing = False
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.reflow()
 
 
 class FieldDialog(QDialog):
     """Keep scalar settings in a form and multidimensional values in grids."""
 
-    def __init__(self, fields, drafts, parent):
+    def __init__(self, fields, drafts, parent, validate=None):
         super().__init__(parent)
         ui_language.bind(self, "windowTitle", "Configure patch settings")
         self.fields, self.edits = fields, dict(drafts)
+        self.validate = validate
         self.decimal_point = ui_language.numeric_locale().decimalPoint()
         self.editors, self.grids = {}, {}
+        self.labels, self.help_labels, self.error_labels, self.sections = {}, {}, {}, []
         layout = QVBoxLayout(self)
         intro = ui_language.caption(QLabel("Settings apply to the next patched image. Apply Settings keeps these edits until you build."))
         intro.setWordWrap(True)
         layout.addWidget(intro)
-        scroll = QScrollArea()
+        self.summary = QLabel()
+        self.summary.setObjectName("xdf_error_summary")
+        self.summary.setTextFormat(Qt.PlainText)
+        self.summary.setWordWrap(True)
+        self.summary.setStyleSheet("color:#ffb4ab;")
+        self.summary.hide()
+        layout.addWidget(self.summary)
+        self.scroll = scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.NoFrame)
-        body = QWidget()
-        form = QFormLayout(body)
-        form.setAlignment(Qt.AlignTop)
-        form.setLabelAlignment(Qt.AlignLeft | Qt.AlignTop)
-        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
-        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
-        form.setHorizontalSpacing(12)
-        form.setVerticalSpacing(16)
+        self.body = body = _FieldBody()
+        groups = {}
         for field in fields:
+            groups.setdefault(field.get("category") or "Settings", []).append(field)
+        ordered_fields = []
+        for index, (category, members) in enumerate(groups.items()):
+            section = QFrame()
+            section.setObjectName(f"xdf_section_{index}")
+            section.setStyleSheet(f"QFrame#xdf_section_{index}{{border:1px solid #444;border-radius:4px;}}")
+            section_layout = QVBoxLayout(section)
+            section_layout.setContentsMargins(12, 12, 12, 12)
+            section_layout.setSpacing(8)
+            heading = QLabel(category)
+            if category == "Settings":
+                ui_language.caption(heading)
+            heading.setTextFormat(Qt.PlainText)
+            heading.setWordWrap(True)
+            heading.setObjectName(f"xdf_group_{index}")
+            heading.setStyleSheet("color:#d4d4d4;font-weight:600;")
+            section_layout.addWidget(heading)
+            rows = QVBoxLayout()
+            rows.setSpacing(12)
+            section_layout.addLayout(rows)
+            body.form.addWidget(section)
+            body.headings.append(heading)
+            self.sections.append(section)
+            ordered_fields.extend((field, rows) for field in members)
+        for field, rows in ordered_fields:
             label = QLabel(field["title"])
             label.setTextFormat(Qt.PlainText)
             label.setWordWrap(True)
-            label.setMaximumWidth(240)
+            label.setObjectName(f"xdf_{field['id']}_label")
             label.setToolTip(field.get("category", ""))
+            self.labels[field["id"]] = label
+            row = QWidget()
+            row_layout = QGridLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.setHorizontalSpacing(12)
+            row_layout.setVerticalSpacing(4)
             container = QWidget()
             controls = QVBoxLayout(container)
             controls.setContentsMargins(0, 0, 0, 0)
-            controls.setSpacing(5)
+            controls.setSpacing(4)
+            grid = None
             values = field.get("values", [])
             if (field["kind"] in ("scalar", "flag") and values and
                     field["rows"] == field["columns"] == 1 and not field.get("axes")):
@@ -61,7 +182,7 @@ class FieldDialog(QDialog):
                     editor.setEnabled(not read_only)
                 else:
                     initial = self._display(original, field.get("display_decimals", field.get("decimals")))
-                    editor = QLineEdit(str(value).replace(".", self.decimal_point) if key in self.edits else initial)
+                    editor = ConfigLineEdit(str(value).replace(".", self.decimal_point) if key in self.edits else initial)
                     editor.setMinimumWidth(100)
                     editor.setReadOnly(bool(read_only))
                     editor.textChanged.connect(lambda value, k=key, old=original, shown=initial:
@@ -72,9 +193,33 @@ class FieldDialog(QDialog):
                 controls.addWidget(editor)
                 self.editors[field["id"]] = editor
             elif values:
+                axes = field.get("axes", {})
+                for axis in ("x", "y"):
+                    if axis in axes:
+                        coordinate = axes[axis]
+                        name = coordinate.get("title") or ""
+                        units = coordinate.get("units")
+                        if not units and name.casefold() in ("", axis):
+                            continue  # Generic X/Y headers already identify these axes.
+                        name = name or ui_language.tr("X axis" if axis == "x" else "Y axis")
+                        legend = QLabel(f"{axis.upper()}: {name}" + (f" ({units})" if units else ""))
+                        legend.setObjectName(f"xdf_{field['id']}_{axis}_axis")
+                        legend.setTextFormat(Qt.PlainText)
+                        legend.setWordWrap(True)
+                        legend.setStyleSheet("color:#aaa;")
+                        controls.addWidget(legend)
                 grid = self._grid(field)
                 controls.addWidget(grid)
                 self.grids[field["id"]] = grid
+                label.setBuddy(grid)
+            error_label = QLabel()
+            error_label.setObjectName(f"xdf_{field['id']}_error")
+            error_label.setTextFormat(Qt.PlainText)
+            error_label.setWordWrap(True)
+            error_label.setStyleSheet("color:#ffb4ab;")
+            error_label.hide()
+            controls.addWidget(error_label)
+            self.error_labels[field["id"]] = error_label
             info = [field.get("description"), *(ui_language.operator_message(entry) for entry in (
                 field.get("reason"), field.get("ownership_note")) if entry)]
             bounds = []
@@ -85,23 +230,105 @@ class FieldDialog(QDialog):
             if field.get("units"):
                 bounds.append(field["units"])
             info.insert(0, " · ".join(bounds))
+            if field.get("read_only"):
+                info.insert(0, ui_language.tr("Read-only"))
+            elif grid is not None and any(
+                    not grid.item(r, c).flags() & (Qt.ItemIsEditable | Qt.ItemIsUserCheckable)
+                    for r in range(grid.rowCount()) for c in range(grid.columnCount())
+                    if grid.item(r, c) and grid.item(r, c).data(Qt.UserRole)):
+                info.insert(0, ui_language.tr("Shaded cells are read-only."))
             help_text = QLabel("\n".join(filter(None, info)))
             help_text.setTextFormat(Qt.PlainText)
             help_text.setWordWrap(True)
             help_text.setStyleSheet("color:#aaa;")
             help_text.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            help_text.setObjectName(f"xdf_{field['id']}_help")
+            self.help_labels[field["id"]] = help_text
             controls.addWidget(help_text)
-            form.addRow(label, container)
+            if not help_text.text():
+                help_text.hide()
+            row_layout.addWidget(label, 0, 0, Qt.AlignTop)
+            row_layout.addWidget(container, 0, 1, Qt.AlignTop)
+            body.entries.append((row, label, container, grid))
+            rows.addWidget(row)
         scroll.setWidget(body)
         layout.addWidget(scroll)
-        buttons = QDialogButtonBox(QDialogButtonBox.Cancel)
-        ui_language.caption(buttons.addButton("Apply Settings", QDialogButtonBox.AcceptRole))
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        self.cancel_button = ui_language.caption(QPushButton("Cancel"))
+        self.apply_button = ui_language.caption(QPushButton("Apply Settings"))
+        self.cancel_button.setObjectName("xdf_cancel")
+        self.apply_button.setObjectName("xdf_apply")
+        self.cancel_button.clicked.connect(self.reject)
+        self.apply_button.clicked.connect(self.accept)
+        self.apply_button.setDefault(True)
+        self.actions = AdaptiveDialogActions([self.cancel_button, self.apply_button])
+        layout.addWidget(self.actions)
+        focus_widgets = [self.editors.get(field["id"], self.grids.get(field["id"])) for field, _ in ordered_fields]
+        focus_widgets = [widget for widget in focus_widgets if widget is not None]
+        for previous, following in zip(focus_widgets + [self.cancel_button], focus_widgets[1:] + [self.cancel_button, self.apply_button]):
+            self.setTabOrder(previous, following)
+        self._focus_timer = QTimer(self)
+        self._focus_timer.setSingleShot(True)
+        self._focus_timer.timeout.connect(self._reveal_error)
+        self._error_target = None
         width = 700
-        body_height = form.heightForWidth(width - 40)
-        fit_window_to_screen(self, width, min(680, max(220, body_height + 120)))
+        body.resize(width - 24, 1)
+        body.ensurePolished()
+        body.reflow()
+        body_height = body.form.sizeHint().height()
+        margins = layout.contentsMargins()
+        content_height = (body_height + intro.heightForWidth(width - margins.left() - margins.right())
+                          + self.actions.height() + margins.top() + margins.bottom() + layout.spacing() * 2)
+        fit_window_to_screen(self, width, min(680, max(220, content_height)))
+
+    def accept(self):
+        self.summary.hide()
+        for label in self.error_labels.values():
+            label.hide()
+        if self.validate is not None:
+            try:
+                self.validate(dict(self.edits))
+            except ValueError as error:
+                key = getattr(error, "key", None)
+                message = ui_language.operator_message(error)
+                self._error_target = None
+                if key and key[0] in self.error_labels:
+                    ui_language.bind(self.error_labels[key[0]], "text", message)
+                    self.error_labels[key[0]].show()
+                    editor = self.editors.get(key[0])
+                    if editor is None:
+                        editor = self.grids.get(key[0])
+                        if editor is not None:
+                            for row in range(editor.rowCount()):
+                                for col in range(editor.columnCount()):
+                                    item = editor.item(row, col)
+                                    if item is not None and item.data(Qt.UserRole) and item.data(Qt.UserRole)[0] == key:
+                                        editor.setCurrentItem(item)
+                                        editor.scrollToItem(item)
+                    self._error_target = editor
+                else:
+                    ui_language.bind(self.summary, "text", message)
+                    self.summary.show()
+                self.body.reflow()
+                self._focus_timer.start(0)
+                return
+        super().accept()
+
+    def _reveal_error(self):
+        if self._error_target is not None:
+            self._error_target.setFocus(Qt.OtherFocusReason)
+            if isinstance(self._error_target, QTableWidget) and self._error_target.currentItem() is not None:
+                grid = self._error_target
+                grid.scrollToItem(grid.currentItem())
+                center = grid.viewport().mapTo(self.body, grid.visualItemRect(grid.currentItem()).center())
+                self.scroll.ensureVisible(center.x(), center.y(), 0, grid.rowHeight(grid.currentRow()))
+            else:
+                self.scroll.ensureWidgetVisible(self._error_target, 0, 16)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if hasattr(self, "body") and event.type() in (QEvent.FontChange, QEvent.LanguageChange):
+            self.body.reflow()
+            self.actions.refresh()
 
     def _display(self, value, decimals):
         if not isinstance(value, (int, float)) or isinstance(value, bool):
@@ -128,8 +355,10 @@ class FieldDialog(QDialog):
         x_axis, y_axis = axes.get("x"), axes.get("y")
         top, left = int(bool(x_axis)), int(bool(y_axis))
         grid = QTableWidget(field["rows"] + top, field["columns"] + left)
+        grid.setObjectName(field["id"])
         grid.setAccessibleName(field["title"])
         grid.setAlternatingRowColors(True)
+        grid.setStyleSheet("QTableWidget { border:1px solid #777; }")
 
         def add(row, col, axis, r, c, value, read_only):
             key = (field["id"], axis, r, c)
@@ -144,10 +373,22 @@ class FieldDialog(QDialog):
                 item.setText("")
                 item.setCheckState(Qt.Checked if display in (True, 1, "1", "True") else Qt.Unchecked)
                 item.setFlags((item.flags() | Qt.ItemIsUserCheckable) & ~Qt.ItemIsEditable)
-            if field.get("read_only") or read_only:
+            else:
+                item.setFlags(item.flags() & ~Qt.ItemIsUserCheckable)
+            locked = bool(field.get("read_only") or read_only)
+            if locked:
                 item.setFlags(item.flags() & ~Qt.ItemIsEditable)
                 if is_switch:
                     item.setFlags(item.flags() & ~Qt.ItemIsUserCheckable)
+                item.setBackground(QBrush(QColor("#333333")))
+                item.setForeground(QBrush(QColor("#aaaaaa")))
+            title = layout.get("title") or field["title"]
+            units = layout.get("units", "")
+            detail = f"{title} [{r + 1}, {c + 1}]" + (f" · {units}" if units else "")
+            if locked:
+                detail += " · " + ui_language.tr("Read-only")
+            item.setToolTip(detail)
+            item.setData(Qt.AccessibleDescriptionRole, detail)
             grid.setItem(row, col, item)
 
         if x_axis:
@@ -161,9 +402,15 @@ class FieldDialog(QDialog):
                 add(row + top, col + left, "z", row, col, value, row in field.get("read_only_rows", ()))
         grid.setHorizontalHeaderLabels(([ui_language.tr("Y axis")] if left else []) + [str(c + 1) for c in range(field["columns"])])
         grid.setVerticalHeaderLabels(([ui_language.tr("X axis")] if top else []) + [str(r + 1) for r in range(field["rows"])])
+        if x_axis:
+            grid.verticalHeaderItem(0).setToolTip(x_axis.get("title", "") + " " + x_axis.get("units", ""))
+        if y_axis:
+            grid.horizontalHeaderItem(0).setToolTip(y_axis.get("title", "") + " " + y_axis.get("units", ""))
+        if top and left:
+            corner = QTableWidgetItem()
+            corner.setFlags(Qt.NoItemFlags)
+            grid.setItem(0, 0, corner)
         grid.resizeColumnsToContents()
-        grid.setMinimumHeight(120)
-        grid.setMaximumHeight(300)
         grid.itemChanged.connect(self._grid_edit)
         return grid
 
@@ -189,7 +436,7 @@ class ExternalPatchesPanel(QWidget):
         self.library = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        bar = QHBoxLayout()
+        bar = ResponsiveRow()
         self.sources = ConfigComboBox()
         ui_language.bind(self.sources, "accessibleName", "Community patch list")
         self.sources.setMinimumContentsLength(20)
@@ -245,24 +492,28 @@ class ExternalPatchesPanel(QWidget):
         return catalog.title
 
     def open_image(self, data, preferred=None):
+        from ms42_ms43_xdf_patches import inspect
         lib = self._library()
         history = lib.receipt(data)
         choices = lib.catalogs(data)
         ids = [entry["id"] for entry in choices]
         if preferred not in ids:
             preferred = lib.preferred(data, choices)
+        index = ids.index(preferred) + 1 if preferred in ids else 1 if len(ids) == 1 else 0
+        catalog = lib.catalog(ids[index - 1]) if index else None
+        active_history = history if history and history["operations"] else None
+        rows = inspect(catalog, data, active_history) if catalog else []
         self.export_record.setEnabled(bool(history))
         self.image, self.reference = data, None
-        self.history = history if history and history["operations"] else None
+        self.history = active_history
         self.sources.blockSignals(True)
         self.sources.clear()
         ui_language.choice(self.sources, "Select a patch list…" if ids else "Import a matching community patch list…", None)
         for entry in choices:
             self.sources.addItem(entry["label"], entry["id"])
-        index = ids.index(preferred) + 1 if preferred in ids else 1 if len(ids) == 1 else 0
         self.sources.setCurrentIndex(index)
         self.sources.blockSignals(False)
-        self._select()
+        self._display_catalog(catalog, rows)
 
     def _select(self, *, remember=False):
         from ms42_ms43_xdf_patches import inspect
@@ -274,22 +525,27 @@ class ExternalPatchesPanel(QWidget):
                 self.sources.setCurrentIndex(self.sources.findData(self.catalog.digest))
                 self.sources.blockSignals(False)
                 return
-        self.sources.setToolTip(self.sources.currentText())
-        self.catalog = None
-        self.rows, self.actions, self.drafts = [], {}, {}
-        self.field_owners = {}
-        ui_language.bind(self.settings, "text", "All XDF settings…")
-        self.reference = None
         try:
+            catalog, rows = None, []
             if digest:
-                self.catalog = self._library().catalog(digest)
-                self.rows = inspect(self.catalog, self.image, self.history)
+                catalog = self._library().catalog(digest)
+                rows = inspect(catalog, self.image, self.history)
                 if remember:
                     self._library().select(self.image, digest)
         except (ValueError, OSError) as error:
-            self.catalog = None
-            self.rows = []
+            self.sources.blockSignals(True)
+            self.sources.setCurrentIndex(self.sources.findData(self.catalog.digest if self.catalog else None))
+            self.sources.blockSignals(False)
             QMessageBox.warning(self, ui_language.tr("Patch list unavailable"), ui_language.operator_message(error))
+            return
+        self._display_catalog(catalog, rows)
+
+    def _display_catalog(self, catalog, rows):
+        self.sources.setToolTip(self.sources.currentText())
+        self.catalog, self.rows = catalog, rows
+        self.actions, self.drafts, self.field_owners = {}, {}, {}
+        ui_language.bind(self.settings, "text", "All XDF settings…")
+        self.reference = None
         self._render_rows()
         self.settings.setEnabled(self.catalog is not None)
         self.add_reference.setEnabled(self.catalog is not None)
@@ -345,8 +601,7 @@ class ExternalPatchesPanel(QWidget):
             grid.setContentsMargins(0, 4, 0, 4)
             grid.setHorizontalSpacing(8)
             grid.setColumnStretch(0, 1)
-            checkbox = QCheckBox(entry["title"])
-            checkbox.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            checkbox = WrapCheckBox(entry["title"])
             checkbox.setStyleSheet("QCheckBox{font-weight:normal;color:#d4d4d4;}")
             checkbox.setToolTip("\n".join(filter(None, (entry["title"], ui_language.operator_message(entry["reason"]),
                 ui_language.operator_message(entry.get("compatibility_note") or ""), entry["description"]))))
@@ -449,9 +704,14 @@ class ExternalPatchesPanel(QWidget):
         if self._single_row_width is None:
             return
         stacked = width < self._single_row_width
-        if self._stacked_rows == stacked:
+        action_width = next(iter(self.configure_buttons.values())).width()
+        status_width = next(iter(self.statuses.values())).width()
+        columns = max(1, min(3, (width - 16) // (action_width + 8)))
+        separate_status = stacked and width < status_width + 3 * action_width + 32
+        layout_state = (stacked, separate_status, columns)
+        if self._stacked_rows == layout_state:
             return
-        self._stacked_rows = stacked
+        self._stacked_rows = layout_state
         header = self.header.layout()
         for column in (1, 2):
             header.itemAtPosition(0, column).widget().setVisible(not stacked)
@@ -460,7 +720,14 @@ class ExternalPatchesPanel(QWidget):
             grid.addWidget(box, 0, 0, 1, 5 if stacked else 1)
             controls = (self.statuses[key], self.configure_buttons[key], self.remove_buttons[key], self.detail_buttons[key])
             for column, control in enumerate(controls, 1):
-                grid.addWidget(control, int(stacked), column)
+                grid.removeWidget(control)
+            if separate_status:
+                grid.addWidget(controls[0], 1, 0, 1, 5, Qt.AlignLeft)
+                for index, control in enumerate(controls[1:]):
+                    grid.addWidget(control, 2 + index // columns, index % columns, Qt.AlignLeft)
+            else:
+                for column, control in enumerate(controls, 1):
+                    grid.addWidget(control, int(stacked), column)
 
     def _update_row(self, row):
         key = row["id"]
@@ -502,6 +769,7 @@ class ExternalPatchesPanel(QWidget):
                 if not catalog_matches(self.catalog, data):
                     raise ValueError("The reference must match this catalog's family, software and edition.")
                 self.reference = data
+                self.changed.emit()
                 self.window.patches_log.append(ui_language.tr("Reference BIN:") + " " + escape(Path(path).name))
             except (OSError, ValueError) as error:
                 QMessageBox.warning(self, ui_language.tr("Reference BIN unavailable"), ui_language.operator_message(error))
@@ -512,6 +780,8 @@ class ExternalPatchesPanel(QWidget):
         path, _ = chooser(self, ui_language.tr("Export rollback record" if export else "Import rollback record"),
                           "patch-rollback.json" if export else "", ui_language.file_filters("Rollback record (*.json)"))
         if path:
+            if not export and not self.window._confirm_discard_patches():
+                return
             try:
                 if export:
                     self._library().export_receipt(self.image, path)
@@ -539,6 +809,8 @@ class ExternalPatchesPanel(QWidget):
             previous = self._library().previous(self.image)
             if previous is None:
                 raise ValueError("The previous BIN for this build is unavailable.")
+            if not self.window._confirm_discard_patches():
+                return
             summary = "Undid last XDF build"
             self.window._patch_output(previous, image_identity(previous)["family"], "Rollback", summary,
                                       source="Patched: " + summary, notes=self.catalog.title if self.catalog else summary,
@@ -575,6 +847,7 @@ class ExternalPatchesPanel(QWidget):
 
     def configure(self, group_id=None):
         from ms42_ms43_xdf_patches import configuration
+        from ms42_ms43_xdf_fields import write_field
         try:
             if self._requested("install") or self._requested("remove"):
                 data, history = self._compose(preview=True, drafts={})
@@ -587,16 +860,26 @@ class ExternalPatchesPanel(QWidget):
             if not fields:
                 QMessageBox.information(self, ui_language.tr("Patch settings"), ui_language.tr("This catalog has no configuration fields."))
                 return
-            dialog = FieldDialog(fields, self.drafts, self)
+            def validate(drafts):
+                # Preserve exact cell identity at the encoder boundary. Composition
+                # remains authoritative for ownership, overlapping edits and output.
+                working = bytearray(data)
+                definitions = {field["id"]: field for field in self.catalog.fields}
+                for key, value in drafts.items():
+                    field_id, axis, row, column = key
+                    if field_id not in definitions:
+                        raise FieldValidationError("Unknown configuration field", key)
+                    try:
+                        write_field(definitions[field_id], working, value, axis=axis, row=row, column=column)
+                    except ValueError as error:
+                        raise FieldValidationError(str(error), key) from error
+                if drafts:
+                    self._compose(preview=True, drafts=drafts)
+
+            dialog = FieldDialog(fields, self.drafts, self, validate=validate)
             dialog.setWindowTitle(ui_language.tr("Configure") + " " + next(row["title"] for row in self.rows if row["id"] == group_id)
                                   if group_id is not None else ui_language.tr("All XDF settings"))
-            while dialog.exec_() == QDialog.Accepted:
-                try:
-                    if dialog.edits:
-                        self._compose(preview=True, drafts=dialog.edits)
-                except ValueError as error:
-                    QMessageBox.warning(self, ui_language.tr("Check patch settings"), ui_language.operator_message(error))
-                    continue
+            if dialog.exec_() == QDialog.Accepted:
                 self.drafts = dialog.edits
                 pending_fields = {key[0] for key in self.drafts}
                 for key, button in self.configure_buttons.items():
@@ -604,7 +887,10 @@ class ExternalPatchesPanel(QWidget):
                     ui_language.bind(button, "text", "Configure *" if pending else "Configure")
                 ui_language.bind(self.settings, "text", "All XDF settings *" if self.drafts else "All XDF settings…")
                 self.changed.emit()
-                break
+            dialog.deleteLater()
+            opener = self.configure_buttons.get(group_id) if group_id is not None else self.settings
+            if opener is not None and opener.isEnabled():
+                opener.setFocus(Qt.OtherFocusReason)
         except (ValueError, OSError) as error:
             QMessageBox.warning(self, ui_language.tr("Patch settings unavailable"), ui_language.operator_message(error))
 

@@ -25,10 +25,8 @@ EEPROM_SIZE = 0x200
 TAIL_START = 0x1DD
 TRANSMISSION_OFFSET = 0x1CA
 SOFTBSL_DOOR_PATCHES = {
-    "MS41.0": "door_magic_ms410",
-    "MS41.1": "door_magic_ms411",
-    "MS41.2": "door_magic",
-    "MS41.3": "door_magic",
+    variant: _sb.persistent_door_candidates(variant)[0]
+    for variant in ("MS41.0", "MS41.1", "MS41.2", "MS41.3")
 }
 EEPROM_AGENT_VERSION = 3
 CAP_FULL_READ = 0x01
@@ -2525,8 +2523,8 @@ def preflight(port: str, *, serial_factory=None) -> Preflight:
                 f"E740=0x{marker & 0xFF:02X}")
         _cal_variant, program_variant, _consistent = _sb._detect_ecu_variant(
             interface, accept_credit=False)
-        door_patch = SOFTBSL_DOOR_PATCHES.get(program_variant)
-        if door_patch is None:
+        door_candidates = _sb.persistent_door_candidates(program_variant)
+        if not door_candidates:
             raise EepromError(
                 "RAM EEPROM access requires a recognized MS41.0-MS41.3 "
                 f"program (detected {program_variant or 'unknown'})")
@@ -2537,10 +2535,11 @@ def preflight(port: str, *, serial_factory=None) -> Preflight:
             raise EepromError(
                 "installed Soft-BSL bank marker was not detected; stock ECUs "
                 "must use CH341A for EEPROM access")
-        if not _sb._live_patch_applied(interface, door_patch):
+        door = _sb.live_persistent_door(interface.read_memory_range, program_variant)
+        if door is None:
             raise EepromError(
                 f"the matching {program_variant} Soft-BSL door hook "
-                f"({door_patch}) is missing or changed")
+                f"({door_candidates[0]}) is missing or changed")
         cal_mode = interface.read_mem(0xF1A0, 1)
         return Preflight(
             str(port),
@@ -2548,7 +2547,7 @@ def preflight(port: str, *, serial_factory=None) -> Preflight:
             cal_mode[0] if len(cal_mode) == 1 else None,
             program_variant,
             bank,
-            door_patch,
+            door["id"],
         )
     finally:
         interface.close()

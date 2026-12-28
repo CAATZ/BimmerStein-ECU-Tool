@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 Release numbers use a `major.minor.patch` base and the compact `bN` beta suffix
 shared by BimmerStein applications.
 
+## [0.1.0b23]
+
+- **MS41 diagnostics.** Select **Stored** or **Shadow** to see each fault memory. Shadow includes faults below the logging threshold. The same code can appear in both. Clearing engine faults clears both memories and reads them back.
+- **MS41 adaptations.** The app refreshes readings after a reset and warns if fuel trims remain nonzero after a fuel or full reset. An unavailable reading no longer leaves an old value on screen.
+- **MS41.2 and MS41.3 Soft-BSL.** The persistent 0x2A entry (Door Magic V4) saves and verifies pending fuel-trim and fault clears before a normal Soft-BSL restart. Other adaptation groups still need a full shutdown. Bench and vehicle validation are pending.
+- **MS41 recovery.** Use **Flash → End recovery** only to abandon a live retry. This releases the adapter and keeps saved backups and logs. The write can still be incomplete.
+- **Dual-bank recovery.** On a switched 29F400, **Write TOP backup bank** now checks the selected bank, verifies the write and checks the return to BOTTOM. Start from the intact BOTTOM bank to write TOP, or from Golden TOP to recover BOTTOM. Move the switch only when prompted.
+- **MS42/MS43.** The app identifies known diagnostic reads with missing boot bytes. Use a raw RAM or hardware BSL read for boot replacement. You can still use a diagnostic read for program and calibration writes.
+- **Windows interface.** Patch settings retain pending edits more reliably. Diagnostics, Live Data and recovery controls adapt to narrower windows. If an MS41 checksum fails, the app warns you and preserves the original read.
+- **MS41 Ignition Cut V33 and Launch Control V30.** The four supported MS41 variants gain progressive spark cut, separate timing and fuel controls, and optional coolant limits. The editor preserves supported settings, checks imported curves and previews changes to fuel correction. Both patches remain HIGHLY EXPERIMENTAL.
+- **Live Data.** Supported limiter channels report cut requests and coolant protection. Historical patch revisions remain identifiable for migration and removal.
+
 ## [0.1.0b22]
 
 - **MS41.1 program writes.** Earlier versions could skip part of Ignition Cut V23 or Launch Control on firmware 1437806, even when the checksum passed. Beta 22 writes the extended program area. If you used an earlier version to flash either patch, review your BIN and repeat the full write with verification enabled.

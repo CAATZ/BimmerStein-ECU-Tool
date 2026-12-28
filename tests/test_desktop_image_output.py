@@ -6,14 +6,88 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import QEvent, QObject, QPoint, Qt
+from PyQt5.QtGui import QFont
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import (
-    QApplication, QDialog, QDialogButtonBox, QFileDialog, QInputDialog, QMessageBox,
-    QPushButton, QStyleOptionViewItem,
+    QApplication, QDialog, QFileDialog, QInputDialog, QLabel, QMessageBox,
+    QPushButton, QScrollArea, QStyleOptionViewItem,
 )
 
-from tests.test_ms42_ms43_desktop import window  # noqa: F401
+import gui_language as ui_language
+from gui_controls import AdaptiveDialogActions
+from tests.test_ms42_ms43_desktop import window as window
+
+
+def test_additional_copy_preserves_bins_and_existing_exports(window, tmp_path, monkeypatch):
+    import gui_image_output
+
+    entry = window._backup_mgr.add_data(bytes(0x6000), "saved.bin", source="ECU read")
+    target = tmp_path / "export.bin"
+    target.write_bytes(b"previous")
+    destinations = iter([entry.path, str(target)])
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_: (next(destinations), ""))
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.Yes)
+    errors = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: errors.append(args[2]))
+    window._offer_additional_read_copy(b"changed", entry, "Tune")
+    assert "outside" in errors[-1] and Path(entry.path).read_bytes() == bytes(0x6000)
+    writer = Mock()
+    writer.return_value.open.return_value = True
+    writer.return_value.write.return_value = 1
+    writer.return_value.errorString.return_value = "short write"
+    monkeypatch.setattr(gui_image_output, "QSaveFile", writer)
+    window._offer_additional_read_copy(b"changed", entry, "Tune")
+    assert "short write" in errors[-1] and target.read_bytes() == b"previous"
+    writer.return_value.commit.assert_not_called()
+
+
+def test_adaptive_actions_idle_layout_requests_settle(qapp, qtbot):
+    class LayoutCounter(QObject):
+        count = 0
+
+        def eventFilter(self, watched, event):
+            if event.type() == QEvent.LayoutRequest:
+                self.count += 1
+            return False
+
+    cancel = QPushButton("Cancel")
+    primary = QPushButton("Apply")
+    footer = AdaptiveDialogActions([cancel, primary])
+    qtbot.addWidget(footer)
+    counter = LayoutCounter(footer)
+    footer.installEventFilter(counter)
+    footer.setFont(QFont("Segoe UI", 9))
+    footer.resize(600, footer.height())
+    footer.show()
+
+    def settle():
+        for _ in range(20):
+            qapp.processEvents()
+        settled = counter.count
+        for _ in range(5):
+            qapp.processEvents()
+        assert counter.count == settled, "An idle action footer keeps scheduling layout work"
+
+    settle()
+    original = [button.geometry() for button in (cancel, primary)]
+    assert cancel.y() == primary.y() and cancel.x() < primary.x()
+    footer.setFont(QFont("Segoe UI", 14))
+    settle()
+    assert cancel.height() > original[0].height()
+    primary.setText("Review all configured parameter changes")
+    settle()
+    assert cancel.y() < primary.y() and cancel.width() == primary.width() == footer.width(), (
+        footer.width(), primary.sizeHint(), cancel.geometry(), primary.geometry(), counter.count)
+    footer.resize(1400, footer.height())
+    settle()
+    assert cancel.y() == primary.y() and cancel.x() < primary.x()
+    assert cancel.width() == primary.width() >= primary.sizeHint().width()
+    footer.setFont(QFont("Segoe UI", 9))
+    primary.setText("Apply")
+    footer.resize(600, footer.height())
+    settle()
+    assert [button.geometry() for button in (cancel, primary)] == original
 
 
 def test_bins_distinguishes_long_revision_names_and_searches_the_full_name(window):
@@ -100,9 +174,8 @@ def test_temporary_review_exports_without_closing_or_archiving(window, tmp_path,
 
     def interact(dialog):
         dialog.show()
-        buttons = dialog.findChild(QDialogButtonBox)
-        export = next(b for b in buttons.buttons() if b.text().startswith("Export BIN"))
-        flash = next(b for b in buttons.buttons() if b.text() == "Continue to flash")
+        export = dialog.findChild(QPushButton, "edited_image_review_export")
+        flash = dialog.findChild(QPushButton, "edited_image_review_proceed")
         image[:] = b"later draft"
         export.click()  # Cancel the file chooser first.
         assert dialog.isVisible() and not receipts and not writes
@@ -110,7 +183,7 @@ def test_temporary_review_exports_without_closing_or_archiving(window, tmp_path,
         assert dialog.isVisible() and receipts == ["record"] and not writes
         assert destination.read_bytes() == exact
         assert flash.isEnabled() == proceed
-        (flash if proceed else buttons.button(QDialogButtonBox.Cancel)).click()
+        (flash if proceed else dialog.findChild(QPushButton, "edited_image_review_cancel")).click()
         return dialog.result()
 
     monkeypatch.setattr(QDialog, "exec_", interact)
@@ -134,12 +207,12 @@ def test_live_confirmation_can_export_then_decline_write(window, tmp_path, monke
 
     def export_and_decline(box):
         box.show()
-        export = next(b for b in box.findChildren(QPushButton) if b.text() == "Export BIN…")
-        buttons = box.findChild(QDialogButtonBox)
-        assert export.isVisible() and buttons.button(QDialogButtonBox.No).isDefault()
+        export = box.findChild(QPushButton, "edited_write_export")
+        decline = box.findChild(QPushButton, "edited_write_decline")
+        assert export.isVisible() and decline.isDefault()
         export.click()
         assert box.isVisible() and box.result() == 0
-        buttons.button(QDialogButtonBox.No).click()
+        decline.click()
         return box.result()
 
     monkeypatch.setattr(QDialog, "exec_", export_and_decline)
@@ -148,3 +221,138 @@ def test_live_confirmation_can_export_then_decline_write(window, tmp_path, monke
     assert re.fullmatch(r"Live config_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}-\d{3}\.bin", suggestions[0])
     assert answer == QMessageBox.No
     assert destination.read_bytes() == b"exact live target" and not window._backup_mgr.entries
+
+
+@pytest.mark.parametrize("kind", ("review", "confirmation"))
+@pytest.mark.parametrize("language,points,size", (
+    ("en", 9, (540, 230)),
+    ("fr-FR", 14, (820, 420)),
+    ("fr-FR", 14, (352, 380)),
+))
+def test_output_dialog_actions_stay_reachable_and_preserve_safe_defaults(
+        window, monkeypatch, tmp_path, kind, language, points, size):
+    previous_language = ui_language.language()
+    ui_language.apply_language(language)
+    QApplication.instance().setFont(QFont("Segoe UI", points))
+    narrow = size[0] < 400
+    reason = "The Flash tab is unavailable for this write."
+    if narrow:
+        reason = "\n".join([reason] * 12)
+    writes = []
+
+    def inspect(dialog):
+        dialog.show()
+        QApplication.processEvents()
+        assert dialog.font().pointSize() == points
+        assert dialog.grab().save(str(tmp_path / f"{kind}-{language}-{points}-preferred.png"))
+        dialog.resize(*size)
+        QApplication.processEvents()
+        prefix = "edited_image_review" if kind == "review" else "edited_write"
+        names = ("cancel", "export", "proceed") if kind == "review" else ("decline", "export", "accept")
+        actions = [dialog.findChild(QPushButton, prefix + "_" + name) for name in names]
+        footer = dialog.findChild(AdaptiveDialogActions)
+        area = dialog.findChild(QScrollArea)
+        assert dialog.width() == size[0]
+        assert all(action.height() >= max(28, action.fontMetrics().height()) for action in actions)
+        assert len({action.width() for action in actions}) == 1
+        positions = [action.mapTo(dialog, QPoint()) for action in actions]
+        assert all(dialog.rect().contains(pos) and dialog.rect().contains(
+            pos + action.rect().bottomRight()) for pos, action in zip(positions, actions))
+        assert area.mapTo(dialog, area.rect().bottomLeft()).y() < footer.y()
+        if narrow:
+            assert len({pos.x() for pos in positions}) == 1
+            assert positions[0].y() < positions[1].y() < positions[2].y()
+            assert area.verticalScrollBar().maximum() > 0
+            area.verticalScrollBar().setValue(area.verticalScrollBar().maximum())
+            QApplication.processEvents()
+            if kind == "review":
+                hint = dialog.findChild(QLabel, "edited_image_review_hint")
+                assert hint.height() >= hint.heightForWidth(hint.width())
+                assert area.viewport().rect().contains(hint.mapTo(area.viewport(), hint.rect().bottomRight()))
+        else:
+            assert len({pos.y() for pos in positions}) == 1
+            assert positions[0].x() < positions[1].x() < positions[2].x()
+        assert not area.horizontalScrollBar().maximum()
+        assert actions[0].isDefault() and not actions[2].isDefault()
+        expected = ("Cancel", "Export BIN…", "Continue to flash") if kind == "review" else ("No", "Export BIN…", "Yes")
+        assert [action.text() for action in actions] == [ui_language.tr(text) for text in expected]
+        assert dialog.windowTitle() == ui_language.tr("Flash without saving" if kind == "review" else "Confirm Full ROM Write")
+        actions[0].setFocus()
+        QTest.keyClick(actions[0], Qt.Key_Tab)
+        assert actions[1].hasFocus()
+        QApplication.processEvents()
+        assert dialog.grab().save(str(tmp_path / f"{kind}-{language}-{points}-{size[0]}.png"))
+        # An unconstrained resize followed by the same width restores the footer arrangement.
+        dialog.resize(1000, size[1])
+        QApplication.processEvents()
+        dialog.resize(*size)
+        QApplication.processEvents()
+        assert [action.mapTo(dialog, QPoint()) for action in actions] == positions
+        actions[0].setFocus()
+        QTest.keyClick(actions[0], Qt.Key_Return)
+        assert dialog.result() == QDialog.Rejected
+        return dialog.result()
+
+    monkeypatch.setattr(QDialog, "exec_", inspect)
+    try:
+        if kind == "review":
+            window._review_edited_bin(b"offline review", "Ignition Cut configured revision.bin",
+                                     lambda *args: writes.append(args), flash_reason=lambda: reason)
+        else:
+            assert window._confirm_edited_write("Confirm Full ROM Write", reason,
+                                               b"offline review", "configured.bin") == QMessageBox.No
+        assert not writes and not window._backup_mgr.entries
+    finally:
+        ui_language.apply_language(previous_language)
+
+
+@pytest.mark.parametrize("language", ("es-MX", "fr-FR"))
+def test_review_translates_dynamic_feedback_without_changing_the_image(
+        window, monkeypatch, tmp_path, language):
+    previous_language = ui_language.language()
+    ui_language.apply_language(language)
+    image = bytearray(b"exact temporary image")
+    original = bytes(image)
+    state = {"reason": "Connect to the MS41 ECU to flash this image."}
+    exports, writes = [], []
+
+    def export(data, filename, **kwargs):
+        exports.append((bytes(data), filename))
+        return True
+
+    monkeypatch.setattr(window, "_export_edited_bin", export)
+
+    def inspect(dialog):
+        dialog.show()
+        hint = dialog.findChild(QLabel, "edited_image_review_hint")
+        description = dialog.findChild(QLabel, "edited_image_review_description")
+        export_button = dialog.findChild(QPushButton, "edited_image_review_export")
+        proceed = dialog.findChild(QPushButton, "edited_image_review_proceed")
+        assert hint.text() == ui_language.operator_message(state["reason"])
+        assert hint.text() != state["reason"]
+        assert ui_language.tr("· Temporary image") in description.text()
+        assert not proceed.isEnabled()
+        image[:] = b"later mutable source"
+        export_button.click()
+        assert hint.text() == ui_language.tr("BIN exported.") + " " + ui_language.operator_message(state["reason"])
+        assert dialog.isVisible() and not writes
+        state["reason"] = None
+        export_button.click()
+        assert hint.text() == ui_language.tr("BIN exported.") + " " + ui_language.tr("Continue when ready.")
+        assert proceed.isEnabled() and dialog.isVisible()
+        # Readiness is checked again at the actual confirmation, retaining the dialog if it changed.
+        state["reason"] = "The Flash tab is unavailable for this write."
+        proceed.click()
+        assert hint.text() == ui_language.operator_message(state["reason"])
+        assert dialog.isVisible() and not proceed.isEnabled() and not writes
+        dialog.findChild(QPushButton, "edited_image_review_cancel").click()
+        return dialog.result()
+
+    monkeypatch.setattr(QDialog, "exec_", inspect)
+    try:
+        window._review_edited_bin(image, "unchanged filename.bin", lambda *args: writes.append(args),
+                                 flash_reason=lambda: state["reason"])
+        assert exports == [(original, "unchanged filename.bin")] * 2
+        assert not writes and not window._backup_mgr.entries
+    finally:
+        ui_language.apply_language(previous_language)

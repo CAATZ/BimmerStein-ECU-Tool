@@ -7,16 +7,17 @@ import math
 import re
 
 from PyQt5.QtCore import Qt
-from PyQt5.QtGui import QBrush, QColor, QFont
+from PyQt5.QtGui import QBrush, QColor
 from PyQt5.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
-    QDialogButtonBox, QFileDialog, QGridLayout, QHBoxLayout, QHeaderView,
-    QLabel, QLineEdit, QMessageBox, QPushButton, QTableWidget,
+    QAbstractItemView, QCheckBox, QDialog,
+    QDialogButtonBox, QFileDialog, QHeaderView,
+    QLabel, QMessageBox, QPushButton, QScrollArea, QStyle, QTableWidget,
     QTableWidgetItem, QTabWidget, QTextBrowser, QVBoxLayout, QWidget,
 )
 
 from engines.softbsl import eeprom_ram
-from gui_controls import fit_window_to_screen
+from gui_controls import (AdaptiveDialogActions, AdaptivePageScrollArea, ConfigComboBox, ConfigLineEdit,
+                          ResponsiveRow, WrapCheckBox, fit_window_to_screen, monospace_font)
 
 
 def _display(field):
@@ -137,7 +138,7 @@ def _fill(table, rows, mono_columns=()):
             item = QTableWidgetItem(str(value))
             item.setToolTip(str(value))
             if column in mono_columns:
-                item.setFont(QFont('Courier New', 10))
+                item.setFont(monospace_font(table))
             table.setItem(row, column, item)
 
 
@@ -190,6 +191,36 @@ class EepromComparisonDialog(QDialog):
         layout.addWidget(buttons)
 
 
+class _EepromDataTabs(QTabWidget):
+    """Use the active page's usable data height before scrolling the whole form."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.currentChanged.connect(lambda _: self.updateGeometry())
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, width):
+        page = self.currentWidget()
+        if page is None:
+            return super().sizeHint().height()
+        frame = self.style().pixelMetric(QStyle.PM_DefaultFrameWidth, None, self)
+        margins = self.contentsMargins()
+        page_width = max(1, width - margins.left() - margins.right() - 2 * frame)
+        layout = page.layout()
+        height = (layout.minimumHeightForWidth(page_width)
+                  if layout is not None and layout.hasHeightForWidth()
+                  else page.minimumSizeHint().height())
+        tab_height = 0 if self.tabBar().isHidden() else self.tabBar().sizeHint().height()
+        return max(page.minimumHeight(), height) + tab_height + 2 * frame + margins.top() + margins.bottom()
+
+    def minimumSizeHint(self):
+        size = super().minimumSizeHint()
+        size.setHeight(self.heightForWidth(max(self.width(), size.width())))
+        return size
+
+
 class EepromEditorDialog(QDialog):
     """One reversible draft shared by decoded controls, raw bytes and record checks."""
 
@@ -208,14 +239,23 @@ class EepromEditorDialog(QDialog):
         self.setModal(True)
         ui_language.bind(self, "windowTitle", 'EEPROM Manager')
         self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
-        self.setFont(QFont('Segoe UI', 10))
-        area = QApplication.primaryScreen().availableGeometry()
-        self.resize(min(1120, area.width() - 60), min(800, area.height() - 60))
-        layout = QVBoxLayout(self)
-        top = QHBoxLayout()
+        fit_window_to_screen(self, 1120, 800)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 12, 12, 12)
+        root.setSpacing(12)
+        self.body_scroll = AdaptivePageScrollArea()
+        self.body_scroll.setFrameShape(QScrollArea.NoFrame)
+        body = QWidget()
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        self.body_scroll.setWidget(body)
+        root.addWidget(self.body_scroll, 1)
+        top = ResponsiveRow()
         self.layout_label = QLabel()
-        top.addWidget(self.layout_label)
-        top.addStretch()
+        self.layout_label.setWordWrap(True)
+        header = ResponsiveRow()
+        header.addWidget(self.layout_label, 1)
         self.undo_button = ui_language.caption(QPushButton('Undo'))
         self.undo_button.setShortcut('Ctrl+Z')
         self.undo_button.clicked.connect(self._undo_edit)
@@ -228,37 +268,45 @@ class EepromEditorDialog(QDialog):
         self.info_button.clicked.connect(self._image_information)
         for button in (self.undo_button, self.redo_button, self.compare_button, self.info_button):
             top.addWidget(button)
-        layout.addLayout(top)
+        header.addLayout(top)
+        layout.addLayout(header)
         self.source = QLabel()
         self.source.setWordWrap(True)
         self.summary = QLabel()
         self.summary.setWordWrap(True)
         self.summary.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        layout.addWidget(self.source)
-        layout.addWidget(self.summary)
+        image_status = QVBoxLayout()
+        image_status.setSpacing(4)
+        image_status.addWidget(self.source)
+        image_status.addWidget(self.summary)
+        layout.addLayout(image_status)
 
-        self.tabs = QTabWidget()
+        self.tabs = _EepromDataTabs()
         layout.addWidget(self.tabs, 1)
         decoded_page = QWidget()
         decoded_layout = QVBoxLayout(decoded_page)
-        filters = QGridLayout()
-        self.category = QComboBox()
+        decoded_layout.setContentsMargins(8, 8, 8, 8)
+        decoded_layout.setSpacing(8)
+        filters = ResponsiveRow()
+        self.category = ConfigComboBox()
         self.category.currentIndexChanged.connect(self._filter_fields)
-        self.search = QLineEdit()
+        self.search = ConfigLineEdit()
         ui_language.bind(self.search, "placeholderText", 'Search names, values, offsets or descriptions')
         self.search.textChanged.connect(self._filter_fields)
-        self.edited_only = ui_language.caption(QCheckBox('Edited only'))
-        self.invalid_only = ui_language.caption(QCheckBox('Invalid record only'))
-        self.advanced = ui_language.caption(QCheckBox('Allow advanced edits'))
+        self.edited_only = ui_language.caption(WrapCheckBox('Edited only'))
+        self.invalid_only = ui_language.caption(WrapCheckBox('Invalid record only'))
+        self.advanced = ui_language.caption(WrapCheckBox('Allow advanced edits'))
         self.advanced.toggled.connect(self._toggle_advanced)
         for check in (self.edited_only, self.invalid_only):
             check.toggled.connect(self._filter_fields)
-        filters.addWidget(self.category, 0, 0)
-        filters.addWidget(self.search, 0, 1, 1, 3)
-        filters.addWidget(self.edited_only, 1, 0)
-        filters.addWidget(self.invalid_only, 1, 1)
-        filters.addWidget(self.advanced, 1, 2, 1, 2)
+        filters.addWidget(self.category)
+        filters.addWidget(self.search, 1)
         decoded_layout.addLayout(filters)
+        options = ResponsiveRow()
+        for check in (self.edited_only, self.invalid_only, self.advanced):
+            options.addWidget(check)
+        options.addStretch()
+        decoded_layout.addLayout(options)
         self.decoded_table = _table(('Field', 'Stored value', 'Check', 'Offset', 'Access'))
         self.decoded_table.setColumnWidth(0, 340)
         self.decoded_table.setColumnWidth(1, 180)
@@ -270,6 +318,8 @@ class EepromEditorDialog(QDialog):
 
         knock_page = QWidget()
         knock_layout = QVBoxLayout(knock_page)
+        knock_layout.setContentsMargins(8, 8, 8, 8)
+        knock_layout.setSpacing(8)
         self.axes_note = ui_language.caption(QLabel('Rows 1–16 / columns 1–4. Attach the matching BIN to display exact definition-backed axes.'))
         self.axes_note.setWordWrap(True)
         knock_layout.addWidget(self.axes_note)
@@ -279,7 +329,7 @@ class EepromEditorDialog(QDialog):
         self.knock_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.knock_table.itemSelectionChanged.connect(self._select_knock)
         knock_layout.addWidget(self.knock_table)
-        axis_buttons = QHBoxLayout()
+        axis_buttons = ResponsiveRow()
         attach = ui_language.caption(QPushButton('Attach matching BIN…'))
         attach.clicked.connect(self._attach_rom)
         clear = ui_language.caption(QPushButton('Use row / column indices'))
@@ -292,6 +342,8 @@ class EepromEditorDialog(QDialog):
 
         raw_page = QWidget()
         raw_layout = QVBoxLayout(raw_page)
+        raw_layout.setContentsMargins(8, 8, 8, 8)
+        raw_layout.setSpacing(8)
         self.expert = ui_language.caption(QCheckBox('Enable raw byte editing'))
         self.expert.toggled.connect(self._set_editable)
         raw_layout.addWidget(self.expert)
@@ -308,6 +360,8 @@ class EepromEditorDialog(QDialog):
 
         records_page = QWidget()
         records_layout = QVBoxLayout(records_page)
+        records_layout.setContentsMargins(8, 8, 8, 8)
+        records_layout.setSpacing(8)
         self.fields = _table(('Offset', 'Length', 'Check', 'Category', 'Meaning', 'Raw bytes'))
         self.fields.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.fields.setColumnWidth(0, 80)
@@ -316,7 +370,7 @@ class EepromEditorDialog(QDialog):
         self.fields.setColumnWidth(3, 130)
         self.fields.setColumnWidth(4, 330)
         records_layout.addWidget(self.fields)
-        record_buttons = QHBoxLayout()
+        record_buttons = ResponsiveRow()
         self.update_checks_button = ui_language.caption(QPushButton('Update Checks for Edited Records'))
         ui_language.bind(self.update_checks_button, "toolTip", 'Update checks only for changed payloads. Unrelated invalid records stay untouched.')
         self.update_checks_button.clicked.connect(self._update_changed_checks)
@@ -332,30 +386,35 @@ class EepromEditorDialog(QDialog):
 
         self.field_details = QTextBrowser()
         self.field_details.setOpenExternalLinks(False)
-        self.field_details.setMinimumHeight(65)
-        self.field_details.setMaximumHeight(105)
-        layout.addWidget(self.field_details)
+        self.field_details.setMinimumHeight(3 * self.fontMetrics().lineSpacing() + 12)
+        self.field_details.setMaximumHeight(5 * self.fontMetrics().lineSpacing() + 12)
+        self.field_details.document().contentsChanged.connect(self._update_detail_visibility)
+        self.field_details.hide()
+        field_section = QVBoxLayout()
+        field_section.setSpacing(4)
+        field_section.addWidget(self.field_details)
         self.edit_controls = QWidget()
-        edit_row = QHBoxLayout(self.edit_controls)
+        edit_row = ResponsiveRow(self.edit_controls)
         edit_row.setContentsMargins(0, 0, 0, 0)
         self.value_label = ui_language.caption(QLabel('Select a decoded field'))
         self.value_label.setMinimumWidth(160)
-        self.value_editor = QLineEdit()
-        self.value_editor.setFont(QFont('Courier New', 10))
+        self.value_editor = ConfigLineEdit()
+        self.value_editor.setFont(monospace_font(self))
         self.value_editor.returnPressed.connect(self._apply_field)
-        self.choice_editor = QComboBox()
+        self.choice_editor = ConfigComboBox()
         self.edit_button = ui_language.caption(QPushButton('Apply field edit'))
         self.edit_button.clicked.connect(self._apply_field)
         edit_row.addWidget(self.value_label)
         edit_row.addWidget(self.value_editor, 1)
         edit_row.addWidget(self.choice_editor, 1)
         edit_row.addWidget(self.edit_button)
-        layout.addWidget(self.edit_controls)
+        field_section.addWidget(self.edit_controls)
+        layout.addLayout(field_section)
         self.tabs.currentChanged.connect(self._tab_changed)
 
-        shortcut = QHBoxLayout()
+        shortcut = ResponsiveRow()
         shortcut.addWidget(ui_language.caption(QLabel('Transmission:')))
-        self.transmission = QComboBox()
+        self.transmission = ConfigComboBox()
         self.transmission.addItem('Automatic transmission', 'at')
         self.transmission.addItem('Manual transmission', 'mt')
         shortcut.addWidget(self.transmission)
@@ -367,10 +426,13 @@ class EepromEditorDialog(QDialog):
         self.review_button.clicked.connect(self._review_changes)
         close = ui_language.caption(QPushButton('Close'))
         close.clicked.connect(self.reject)
-        shortcut.addWidget(self.review_button)
-        shortcut.addWidget(close)
         layout.addLayout(shortcut)
+        self.actions = AdaptiveDialogActions((self.review_button, close))
+        root.addWidget(self.actions)
         self._update_history()
+
+    def _update_detail_visibility(self):
+        self.field_details.setVisible(bool(self.field_details.toPlainText().strip()))
 
     def set_image(self, image, source, variant):
         image = eeprom_ram.validate_image(image)
@@ -672,7 +734,7 @@ class EepromEditorDialog(QDialog):
         for index in range(64):
             field = fields[f'knock_cell_{index}']
             item = QTableWidgetItem(_display(field))
-            item.setFont(QFont('Courier New', 10))
+            item.setFont(monospace_font(self))
             item.setToolTip(field['description'])
             self.knock_table.setItem(index // 4, index % 4, item)
         context = self._rom_context

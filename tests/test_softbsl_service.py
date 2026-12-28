@@ -326,6 +326,8 @@ def _install_fakes(
         def __init__(self): self.is_open = False
         def open(self): self.is_open = True
         def read_mem(self, address, length):
+            if address == ecu_info.BANK_MARKER_ADDR and length == ecu_info.BANK_MARKER_LEN:
+                return sb.crc_read(address, length)
             assert address == ecu_info.DRV_SIG_ADDR
             assert length == ecu_info.DRV_SIG_LEN
             return driver_signature
@@ -495,15 +497,27 @@ def test_read_identity_data_falls_back_to_next_baud(monkeypatch):
     assert len(attempts) == 2
 
 
+def _read_bank_switch(sb, prompts, *, stuck=False):
+    # The fake read_range returns 0x11 throughout, including the marker on UPPER.
+    visible = b"\xA5\x5A\x42\xBD"
+    sb.crc_read = lambda addr, length: visible
+    sb.switched = lambda: chr(visible[2])
+
+    def prompt(message):
+        nonlocal visible
+        prompts.append(message)
+        if not stuck:
+            visible = b"\x11" * 4 if "UPPER" in message else b"\xA5\x5A\x42\xBD"
+    return prompt
+
+
 def test_crossbank_base_read_confirms_a17_then_returns_to_lower(monkeypatch):
     sb = _RecordingSB()
-    guards = iter((b"\xA5\x5A\x42\xBD", b"\xA5\x5A\x54\xAB"))
-    sb.crc_read = lambda addr, length: next(guards)
     _install_fakes(monkeypatch, sb)
     prompts = []
 
     image = softbsl_service.read_cross_bank_image(
-        "COM1", lambda message: prompts.append(message), lambda *args: None,
+        "COM1", _read_bank_switch(sb, prompts), lambda *args: None,
         baud="low", progress_cb=None)
 
     assert len(image) == 0x40000
@@ -515,13 +529,12 @@ def test_crossbank_base_read_confirms_a17_then_returns_to_lower(monkeypatch):
 
 def test_crossbank_base_read_same_guard_is_rejected_and_prompts_lower(monkeypatch):
     sb = _RecordingSB()
-    sb.crc_read = lambda addr, length: b"\xA5\x5A\x42\xBD"
     _install_fakes(monkeypatch, sb)
     prompts = []
 
     try:
         softbsl_service.read_cross_bank_image(
-            "COM1", lambda message: prompts.append(message), lambda *args: None,
+            "COM1", _read_bank_switch(sb, prompts, stuck=True), lambda *args: None,
             baud="low", progress_cb=None)
         assert False, "unchanged A17 guard must reject the TOP base"
     except softbsl_service.CrossBankSafetyError as error:
@@ -650,8 +663,6 @@ def test_unconfirmed_read_recovery_preserves_data_or_error_and_stops_fallback(
     prompts = []
     sb = _RecordingSB()
     sb.finalize_marker0 = lambda already_sent=False: False
-    guards = iter((b"\xA5\x5A\x42\xBD", b"\xA5\x5A\x54\xAB"))
-    sb.crc_read = lambda *_args: next(guards)
     read_error = softbsl_service.SoftBSLError("read CRC retries exhausted")
     if read_fails:
         def fail_read(*_args, **_kwargs):
@@ -662,7 +673,7 @@ def test_unconfirmed_read_recovery_preserves_data_or_error_and_stops_fallback(
     with pytest.raises(softbsl_service.SoftBSLRecoveryStateError) as caught:
         if operation == "read_cross_bank_image":
             softbsl_service.read_cross_bank_image(
-                "COM1", prompts.append, lambda *_args: None, baud="high")
+                "COM1", _read_bank_switch(sb, prompts), lambda *_args: None, baud="high")
         elif operation.startswith("read_identity"):
             getattr(softbsl_service, operation)(
                 "COM1", "high", None, lambda *_args: None, chip_family="amd")

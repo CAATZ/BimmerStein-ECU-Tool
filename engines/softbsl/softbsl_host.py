@@ -349,7 +349,9 @@ def flash_dry_run(image, *, scope="full", write_bootloader=False, chip=None, log
     requested_scope = scope
     scope = _effective_flash_scope(scope, image)
     if scope != requested_scope:
-        log("  program checksum is enabled: extending program-only write to param2/SA2")
+        log("  extending program-only write to param2/SA2 for the stored program checksum")
+    if scope == "program_checked":
+        log("  BEFORE ERASE: compare retained CPU 0x4000–0x7FFF with the image (not written)")
     if scope in ("sa1", "softbsl", "softbsl_ms412"):
         write_bootloader = True
     target = image_marker(image)
@@ -394,8 +396,7 @@ def crossbank_dry_run(image, log=_emit):
     log(f"  image bank marker: {m!r}  (must be 'T' for the top golden image)")
     log("  precondition: agent ENTERED FROM BOTTOM so it remains the intact recovery bank.")
     log("  1) [OPERATOR] flip A17 -> UPPER (agent resident in RAM = safe)")
-    log("     -> the tool then VERIFIES the flash marker @0x1FFC actually CHANGED before erasing anything:")
-    log("        a forgotten flip is caught here (view unchanged) = ABORT, ZERO damage (nothing erased).")
+    log("     -> confirm a stable change from BOTTOM before erase. Keep the switch on UPPER until prompted.")
     log("  2) arm bootloader ('W'), then erase+program the top, SA7 (fused boot) LAST:")
     tot = 0
     for addr, name, prot in order:
@@ -411,9 +412,8 @@ def crossbank_dry_run(image, log=_emit):
         log(f"     {name:16s} erase @DS2 0x{addr:05X}  +  program file 0x{lo:05X}-0x{hi:05X}  ({n} non-FF chunks){tag}")
     log(f"     total {tot} non-FF chunks (all-FF incl. the SA7 bus-hole 0x8000-0xBFFF are skipped)")
     log("  3) read-back verify (agent 'K' at the UPPER view)")
-    log("  4) [OPERATOR] flip A17 -> LOWER  ->  reset")
-    log("  SAFETY: booted from the intact BOTTOM throughout -> a failed top flash is recoverable (flip A17")
-    log("          back to LOWER, boot the bottom, retry). LIVE run is BRICK-CLASS -- bench-prove first.")
+    log("  4) [OPERATOR] flip A17 -> LOWER for restart only when prompted.")
+    log("  A17 is a physical switch. Do not move it during a command.")
     return
 
 
@@ -434,6 +434,46 @@ def _door_patch_ids(version):
         return _DOOR_PATCH_IDS[version]
     except KeyError:
         raise SoftBSLError(f"no Soft-BSL command-door patches for {version!r}") from None
+
+
+def persistent_door_candidates(version):
+    """Return supported service-door IDs for this firmware, preferred revision first."""
+    pair = _DOOR_PATCH_IDS.get(version)
+    if pair is None:
+        return ()
+    current = pair[1]
+    return (current, "door_magic_v3", "door_magic_v2") if current == "door_magic" else (current,)
+
+
+def live_persistent_door(reader, program_variant):
+    """Match a complete installed door. Share identical reads only within this probe."""
+    from engines.patcher.patch_ms41 import load_patches
+
+    patches = load_patches()
+    reads = {}
+    for patch_id in persistent_door_candidates(program_variant):
+        patch = patches[patch_id]
+        for edit in (*patch["edits"], *patch.get("match_anchors", ())):
+            expected = bytes.fromhex(edit["data"])
+            address, length = int(edit["off"]) ^ DESCR, len(expected)
+            key = (address, length)
+            if key not in reads:
+                actual = bytes(reader(address, length))
+                if len(actual) != length:
+                    raise ValueError(
+                        f"short {patch_id} read at 0x{address:05X}: "
+                        f"expected {length}, received {len(actual)}")
+                reads[key] = actual
+            if reads[key] != expected:
+                break
+        else:
+            return patch
+    return None
+
+
+def live_persistent_door_version(reader, program_variant):
+    patch = live_persistent_door(reader, program_variant)
+    return patch["version"] if patch else None
 
 
 class InstallCancelled(SoftBSLError):
@@ -1028,13 +1068,22 @@ class SoftBSL:
         finally:
             ser.timeout = previous_timeout
 
-    def _program_chunk_with_retries(self, address, data):
+    def _check_bottom_marker(self, expected):
+        """Follow the lower marker through SA1 erase and programming, including blank banks."""
+        if self.crc_read(ecu_info.BANK_MARKER_ADDR, ecu_info.BANK_MARKER_LEN) != expected:
+            raise SoftBSLError("BOTTOM bank marker changed unexpectedly. Check the LOWER switch position.")
+
+    def _program_chunk_with_retries(self, address, data, *, bottom_marker=None):
         """Keep nine identical-packet attempts; inspect only unresolved failures."""
+        if bottom_marker is not None:
+            self._check_bottom_marker(bottom_marker)
         status = self.program_chunk(address, data)
         for attempt in range(PROG_RETRIES):
             if status not in (0, 2, 4):
                 break
             self.log(f"  retry {attempt + 1}/{PROG_RETRIES} chunk @CPU 0x{address:05X} (status {status})")
+            if bottom_marker is not None:
+                self._check_bottom_marker(bottom_marker)
             status = self.program_chunk(address, data)
         if status == 1:
             return
@@ -1257,8 +1306,8 @@ class SoftBSL:
     def finalize_marker0(self, already_sent=False):
         """Commit marker 0 with this RAM agent and confirm the reboot over stock DS2.
 
-        ``already_sent`` is used after ``flash_image(do_verify=True)``, whose successful
-        verify already calls :meth:`reset`. The stock VERIFY fallback needs no Soft-BSL
+        ``already_sent`` is used when the writer already called :meth:`reset`
+        after verification. The stock VERIFY fallback needs no Soft-BSL
         hook and therefore also works after a complete return-to-stock boot/program write.
         """
         if not already_sent:
@@ -1369,14 +1418,19 @@ class SoftBSL:
 
     def calguard_direct_entry_ready(self):
         """Recognize current boot recovery and the prior V5 mismatch listener."""
+        return self.probe_ms41_entry() == "direct"
+
+    def probe_ms41_entry(self):
+        """Distinguish confirmed normal entry from a negative or inconclusive probe."""
         try:
-            if self.ds2.read_mem(0xE740, 1) == b"\x01":
+            marker = self.ds2.read_mem(0xE740, 1)
+            if marker == b"\x01":
                 if (self.ds2.read_mem(0xE743, 1) == b"\x02"
                         and _live_patch_applied(self.ds2, "cal_guard")
                         and _live_patch_applied(self.ds2, "softbsl_loader")):
                     self.log("Boot-resident CalGuard recovery detected; entering Soft-BSL directly.")
-                    return True
-                return False
+                    return "direct"
+                return None
             cal_v, prog_v, broad_consistent = _detect_ecu_variant(
                 self.ds2, accept_credit=False)
             cal_id, program_id, _family, exact_consistent = (
@@ -1385,19 +1439,19 @@ class SoftBSL:
             # Matching firmware uses normal 0x2A entry; only a mismatch needs
             # the complete CalGuard byte proof for the legacy recovery route.
             if broad_consistent and exact_consistent:
-                return False
+                return "normal" if marker in (b"\x00", b"\x03") else None
             if not (_live_patch_applied(self.ds2, "cal_guard")
                     or _live_patch_applied(self.ds2, "cal_guard_v5")):
-                return False
+                return None
         except Exception as error:
             self.log(f"CalGuard direct-entry preflight unavailable ({error}); using normal entry.")
-            return False
+            return None
         self.log(
             "CalGuard mismatch listener detected "
             f"(cal={cal_v or 'unknown'}/{cal_id or 'unknown'}, "
             f"program={prog_v or 'unknown'}/{program_id or 'unknown'}, E740!=1); "
             "entering Soft-BSL directly without 0x2A.")
-        return True
+        return "direct"
 
     def enter_retry(self, agent, trigger="5a", tries=14, gap=0.12, ack_timeout=2.0):
         """enter(), but hammer the trigger to CATCH the brief post-reboot clean-locked window (a single
@@ -1436,7 +1490,8 @@ class SoftBSL:
 
     def flash_image(self, image, *, scope="full", write_bootloader=False,
                     baud="high", do_verify=True, prompt=input, assume_half=None,
-                    progress_cb=None, chip=None, baud_is_set=False, _sector_replay=False):
+                    progress_cb=None, chip=None, baud_is_set=False, _sector_replay=False,
+                    bottom_marker=None, on_first_erase=None):
         """Flash a checksum-CORRECTED image to the half it is marked for.
 
         The host does NOT compute image checksums - run checksum.py / build_softbsl_image.py
@@ -1444,12 +1499,19 @@ class SoftBSL:
         assume_half ('B'/'T') skips the marker-based cockpit-switch identify — used by the
         bootstrap install, where the just-installed ECU's param1 has no marker yet (the agent
         reports a blank/FF marker as bottom for half detection).
+        With bottom_marker the service owns reset and post-restart bank confirmation.
+        on_first_erase records the command attempt after all pre-erase checks.
         """
         requested_scope = scope
         scope = _effective_flash_scope(scope, image)
         if scope != requested_scope:
-            self.log("program checksum is enabled: extending program-only write to param2/SA2")
+            self.log("extending program-only write to param2/SA2 for the stored program checksum")
         target = image_marker(image)
+        if bottom_marker is not None and (
+                target != "B" or assume_half != "B" or chip != "29f400" or scope != "full"
+                or not do_verify or len(bottom_marker) != ecu_info.BANK_MARKER_LEN
+                or ecu_info.decode_bank_marker(bottom_marker) == "T"):
+            raise SoftBSLError("Invalid BOTTOM recovery bank or write scope.")
         if target is None:
             # A stock/plain image (e.g. flashing a soft-BSL ECU back to stock) carries no bank marker.
             # That is NOT a showstopper: assume BOTTOM because no bank-selection evidence exists.
@@ -1467,6 +1529,14 @@ class SoftBSL:
 
         if baud != "low" and not baud_is_set:
             self.set_baud(baud)
+        if scope == "program_checked":
+            # A restricted write replaces the hooks and CRC but preserves this block.
+            # Its patch routines (including MS41.1 V33) must already match in place.
+            self.log("Checking retained program block at CPU 0x4000–0x7FFF before erase.")
+            if self.read_range(0, 0x4000) != image[:0x4000]:
+                raise SoftBSLError(
+                    "Program-only write would omit changes at CPU 0x4000–0x7FFF. "
+                    "Review a full write instead. Nothing was erased.")
         if write_bootloader or scope in ("sa1", "softbsl", "softbsl_ms412"):
             write_bootloader = True                      # SA1/param1 scope needs the 'W' arm
             self.log("ARMING bootloader writes (SA1/param1) - opt-in")
@@ -1485,12 +1555,19 @@ class SoftBSL:
             if protected and not write_bootloader:
                 continue
             if not erase_started:
-                # Production uses this exact boundary to disable automatic reset/baud fallback.
-                # It fires immediately before the first destructive erase opcode.
+                if bottom_marker is not None:
+                    # A switch rejected before the first erase must not spend the operator's retry.
+                    self._check_bottom_marker(bottom_marker)
+                # Let the UI journal the write before sending a destructive command.
                 if progress_cb:
                     progress_cb(0, prog_hi - prog_lo, "erase")
-                erase_started = True
             self.log(f"erase {name} @ DS2 0x{addr:05X} ...")
+            if bottom_marker is not None:
+                self._check_bottom_marker(bottom_marker)
+            if not erase_started:
+                if on_first_erase is not None:
+                    on_first_erase()
+                erase_started = True
             st = self.erase(addr)
             etries = 0
             # Retry ONLY the transient 2 (fail) / 4 (addr-cksum) statuses -- NEVER 0 (host 30 s timeout):
@@ -1499,10 +1576,14 @@ class SoftBSL:
             while st in (2, 4) and etries < PROG_RETRIES:
                 etries += 1
                 self.log(f"  erase retry {etries}/{PROG_RETRIES} {name} (status {st})")
+                if bottom_marker is not None:
+                    self._check_bottom_marker(bottom_marker)
                 st = self.erase(addr)
             if st != 1:
                 raise SoftBSLError(f"erase {name} failed (status {st}"
                                    f"{' = policy-deny' if st == DENY else ''})")
+            if bottom_marker is not None and addr == 0:
+                bottom_marker = b"\xff" * ecu_info.BANK_MARKER_LEN
         self.log(f"erase done ({time.time() - t_erase:.1f}s).")
 
         # --- program in 1024B CRC16 chunks (skip all-FF + param1) ---
@@ -1530,11 +1611,15 @@ class SoftBSL:
             if not blk or blk == b"\xFF" * len(blk):
                 continue                                      # FF-skip (sector already erased to FF)
             try:
-                self._program_chunk_with_retries(cpu, blk)
+                self._program_chunk_with_retries(cpu, blk, bottom_marker=bottom_marker)
             except ProgramReadbackMismatch:
+                if bottom_marker is not None:
+                    raise  # A mismatch may mean that A17 moved. Never auto-erase a switched bank.
                 repaired_ranges.append(self._replay_image_sector(
                     cpu, image, scope=scope, half=half, chip=chip, sectors=sectors,
                     write_bootloader=write_bootloader, replayed=replayed))
+            if bottom_marker is not None and f <= MARKER_OFF < f + len(blk):
+                bottom_marker = image[MARKER_OFF:MARKER_OFF + ecu_info.BANK_MARKER_LEN]
             nprog += 1
             prog_bytes += len(blk)
             if not bar and (f & 0x3FFF) == 0:
@@ -1559,7 +1644,7 @@ class SoftBSL:
                     progress_cb(f - prog_lo, prog_hi - prog_lo, "verify")
                 if not _scope_prog_ok(scope, f ^ DESCR):
                     continue
-                if not write_bootloader and (
+                if bottom_marker is None and not write_bootloader and (
                         (half == "upper" and f < 0x10000)
                         or (half != "upper" and PARAM1_FILE[0] <= f < PARAM1_FILE[1])):
                     continue
@@ -1573,6 +1658,8 @@ class SoftBSL:
                 if back != blk:
                     if vbar:
                         _tty_newline()
+                    if bottom_marker is not None:
+                        raise SoftBSLError(f"BOTTOM verification failed at CPU 0x{cpu:05X}. Check the LOWER switch position.")
                     repaired_ranges.append(self._replay_image_sector(
                         cpu, image, scope=scope, half=half, chip=chip, sectors=sectors,
                         write_bootloader=write_bootloader, replayed=replayed))
@@ -1582,6 +1669,9 @@ class SoftBSL:
             if progress_cb:
                 progress_cb(prog_hi - prog_lo, prog_hi - prog_lo, "verify")
             self.log(f"verify OK ({time.time() - t_verify:.1f}s).")
+            if bottom_marker is not None:
+                self._check_bottom_marker(image[MARKER_OFF:MARKER_OFF + ecu_info.BANK_MARKER_LEN])
+                return
             self.reset()
         else:
             # The enclosing application/CLI recovery finalizes marker 0 and resets after this
@@ -1609,13 +1699,8 @@ class SoftBSL:
             raise SoftBSLError(f"cross-bank needs a TOP golden image (marker 'T' @0x5FFC); got {m!r}. "
                                "Compose + mark the golden-top image first.")
         crossbank_dry_run(image, self.log)                        # show the plan first
-        sectors, _lo, _hi = _flash_scope("full", half="upper")    # ERASE_UPPER
-        order = [s for s in sectors if not s[2]] + [s for s in sectors if s[2]]   # SA7 LAST
-        SEC = 0x10000                                             # every top sector is a uniform 64K
         if baud != "low" and not getattr(self, "staged_entry", False):
             self.set_baud(baud)
-        self.log("ARMING bootloader writes (the fused SA7 boot sector needs the 'W' arm)")
-        self.arm_bootloader()
         # SAFETY GATE: A17 is a HARDWARE switch we can't read. If the operator forgets to flip it, these
         # "top" writes would hit the BOTTOM (erase SA1 bootloader + SA4/SA5/SA6 = corrupt the working bank).
         # A 'K' read of a HALF-SPECIFIC byte (reads never re-latch the policy) reflects the CURRENT view --
@@ -1640,19 +1725,63 @@ class SoftBSL:
                      "guard BYPASSED; trusting the OPERATOR's metered A17=HIGH (UPPER) confirmation.")
         else:
             self.log(f"  A17 flip CONFIRMED: guard @0x{guard_addr:05X} {pre.hex()} (bottom) -> {post.hex()} (top).")
+        # Only the standalone CLI supports metered bootstrap and custom guard addresses.
+        # The apps enter write_top_bank directly with a confirmed raw marker every time.
+        guarded = (guard_addr == ecu_info.BANK_MARKER_ADDR and not skip_marker_guard
+                   and ecu_info.decode_bank_marker(pre) == "B")
+        self.write_top_bank(image, top_marker=post if guarded else None,
+                            do_verify=do_verify, progress_cb=progress_cb)
+        prompt("Return the bank switch to LOWER\n\n"
+               "Select the BOTTOM working bank. Keep ignition ON.\n"
+               "Continue when the switch is in position so the ECU can restart.")
+        if progress_cb:
+            progress_cb(0, 0, "reset")
+        if guarded and self.crc_read(guard_addr, 4) != pre:
+            raise SoftBSLError("BOTTOM could not be confirmed. Select LOWER before restarting.")
+        self.reset()
+        self.log("cross-bank top write complete; restart requested.")
+
+    def write_top_bank(self, image, *, top_marker, do_verify=True, progress_cb=None,
+                       on_first_erase=None):
+        """Write the selected upper bank, SA7 last. The caller owns restart.
+
+        Follow the marker through SA7 erase and programming, including a blank TOP.
+        """
+        if len(image) != IMAGE_SIZE or image_marker(image) != "T":
+            raise SoftBSLError("A full TOP image is required.")
+        if top_marker is not None and (len(top_marker) != ecu_info.BANK_MARKER_LEN
+                                       or ecu_info.decode_bank_marker(top_marker) == "B"):
+            raise SoftBSLError("Invalid TOP bank marker. Check the UPPER switch position.")
+
+        def check_top():
+            if top_marker is not None and self.crc_read(
+                    ecu_info.BANK_MARKER_ADDR, ecu_info.BANK_MARKER_LEN) != top_marker:
+                raise SoftBSLError("TOP bank marker changed unexpectedly. Check the UPPER switch position.")
+
+        order = ERASE_UPPER  # SA8, SA9, SA10, then the fused SA7
+        SEC = 0x10000
+        check_top()
+        self.log("ARMING bootloader writes (the fused SA7 boot sector needs the 'W' arm)")
+        self.arm_bootloader()
         for sector_index, (addr, name, prot) in enumerate(order):
             lo, hi = addr, addr + SEC
+            check_top()
             if progress_cb:
                 progress_cb(sector_index * SEC, IMAGE_SIZE, "erase")
             self.log(f"erase {name} @ DS2 0x{addr:05X} ...")
+            check_top()
+            if sector_index == 0 and on_first_erase is not None:
+                on_first_erase()
             st = self.erase(addr); etries = 0
             while st in (2, 4) and etries < PROG_RETRIES:
                 etries += 1
                 self.log(f"  erase retry {etries}/{PROG_RETRIES} {name} (status {st})")
+                check_top()
                 st = self.erase(addr)
             if st != 1:
-                raise SoftBSLError(f"erase {name} failed (status {st}). A17 is UPPER -- flip back to LOWER "
-                                   "+ boot the bottom to recover.")
+                raise SoftBSLError(f"erase {name} failed (status {st})")
+            if top_marker is not None and addr == 0:
+                top_marker = b"\xff" * ecu_info.BANK_MARKER_LEN
             bar = _progress_bar("prog " + name.split()[0])
             for f in range(lo, hi, CHUNK_SIZE):
                 if bar:
@@ -1667,18 +1796,21 @@ class SoftBSL:
                 blk = image[f:f + CHUNK_SIZE]
                 if not blk or blk == b"\xFF" * len(blk):
                     continue                                      # erased flash already reads FF
+                check_top()
                 st = self.program_chunk(cpu, blk); tries = 0
                 while st in (0, 2, 4) and tries < PROG_RETRIES:
                     tries += 1
                     if bar:
                         _tty_newline()
                     self.log(f"  retry {tries}/{PROG_RETRIES} chunk @file 0x{f:05X} (status {st})")
+                    check_top()
                     st = self.program_chunk(cpu, blk)
                 if st != 1:
                     if bar:
                         _tty_newline()
-                    raise SoftBSLError(f"chunk @file 0x{f:05X} ({name}) failed (status {st}). A17 UPPER -- "
-                                       "flip to LOWER + boot the bottom to recover.")
+                    raise SoftBSLError(f"chunk @file 0x{f:05X} ({name}) failed (status {st})")
+                if top_marker is not None and f <= MARKER_OFF < f + len(blk):
+                    top_marker = image[MARKER_OFF:MARKER_OFF + ecu_info.BANK_MARKER_LEN]
             if bar:
                 bar(SEC, SEC); _tty_newline()
             self.log(f"  {name} programmed.")
@@ -1703,6 +1835,7 @@ class SoftBSL:
                     blk = image[f:f + CHUNK_SIZE]
                     if not blk:
                         continue
+                    check_top()
                     back = self.crc_read(cpu, len(blk))
                     if back != blk:
                         bad += 1
@@ -1712,18 +1845,11 @@ class SoftBSL:
                 if bad >= 5:
                     break
             if bad:
-                raise SoftBSLError(f"top verify failed ({bad}+ mismatched blocks). A17 UPPER -- flip to "
-                                   "LOWER + boot the bottom; the golden top is bad, re-run.")
+                raise SoftBSLError(f"TOP verification failed ({bad}+ mismatched blocks)")
             if progress_cb:
                 progress_cb(IMAGE_SIZE, IMAGE_SIZE, "verify")
             self.log("verify OK -- golden top written.")
-        prompt("Return the bank switch to LOWER\n\n"
-               "Select the BOTTOM working bank. Keep ignition ON.\n"
-               "Continue when the switch is in position so the ECU can restart.")
-        if progress_cb:
-            progress_cb(0, 0, "reset")
-        self.reset()
-        self.log("cross-bank top write complete; golden top established (marker 'T'). ECU reboots.")
+        check_top()
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
@@ -1972,11 +2098,13 @@ def cmd_flash(args):
     image = Path(args.image).read_bytes()
     if len(image) != IMAGE_SIZE:
         raise SoftBSLError(f"image is {len(image)} B, expected {IMAGE_SIZE} (256 KB)")
-    scope = args.scope
+    scope = _effective_flash_scope(args.scope, image)
     chip = _resolve_chip(args)
     _select_agent_for_chip(args, chip)
     target = image_marker(image)
     half = "upper" if target == "T" and chip != "28f200" else "lower"
+    if not getattr(args, "cross_bank", False):
+        _flash_scope(scope, half=half, chip=chip)  # reject unsupported scopes before confirmation
     _emit(f"image: {args.image}  marker={target!r} ({HALF_NAME.get(target, '??')})  scope={scope}"
           + (f"  chip={chip}" if chip else ""))
     ck_ok, details = _check_image_checksums(image)
@@ -2736,7 +2864,7 @@ def cmd_deploy_splice(args):
 
 def _verify_install(args, target):
     """Read the key install markers back via stock DS2 and compare to the target image."""
-    from engines.patcher.patch_ms41 import load_patches
+    from engines.patcher.patch_ms41 import is_applied, load_patches
     version = _patch_base_version(target)
     bootstrap_door_id, persistent_door_id = _door_patch_ids(version)
     patch_defs = load_patches()
@@ -2752,6 +2880,13 @@ def _verify_install(args, target):
         (f"program door        @0x{persistent_off:05X}", persistent_off, 4),
         (f"program 0x43 slot   @0x{bootstrap_off:05X}", bootstrap_off, 4),
     ]
+    # V3 and later have startup and clear-return hooks beyond the 0x2A splice.
+    door = patch_defs[persistent_door_id]
+    if persistent_door_id == "door_magic" and is_applied(target, door):
+        for edit in door["edits"]:
+            offset = edit["off"]
+            if offset != persistent_off:
+                spots.append((f"program door @0x{offset:05X}", offset, len(bytes.fromhex(edit["data"]))))
     d = _open(args)
     ok = True
     try:
@@ -2762,7 +2897,7 @@ def _verify_install(args, target):
             except Exception:
                 time.sleep(0.5)
         for name, foff, n in spots:
-            got = d.read_mem(foff ^ DESCR, n)
+            got = d.read_mem(foff ^ DESCR, n) if n <= 0xF7 else d.read_memory_range(foff ^ DESCR, n)
             exp = target[foff:foff + n]
             good = got == exp
             ok &= good
@@ -2866,7 +3001,7 @@ def _live_patch_applied(d, patch_id):
     """Read every post-patch descriptor byte from the live ECU."""
     from engines.patcher.patch_ms41 import load_patches, _matches_loader_bank_marker
     patch = load_patches()[patch_id]
-    for edit in patch["edits"]:
+    for edit in (*patch["edits"], *patch.get("match_anchors", ())):
         expected = bytes.fromhex(edit["data"])
         actual = d.read_memory_range(int(edit["off"]) ^ DESCR, len(expected))
         if actual != expected and not _matches_loader_bank_marker(
@@ -3191,7 +3326,7 @@ def _patch_state(image, patch, file_range=None):
             return "applied"
         return "legacy" if state in patch["supersedes"] else state
     states = []
-    for edit in patch["edits"]:
+    for edit in (*patch["edits"], *patch.get("match_anchors", ())):
         offset = int(edit["off"])
         expected = bytes.fromhex(edit["expect"])
         applied = bytes.fromhex(edit["data"])
@@ -3284,6 +3419,13 @@ def _confirm_reinstall(
     """Confirm an existing loader after the shared planner validates boot state."""
     states = {patch_id: _patch_state(base, patch_defs[patch_id])
               for patch_id in patch_ids}
+    if "door_magic" in patch_ids and image_marker(base) == "T":
+        # The descriptor's default B marker also represents a loader on TOP.
+        # Compare all loader bytes against the untouched source, allowing either bank.
+        from engines.patcher.patch_ms41 import is_applied
+        for pid in ("softbsl_loader", *_DEPRECATED_LOADER_IDS):
+            if pid in patch_defs and is_applied(base, patch_defs[pid]):
+                states[pid] = "applied"
     if (states.get(bootstrap_door_id) == "partial"
             and _door_bootstrap_conflicts_are_exact(
                 base, patch_defs, bootstrap_door_id)):
@@ -3378,6 +3520,7 @@ def _persistent_patch_plan(base, chip, *, with_calguard=False, with_alphan=False
     from engines.patcher.patch_ms41 import (
         alphan_install_state,
         deprecated_aif_patch_state,
+        is_absent,
         is_applied,
         load_patches,
         restore_exact_deprecated_aif_payloads,
@@ -3516,6 +3659,18 @@ def _persistent_patch_plan(base, chip, *, with_calguard=False, with_alphan=False
 
     if is_applied(clean_base, patch_defs[bootstrap_door_id]):
         clean_base = bytes(revert(clean_base, patch_defs[bootstrap_door_id]))
+    # The temporary 0x43 image is built without the persistent door. Waiting
+    # for the final patch builder's supersedes handling would leave an older
+    # door active during Phase 1. Check every revision after removal.
+    doors = persistent_door_candidates(version)
+    if len(doors) > 1:
+        for door_id in doors:
+            if is_applied(clean_base, patch_defs[door_id]):
+                clean_base = bytes(revert(clean_base, patch_defs[door_id]))
+                break
+        if not all(is_absent(clean_base, patch_defs[door_id]) for door_id in doors):
+            raise SoftBSLError(
+                "Partial or mixed Door Magic installation. Restore a complete BIN before reinstalling.")
     if version == "MS41.3" and alphan_install_state(clean_base, patch_defs) == "partial":
         # The temporary 0x43 door reuses the AlphaN cave. An intact jump to a
         # missing body could run the door as load-management code after key-on.
@@ -3707,7 +3862,7 @@ def _install_resolve_images(args):
         patch_id for patch_id in _DEPRECATED_CAL_GUARD_IDS
         if patch_id in patch_defs and _patch_state(base, patch_defs[patch_id]) == "applied"
     ]
-    confirm_patches = list(relevant_patches)
+    confirm_patches = [*relevant_patches, *persistent_door_candidates(target_version)[1:]]
     if old_loaders_installed:
         confirm_patches = [pid for pid in confirm_patches if pid != "softbsl_loader"]
         confirm_patches.extend(old_loaders_installed)
@@ -3940,7 +4095,10 @@ def _run_install_target_phase(args, target, flash_over):
 
 def _finish_install(args, target):
     _emit("\n=== PHASE 3/3: verify via stock DS2 ===")
-    _verify_install(args, target)
+    if not _verify_install(args, target):
+        raise SoftBSLError(
+            "Final Soft-BSL readback differs from the target. "
+            "Loader and entry door installation could not be confirmed.")
     _emit(
         "\n>>> INSTALL DONE: soft-BSL base installed (boot/param1 0x5A loader + "
         "0x2A dispatcher), 0x43 bootstrap gone, E740=0 (marker 0), your cal/tune preserved."
@@ -4460,7 +4618,7 @@ def main():
     pf = sub.add_parser("flash", help="enter + flash the image (scope-selectable)")
     pf.add_argument("image", help="checksum-corrected .bin (marker decides the half)")
     pf.add_argument("--scope", choices=["full", "program", "tune", "sa1", "softbsl", "softbsl_ms412"], default="full",
-                    help="full=whole image; program=program-high (tune-safe); tune=calibration; "
+                    help="full=whole image; program=param2 checksum + program-high (tune-safe); tune=calibration; "
                          "sa1=boot/param1 (brick-class); softbsl=boot/param1+program-high CAL-safe install")
     pf.add_argument("--dry-run", action="store_true", help="print the erase/program/verify plan; no ECU contact")
     pf.add_argument("--write-bootloader", action="store_true",

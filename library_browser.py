@@ -2,13 +2,14 @@
 
 import gui_language as ui_language
 from pathlib import Path
-import shutil
 
-from PyQt5.QtCore import Qt, QUrl
+from PyQt5.QtCore import QIODevice, QSaveFile, Qt, QUrl
 from PyQt5.QtGui import QDesktopServices
-from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QComboBox,
+from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QLabel, QComboBox,
                              QLineEdit, QPushButton, QFileSystemModel, QTreeView,
-                             QFileDialog, QMessageBox)
+                             QFileDialog, QMessageBox, QScrollArea, QWidget)
+from gui_controls import (AdaptiveDialogActions, AdaptivePageScrollArea, ConfigComboBox,
+                          DataPageLayout, ResponsiveRow, fit_window_to_screen)
 
 
 class LibraryBrowser(QDialog):
@@ -16,17 +17,32 @@ class LibraryBrowser(QDialog):
         super().__init__(parent)
         self.setAttribute(Qt.WA_DeleteOnClose)
         ui_language.bind(self, "windowTitle", area)
-        self.resize(850, 550)
         self.roots = [root.resolve() for root in roots if root.is_dir()]
-        layout = QVBoxLayout(self)
-        self.location = QComboBox()
+        outer = QVBoxLayout(self)
+        outer.setSpacing(12)
+        scroll = AdaptivePageScrollArea()
+        scroll.setObjectName("library_scroll")
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        content = QWidget()
+        layout = DataPageLayout(content)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        scroll.setWidget(content)
+        outer.addWidget(scroll, 1)
+        self.location = ConfigComboBox()
+        self.location.setMinimumContentsLength(20)
+        self.location.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         for root in self.roots:
             self.location.addItem(str(root), root)
-        layout.addWidget(self.location)
+        filters = ResponsiveRow()
+        filters.addWidget(self.location, 1)
         self.search = QLineEdit()
         ui_language.bind(self.search, "placeholderText", "Filter filenames (wildcards supported)")
+        ui_language.bind(self.search, "toolTip", "Filter filenames (wildcards supported)")
+        ui_language.bind(self.search, "accessibleName", "Filter filenames (wildcards supported)")
         self.search.setClearButtonEnabled(True)
-        layout.addWidget(self.search)
+        filters.addWidget(self.search, 1)
+        layout.addLayout(filters)
         self.model = QFileSystemModel(self)
         self.model.setReadOnly(True)
         self.model.setNameFilterDisables(False)
@@ -35,13 +51,15 @@ class LibraryBrowser(QDialog):
         self.tree.setVisible(bool(self.roots))
         self.tree.setColumnWidth(0, 360)
         self.tree.setSortingEnabled(True)
-        layout.addWidget(self.tree, 1)
+        files = DataPageLayout()
+        files.setSpacing(4)
+        files.addWidget(self.tree, 1)
         self.notice = ui_language.caption(QLabel("No files are available yet." if not self.roots else
                                                 "Select a completed file to view or export a copy."))
         self.notice.setWordWrap(True)
-        layout.addWidget(self.notice)
-        actions = QHBoxLayout()
-        self.view = ui_language.caption(QPushButton("View CSV"))
+        files.addWidget(self.notice)
+        layout.addLayout(files, 1)
+        self.view = ui_language.caption(QPushButton("View CSV", self))
         self.view.setVisible(area == "Logs")
         self.view.clicked.connect(self.view_log)
         self.export = ui_language.caption(QPushButton("Export copy…"))
@@ -51,18 +69,21 @@ class LibraryBrowser(QDialog):
         folder.setEnabled(bool(self.roots))
         close = ui_language.caption(QPushButton("Close"))
         close.clicked.connect(self.close)
-        for button in (self.view, self.export, folder, close):
-            actions.addWidget(button)
-        layout.addLayout(actions)
+        buttons = [self.export, folder, close]
+        if area == "Logs":
+            buttons.insert(0, self.view)
+        outer.addWidget(AdaptiveDialogActions(buttons))
         self.search.textChanged.connect(
             lambda text: self.model.setNameFilters([f"*{text}*" if text else "*"]))
         self.location.currentIndexChanged.connect(self.change_root)
         self.tree.selectionModel().selectionChanged.connect(self.update_actions)
         self.tree.doubleClicked.connect(lambda: self.view_log() if area == "Logs" else None)
         self.change_root()
+        fit_window_to_screen(self, 850, 550)
 
     def change_root(self, _index=None):
         root = self.location.currentData()
+        self.location.setToolTip(self.location.currentText())
         if root:
             self.tree.setRootIndex(self.model.setRootPath(str(root)))
         self.update_actions()
@@ -93,9 +114,18 @@ class LibraryBrowser(QDialog):
             return
         name, _filter = QFileDialog.getSaveFileName(self, ui_language.tr("Export Copy"), path.name, ui_language.file_filters("All Files (*)"))
         if name:
+            output = QSaveFile(name)
             try:
-                shutil.copyfile(path, name)
+                if not output.open(QIODevice.WriteOnly):
+                    raise OSError(output.errorString())
+                with path.open("rb") as source:
+                    while chunk := source.read(1024 * 1024):
+                        if output.write(chunk) != len(chunk):
+                            raise OSError(output.errorString())
+                if not output.commit():
+                    raise OSError(output.errorString())
             except OSError as error:
+                output.cancelWriting()
                 QMessageBox.warning(self, ui_language.tr("Export Failed"), ui_language.tr(str(error)))
 
     def open_folder(self):

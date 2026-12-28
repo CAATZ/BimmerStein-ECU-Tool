@@ -46,7 +46,8 @@ def descriptors(family, stock):
                    for name in ("ignition_cut", "launch_control"))
     cut["description"] = (f"{family} Ignition Cut V20 retains the native crank-capture instructions, "
                           "preserves unread knock replies and tracks recovery from actual combustion changes.")
-    launch["description"] = (f"{family} Launch Control V20 uses the shared Ignition Cut engine (V21, V22 or V23). "
+    shared = "V21, V22 or V23" if family == "MS41.1" else "V24"
+    launch["description"] = (f"{family} Launch Control V20 uses the shared Ignition Cut engine ({shared}). "
                              "The ECU evaluates spark cutoff at charge time and releases "
                              "Launch on a diagnosed vehicle-speed fault.")
     cut["verification"] = ("Focused reference-image tests cover coprocessor replies, capture timing, "
@@ -58,11 +59,17 @@ def descriptors(family, stock):
         module.apply(cut, launch, family, stock)
     cut["deprecated"] = True
     cut["superseded_by"] = cut["id"].replace("_v20", "_v21")
-    current_cut = "ignition_cut_v23" + suffix
+    current_cut = ("ignition_cut_v23" if family == "MS41.1" else "ignition_cut_v24") + suffix
     launch["requires"] = [current_cut]
     launch["compatible_requires"] = {current_cut: [
         cut["id"], *("ignition_cut_v21_r" + str(n) + suffix for n in range(1, 10)),
         "ignition_cut_v21" + suffix, "ignition_cut_v22" + suffix]}
+    if family == "MS41.1":
+        launch.update(status="DEPRECATED - detection and removal only", deprecated=True,
+                      superseded_by="launch_control_v21_ms411")
+    else:
+        launch.update(deprecated=True, superseded_by="launch_control_v22" + suffix)
+        launch["compatible_requires"][current_cut].append("ignition_cut_v23" + suffix)
     validate(family, stock, (cut, launch), library)
     return cut, launch
 
@@ -80,7 +87,7 @@ def validate(family, stock, descriptors, library):
             if len(original) != len(installed) or stock[start:start + len(original)] != original:
                 raise ValueError(f"{desc['id']} invalid edit at {start:#07x}")
         used.extend(patch_ms41._ranges(desc))
-        used.extend((addr, addr + (2 if name.endswith("IPW") else 1))
+        used.extend((addr, addr + (2 if name.endswith(("IPW", "_FUEL_PCT")) else 1))
                     for name, addr in desc["cave"]["cals"].items())
     for a, b in combinations(used, 2):
         if patch_ms41._overlap(a, b):

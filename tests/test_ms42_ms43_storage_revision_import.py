@@ -115,6 +115,21 @@ def test_invalid_binding_check_is_not_used_to_guess_firmware(window, monkeypatch
     assert window._ms42_ms43_storage_snapshot["data"] == bytes(data)
 
 
+def test_bins_reopens_shared_binding_with_archived_revision(window, monkeypatch):
+    from ms42_ms43_storage import make_snapshot
+
+    connect(window, "MS43")
+    data = eeprom(b"43290010")
+    snapshot = make_snapshot("MS43", "eeprom", data, software_id="430069")
+    entry = window._ms42_ms43_catalog_storage(snapshot, "ECU storage read")
+    window._ecu_cal_id = "43X001"
+    monkeypatch.setattr(window, "_selected_backup", lambda: entry)
+    monkeypatch.setattr(QInputDialog, "getItem", lambda *a: pytest.fail("Already recorded"))
+    window._on_backup_open_eeprom()
+    assert window._ms42_ms43_storage_snapshot["software_id"] == "430069"
+    assert window._ms42_ms43_storage_snapshot["data"] == data
+
+
 def test_connected_import_uses_existing_ecu_context_without_another_query(window, monkeypatch):
     ecu = connect(window, "MS43")
     window._ecu_cal_id = "43X001"
